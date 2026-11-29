@@ -157,9 +157,7 @@ impl downloader::Download for Http {
             ));
         }
         let body_limit = self.body_limit(&request)?;
-        let Some(timeout) = request.timeout else {
-            return self.download(request, body_limit).await;
-        };
+        let timeout = request.timeout.unwrap_or(net::DEFAULT_TIMEOUT_MILLIS);
         let deadline = tokio::time::Instant::now()
             .checked_add(Duration::from_millis(timeout))
             .ok_or_else(|| {

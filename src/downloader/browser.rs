@@ -348,7 +348,7 @@ impl<C: CookieStore> Browser<C> {
         }
         reject_sensitive_headers(&request)?;
 
-        let timeout = Duration::from_millis(request.timeout.unwrap_or(60_000));
+        let timeout = Duration::from_millis(request.timeout.unwrap_or(net::DEFAULT_TIMEOUT_MILLIS));
         let driver = session.driver.clone();
         let fetch_driver = driver.clone();
         let login = request
@@ -799,8 +799,10 @@ async fn login_check(
         return Ok(false);
     }
     if !check.url.is_empty() {
+        let expected = crate::harbor::login::parse_match_url(&check.url, "spider.login.check.url")
+            .map_err(downloader::Error::InvalidConfig)?;
         let current = driver.current_url().await.map_err(driver_error)?;
-        if !current.as_str().starts_with(&check.url) {
+        if !crate::harbor::login::matches_url(&expected, &current) {
             return Ok(false);
         }
     }
@@ -864,20 +866,24 @@ async fn wait_login_condition(
     url: &str,
     timeout: u64,
 ) -> Result<(), downloader::Error> {
+    let expected = if url.is_empty() {
+        None
+    } else {
+        Some(
+            crate::harbor::login::parse_match_url(url, "spider.login.actions.wait.url")
+                .map_err(downloader::Error::InvalidConfig)?,
+        )
+    };
     let deadline = Instant::now() + Duration::from_millis(timeout);
     loop {
         if !selector.is_empty() && driver.query(By::Css(selector)).first().await.is_ok() {
             return Ok(());
         }
-        if !url.is_empty()
-            && driver
-                .current_url()
-                .await
-                .map_err(driver_error)?
-                .as_str()
-                .starts_with(url)
-        {
-            return Ok(());
+        if let Some(expected) = &expected {
+            let current = driver.current_url().await.map_err(driver_error)?;
+            if crate::harbor::login::matches_url(expected, &current) {
+                return Ok(());
+            }
         }
         if Instant::now() >= deadline {
             return Err(downloader::Error::Timeout);

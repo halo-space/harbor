@@ -143,10 +143,10 @@ async fn reqwest_errors_do_not_expose_url_credentials_or_query_values() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let request = Request::follow(format!(
-        "http://request-user:request-password@{address}/private?api_key=url-secret"
-    ))
-    .unwrap();
+    let mut request =
+        Request::follow(format!("http://{address}/private?api_key=url-secret")).unwrap();
+    request.url =
+        format!("http://request-user:request-password@{address}/private?api_key=url-secret");
 
     let error = downloader::http::Http::new()
         .fetch(request)

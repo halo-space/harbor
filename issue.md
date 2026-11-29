@@ -84,6 +84,13 @@
 - DSL、配置、初始 Request 生成等非临时错误不重试，直接记录终态错误。
 - 重试耗尽后记录 `task_id / trace_id / error`，不自动重新入队，由人工处理。
 
+残余架构风险（待讨论）：
+
+- 当前语义是配置队列的 at-most-once 消费：`load()` 返回后消息即视为已移除。
+- Redis 使用 `LPOP`；消息反序列化失败、运行时校验失败或初始化最终失败时，原消息不会恢复。
+- 如果外部没有保留任务配置的持久化事实源，Worker 崩溃或初始化失败可能造成配置任务永久丢失。
+- 这不是当前实现遗漏，而是“消费即移除”边界带来的可靠性取舍，需要明确是否接受。
+
 修复方向：
 
 保留 Load 的消费即移除语义，只在 Worker 的任务初始化阶段增加有限的 Scheduler 临时错误重试。
@@ -222,6 +229,12 @@ DSL 生成 Browser Request 后，默认 Memory Scheduler 不会领取，Request 
 - localhost、私有 IP、非 HTTP(S) 地址被拒绝。
 - 重定向到不允许的域名或内网地址在下一跳请求前被拒绝。
 - 超时、大小限制和重试仍保持有效。
+
+残余安全风险（已确认，按约定保留）：
+
+- 域名安全检查与实际 HTTP 连接之间存在两次 DNS 解析的时间窗口。
+- DNS rebinding 或解析结果变化时，检查通过的域名可能在实际连接时指向内网地址。
+- 当前策略用于降低普通 SSRF 风险，不作为严格的网络隔离边界；严格网络隔离由部署环境的出站策略负责。
 
 ## P2
 
@@ -414,6 +427,175 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - 已增加 `scripts/acceptance.sh`，提供 `network / browser / x-account / all` 四种入口；
   缺少依赖时明确跳过并给出原因。
 - 在具备服务和凭据的 CI 环境中单独执行，不把账号、Cookie、Token 或外部数据写入仓库。
+
+## 待讨论问题
+
+### 15. RedisBloom 去重接受概率性误判
+
+状态：边界已确认，按约定保留
+
+优先级：P2
+
+问题：
+
+- `contrib::middleware::dedup::Redis` 使用 RedisBloom 的 `BF.INSERT`。
+- Bloom Filter 允许 false positive，未产生过的 Request 或 Item 可能被判断为已存在。
+- 这会直接跳过有效数据，属于“减少重复”和“保证不漏数据”之间的架构取舍。
+- 当前版本接受这种概率性误判，不把它作为实现缺陷处理。
+
+相关代码：
+
+- `contrib/src/middleware/dedup.rs`
+
+已确定边界：
+
+- Redis 去重允许概率性丢弃，语义是尽量减少重复，不保证绝对不漏数据。
+- `error_rate` 是业务可接受的误差参数。
+- Redis 去重继续依赖 RedisBloom/Redis Stack，不改为精确 Redis Set。
+
+### 16. JSONL Store 不是幂等写入
+
+状态：已确认，按约定保留
+
+优先级：P2
+
+问题：
+
+- JSONL 使用追加写入，不根据 Item ID 做幂等判断。
+- 写入已经落盘但响应返回失败时，Engine 会重试同一个 Payload，可能产生重复行。
+- 现有测试已经固定了“允许重复提交”的行为。
+- 这是 JSONL 的 at-least-once 存储契约，不视为实现缺陷。
+
+相关代码：
+
+- `src/item/store.rs`
+- `src/item/jsonl/output.rs`
+- `src/item/jsonl/tests.rs`
+
+已确定边界：
+
+- 默认 JSONL 只保证 at-least-once，不保证 exactly-once。
+- Harbor 不为 JSONL 增加幂等索引、旁路状态表或业务去重逻辑。
+- 需要幂等写入时，由用户注入自定义 `Store`，自行使用唯一约束、upsert 或其他策略实现。
+- Item ID 不自动升级为 JSONL 的业务去重键。
+
+### 17. 登录 URL 匹配规则需要统一
+
+状态：已实现
+
+优先级：P2
+
+问题：
+
+- Browser 登录状态检查和登录动作等待都需要使用同一个 URL matcher。
+- 现有字符串前缀匹配可能把 `https://example.com.evil.com` 当成
+  `https://example.com`，路径前缀也可能产生非预期匹配。
+
+相关代码：
+
+- `src/downloader/browser.rs`
+- `src/harbor/login.rs`
+
+已确定边界：
+
+- `check.url` 和 `wait.url` 必须是完整 HTTP(S) URL。
+- 比较 scheme、host、port 和 path，不能使用字符串前缀匹配。
+- 忽略 query 和 fragment，允许登录回调参数变化。
+- 不同 host、scheme、port 或 path 都视为不匹配。
+- 路径变化较大时使用 selector 或 cookie 检查，不使用模糊 URL。
+
+### 18. Request timeout 默认值与零值语义
+
+状态：已实现
+
+优先级：P2
+
+问题：
+
+- Request 的 `timeout` 单位统一为毫秒。
+- 未配置 `timeout` 时，框架默认使用 `600000` 毫秒（600 秒）。
+- 显式配置 `timeout: 0` 表示等待 0 秒，Request 立即超时。
+- 正数按毫秒执行；HTTP 和 Browser 使用相同的默认值与零值语义。
+- 重试时，每次尝试重新使用完整的 Request timeout；`retry.backoff` 不计入当前尝试的 timeout。
+
+相关代码：
+
+- `src/net/request/config.rs`
+- `src/net/request/snapshot.rs`
+- `src/downloader/http.rs`
+- `src/downloader/browser.rs`
+
+
+### 19. Request URL 禁止携带凭据
+
+状态：已实现
+
+优先级：P2
+
+问题：
+
+- 目标 Request URL 不允许携带 username/password。
+- URL 只保存 scheme、host、port、path 和 query。
+- URL credentials 可能进入 Snapshot、数据库、本地文件或错误上下文，必须在入口拒绝。
+
+相关入口：
+
+- `src/net/request/contract.rs`
+- `src/net/request/snapshot.rs`
+
+已确定边界：
+
+- `Request::follow`、DSL 生成 Request、Response 继续生成的 Request 和 Snapshot 恢复都必须拒绝 URL credentials。
+- 账号、密码、Token、Cookie 使用 `vals`、headers、cookies 或 `spider.login` 的 `$vals.xxx` 引用。
+- 代理 URL 的认证信息属于代理配置，不与目标 Request URL 混用。
+
+### 20. Redis Load 使用轮询而不是阻塞消费
+
+状态：已确认，按约定保留
+
+优先级：P2
+
+问题：
+
+- Redis Load 使用 `LPOP`，没有数据时每 500ms 轮询一次。
+- Worker 数量增加后，会产生持续的空轮询 Redis 请求。
+- 当前实现没有 Ack/Requeue，因此改成阻塞读取时仍需保持既定的消费即移除语义。
+- 当前保留非阻塞轮询，不引入独立阻塞连接。
+
+相关代码：
+
+- `contrib/src/load/redis.rs`
+
+已确定边界：
+
+- 继续使用 `LPOP + 500ms` 轮询。
+- Redis 断开时立即返回错误，由现有 `ConnectionManager` 和 Runtime 重试路径处理。
+- 不增加独立阻塞连接、阻塞读取、Ack、Requeue 或 Consumer Name。
+- 这是当前版本接受的性能取舍，不作为功能缺陷处理。
+
+### 21. Browser 自定义 Header 能力是受限的
+
+状态：边界已确认，按约定保留
+
+优先级：P2
+
+问题：
+
+- Browser Downloader 只允许少量浏览器导航相关 Header。
+- `Authorization`、`X-Token` 等自定义 Header 会被拒绝。
+- 这是为了避免 Header 通过页面子资源、跨域重定向或复用 Session 泄露。
+- 这符合“Browser 只负责页面导航、不负责通用 API”的边界。
+
+相关代码：
+
+- `src/downloader/browser.rs`
+
+已确定边界：
+
+- 保持 GET 页面导航的 Header 限制。
+- Browser 不支持使用 Authorization、X-Token 等敏感 Header 调用 API。
+- 认证使用 Cookie、`spider.login`、Request `vals` 和登录后的 Session Cookie。
+- 后续如需支持敏感 Header，必须设计按 Request 隔离的 CDP 请求拦截，不在第一版扩展。
 
 ## 外部验收测试
 

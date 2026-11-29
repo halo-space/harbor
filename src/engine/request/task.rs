@@ -416,17 +416,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut request = crate::net::Request::follow(
-            "https://user:password@example.com/private?api_key=url-secret",
-        )
-        .unwrap();
+        let mut request =
+            crate::net::Request::follow("https://example.com/private?api_key=url-secret").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         scheduler
             .push(payload::Payload::new().requests(vec![request]))
             .await
             .unwrap();
-        let request = scheduler.next_requests(1).await.unwrap().pop().unwrap();
+        let mut request = scheduler.next_requests(1).await.unwrap().pop().unwrap();
+        request.url = "https://user:password@example.com/private?api_key=url-secret".to_string();
 
         execute(
             request,

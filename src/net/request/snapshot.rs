@@ -150,6 +150,9 @@ impl Snapshot {
         if !parsed.has_host() {
             return Err("Request Snapshot URL must have a host".to_string());
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("Request Snapshot URL must not contain username or password".to_string());
+        }
         let protocol = match parsed.scheme() {
             "http" | "https" => net::Protocol::Http,
             scheme => {
@@ -574,20 +577,32 @@ graph:
     }
 
     #[test]
+    fn snapshot_rejects_url_credentials() {
+        let mut request = request("https://example.com");
+        request.url = "https://user:password@example.com/private".to_string();
+
+        assert!(Snapshot::try_from(request).is_err());
+    }
+
+    #[test]
     fn debug_redacts_snapshot_content_and_url_credentials() {
-        let mut request =
-            request("https://request-user:request-password@example.com/private?api_key=url-secret")
-                .header("authorization", "header-secret")
-                .unwrap()
-                .cookie("session", "cookie-secret")
-                .unwrap()
-                .body(net::Body::Text("body-secret".to_string()))
-                .vals("token", "vals-secret")
-                .kwargs("api_key", "kwargs-secret");
+        let mut request = request("https://example.com/private?api_key=url-secret")
+            .header("authorization", "header-secret")
+            .unwrap()
+            .cookie("session", "cookie-secret")
+            .unwrap()
+            .body(net::Body::Text("body-secret".to_string()))
+            .vals("token", "vals-secret")
+            .kwargs("api_key", "kwargs-secret");
         request.proxy = Some(net::ProxyConfig {
             url: "http://proxy-user:proxy-password@proxy.example:8080".to_string(),
         });
-        let snapshot = Snapshot::try_from(request).unwrap();
+        let base = Snapshot::try_from(request).unwrap();
+        let mut encoded = serde_json::to_value(base).unwrap();
+        encoded["url"] = Value::from(
+            "https://request-user:request-password@example.com/private?api_key=url-secret",
+        );
+        let snapshot: Snapshot = serde_json::from_value(encoded).unwrap();
 
         let debug = format!("{snapshot:?}");
 

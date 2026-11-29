@@ -1,6 +1,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use url::Url;
+
 use serde::{Deserialize, Serialize};
 
 /// Browser login configuration frozen into a Trace Snapshot with the Spider DSL.
@@ -112,6 +114,9 @@ impl Config {
             scrape_core::CompiledSelector::compile(&self.check.selector)
                 .map_err(|error| format!("spider.login.check.selector is invalid: {error}"))?;
         }
+        if !self.check.url.is_empty() {
+            parse_match_url(&self.check.url, "spider.login.check.url")?;
+        }
         if self.ttl == 0 {
             return Err("spider.login.ttl must be positive".to_string());
         }
@@ -171,6 +176,9 @@ impl Action {
                     scrape_core::CompiledSelector::compile(selector)
                         .map_err(|error| format!("{prefix}.selector is invalid: {error}"))?;
                 }
+                if !url.is_empty() {
+                    parse_match_url(url, &format!("{prefix}.url"))?;
+                }
             }
             Self::Manual { timeout } => {
                 if *timeout == 0 {
@@ -194,6 +202,29 @@ fn validate_value(value: &str, field: &str) -> Result<(), String> {
         return Err(format!("{field} has an empty vals reference"));
     }
     Ok(())
+}
+
+pub(crate) fn parse_match_url(value: &str, field: &str) -> Result<Url, String> {
+    let url = Url::parse(value).map_err(|error| format!("{field} is invalid: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(format!("{field} must be an absolute HTTP(S) URL"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{field} must not contain username or password"));
+    }
+    Ok(url)
+}
+
+pub(crate) fn matches_url(expected: &Url, current: &Url) -> bool {
+    expected.origin() == current.origin() && normalized_path(expected) == normalized_path(current)
+}
+
+fn normalized_path(url: &Url) -> &str {
+    if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    }
 }
 
 const fn default_ttl() -> u64 {
@@ -266,5 +297,19 @@ actions:
         .unwrap();
 
         assert!(config.validate().unwrap_err().contains("$vals"));
+    }
+
+    #[test]
+    fn matches_login_urls_by_origin_and_path_only() {
+        let expected = parse_match_url("https://example.com/login", "check.url").unwrap();
+        let same_page = Url::parse("https://example.com/login?from=redirect#done").unwrap();
+        let different_path = Url::parse("https://example.com/account").unwrap();
+        let different_origin = Url::parse("https://login.example.com/login").unwrap();
+        let different_scheme = Url::parse("http://example.com/login").unwrap();
+
+        assert!(matches_url(&expected, &same_page));
+        assert!(!matches_url(&expected, &different_path));
+        assert!(!matches_url(&expected, &different_origin));
+        assert!(!matches_url(&expected, &different_scheme));
     }
 }

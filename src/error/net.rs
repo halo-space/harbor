@@ -5,6 +5,9 @@ pub enum Error {
     #[error("url must be absolute and contain a host")]
     UrlNotAbsolute,
 
+    #[error("url must not contain username or password")]
+    UrlCredentials,
+
     #[error("unsupported protocol for url: {0}")]
     UnsupportedProtocol(String),
 

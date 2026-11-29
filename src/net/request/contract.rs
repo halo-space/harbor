@@ -171,6 +171,9 @@ impl Request {
         if !parsed.has_host() {
             return Err(Error::UrlNotAbsolute);
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(Error::UrlCredentials);
+        }
 
         let protocol = match parsed.scheme() {
             "http" | "https" => Protocol::Http,
@@ -383,6 +386,11 @@ impl Request {
         if self.trace_id.is_empty() {
             return Err("new Request trace_id must not be empty".to_string());
         }
+        let url = Url::parse(&self.url)
+            .map_err(|error| format!("new Request URL is invalid: {error}"))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("new Request URL must not contain username or password".to_string());
+        }
         if self.version != 0 {
             return Err("new Request version must be 0".to_string());
         }
@@ -529,6 +537,12 @@ mod tests {
     fn follow_requires_absolute_url() {
         let error = Request::follow("/detail").unwrap_err();
         assert!(matches!(error, Error::UrlParse(_)));
+    }
+
+    #[test]
+    fn follow_rejects_url_credentials() {
+        let error = Request::follow("https://user:password@example.com/private").unwrap_err();
+        assert!(matches!(error, Error::UrlCredentials));
     }
 
     #[test]
@@ -725,21 +739,22 @@ mod tests {
 
     #[test]
     fn debug_redacts_request_content_and_url_credentials() {
-        let mut request = Request::follow(
-            "https://request-user:request-password@example.com/private?api_key=url-secret",
-        )
-        .unwrap()
-        .header("authorization", "header-secret")
-        .unwrap()
-        .cookie("session", "cookie-secret")
-        .unwrap()
-        .body(Body::Text("body-secret".to_string()))
-        .vals("token", "vals-secret")
-        .kwargs("api_key", "kwargs-secret")
-        .with_middleware(
-            middleware::Spec::new("custom")
-                .args(serde_json::json!({"api_key": "middleware-secret"})),
-        );
+        let mut request = Request::follow("https://example.com/private?api_key=url-secret")
+            .unwrap()
+            .header("authorization", "header-secret")
+            .unwrap()
+            .cookie("session", "cookie-secret")
+            .unwrap()
+            .body(Body::Text("body-secret".to_string()))
+            .vals("token", "vals-secret")
+            .kwargs("api_key", "kwargs-secret")
+            .with_middleware(
+                middleware::Spec::new("custom")
+                    .args(serde_json::json!({"api_key": "middleware-secret"})),
+            );
+        request.url =
+            "https://request-user:request-password@example.com/private?api_key=url-secret"
+                .to_string();
         request.proxy = Some(ProxyConfig {
             url: "http://proxy-user:proxy-password@proxy.example:8080".to_string(),
         });

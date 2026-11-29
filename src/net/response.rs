@@ -445,14 +445,16 @@ mod tests {
     #[test]
     fn debug_redacts_response_content_and_url_credentials() {
         let mut response = html_response("response-body-secret");
-        response.request = Request::follow(
-            "https://request-user:request-password@example.com/private?api_key=request-secret",
-        )
-        .unwrap()
-        .header("authorization", "request-header-secret")
-        .unwrap()
-        .cookie("session", "request-cookie-secret")
-        .unwrap();
+        let mut request = Request::follow("https://example.com/private?api_key=request-secret")
+            .unwrap()
+            .header("authorization", "request-header-secret")
+            .unwrap()
+            .cookie("session", "request-cookie-secret")
+            .unwrap();
+        request.url =
+            "https://request-user:request-password@example.com/private?api_key=request-secret"
+                .to_string();
+        response.request = request;
         response.request.proxy = Some(crate::net::ProxyConfig {
             url: "http://proxy-user:proxy-password@proxy.example:8080".to_string(),
         });
