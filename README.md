@@ -64,8 +64,8 @@ For an external application, the core runtime and contrib implementations are se
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.10" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.0" }
+halo = { package = "halo-harbor", version = "0.1.11" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.1" }
 ```
 
 Use the core and contrib APIs through their respective crate roots:
@@ -127,5 +127,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 Browser tests require `WEBDRIVER_URL`; X API account tests require `X_USERNAME` and `X_BEARER_TOKEN`. A failure in an external acceptance test only reports an issue with that real service or environment; it does not indicate a failure in the default deterministic test suite.
 
-Published versions are `halo-harbor 0.1.10`, `halo-harbor-contrib 0.4.0`,
-`halo-harbor-macros 0.1.10`, and `halo-harbor-worker 0.2.10`. The project uses the MIT license.
+Published versions are `halo-harbor 0.1.11`, `halo-harbor-contrib 0.4.1`,
+`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.2.11`. The project uses the MIT license.
