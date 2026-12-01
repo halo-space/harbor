@@ -22,11 +22,17 @@ cargo run -p examples --bin rules
 
 ```toml
 [dependencies]
-# Harbor 公共入口提供 Engine、Request、Response、Item、Rules 和 contrib 扩展。
-halo = { package = "halo-harbor-contrib", path = "../contrib" }
+# Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
+halo = { package = "halo-harbor", version = "0.1.13" }
+
+# Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.3" }
+
+# 常驻 Worker 封装；本地代码模式可不依赖它。
+worker = { package = "halo-harbor-worker", version = "0.2.13" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
-macros = { package = "halo-harbor-macros", path = "../macros" }
+macros = { package = "halo-harbor-macros", version = "0.1.11" }
 
 # Tokio 用于运行异步 Spider。
 tokio = { version = "1", features = ["macros", "rt", "fs", "signal"] }
@@ -35,6 +41,11 @@ tokio = { version = "1", features = ["macros", "rt", "fs", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3.0.0-rc.1"
 ```
+
+核心 `halo::harbor::engine::Engine` 适合本地代码模式和 Rules 模式；常驻 Worker 服务使用
+`worker::Engine`。核心 Engine 使用 `start().await`，Worker 使用 `run().await`；没有任务时持续
+等待，有任务时继续执行，通过 Ctrl-C 或 SIGTERM 停止。Scheduler、Downloader、Spider、Middleware
+和 Store 都从应用侧注入，Worker 不通过环境变量选择调度后端。
 
 ## 2. 代码模式
 
@@ -243,7 +254,7 @@ spider:
   # Rules 任务名称。
   name: article
 
-  # 可选存储主题。未配置时默认使用 name。
+  # 可选存储主题。未配置时使用代码侧的 with_topic；代码侧也未配置时使用 name。
   topic: article
 
   # 可选配置版本。
@@ -269,7 +280,9 @@ spider:
         source: homepage
 ```
 
-`spider.topic` 与 `spider.name` 同级，是当前 Spider 的统一存储主题。框架会把它写入初始
+`spider.topic` 与 `spider.name` 同级，是当前 Spider 的存储主题。最终优先级固定为
+`spider.topic`、Engine 的 `.with_topic(...)`、代码模式 Spider 的 `name()`。DSL 没有配置
+`spider.topic` 时才使用 `.with_topic(...)`；两者都没有时使用 `name()`。框架会把最终值写入初始
 Request 的 `vals.topic`，后续 Request 自动继承；Item Store 从 Item Payload 的
 `Payload.vals.topic` 读取它进行路由。Payload 只携带这个存储路由值，不会复制其他 Request `vals`。
 `start` 和 Request edge 不能覆盖这个值。
@@ -871,14 +884,13 @@ engine.start().await?;
 如果要把 Item 写入 Redis 队列，可以替换 Store：
 
 ```rust
-use halo::contrib::store::redis::Redis;
+use halo_harbor_contrib::store::redis::Redis;
 use halo::harbor::engine;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // namespace 和 topic 组合成 harbor:items，框架不拼接业务名称。
-    let store = Redis::with_namespace("redis://127.0.0.1:6379", "harbor")?
-        .with_topic("items")?;
+    // 实际 Redis Key 由 namespace 和 Payload.vals["topic"] 组合得到。
+    let store = Redis::with_namespace("redis://127.0.0.1:6379", "harbor")?;
 
     let mut engine = engine::Engine::new()
         .with_spider(ExampleSpider::new())
@@ -890,8 +902,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Redis Store 只负责把 Item 写入使用方指定的 Redis Key，业务消费者通过 Redis 的 `BRPOP` 等命令读取；Request
-调度仍由 Scheduler 负责。
+Redis Store 会根据 `Payload.vals["topic"]` 写入 `<namespace>:<topic>`，业务消费者通过 Redis 的 `BRPOP`
+等命令读取；Request 调度仍由 Scheduler 负责。`spider.topic`、Engine 的 `.with_topic(...)` 和代码模式
+的 `Spider::name()` 按优先级决定最终 topic。
 
 ## 14. 选择 Scheduler
 
@@ -907,7 +920,7 @@ let engine = halo::harbor::engine::Engine::new()
 Redis 和 MySQL Scheduler 通过替换 Scheduler 装配；Spider、Rules 和 Item 配置不需要改变。
 
 ```rust
-use halo::contrib::scheduler::redis::Redis;
+use halo_harbor_contrib::scheduler::redis::Redis;
 use halo::harbor::{engine, net};
 
 #[tokio::main]

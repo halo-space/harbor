@@ -38,7 +38,7 @@ graph:
         })
         .build()
         .with_concurrency(1);
-    engine.start_until_idle().await.unwrap();
+    engine.idle().await.unwrap();
 
     assert_eq!(fetched.load(Ordering::SeqCst), 2);
 }
@@ -94,7 +94,7 @@ graph:
         })
         .build()
         .with_concurrency(1);
-    engine.start_until_idle().await.unwrap();
+    engine.idle().await.unwrap();
 
     assert_eq!(started.load(Ordering::SeqCst), 0);
     assert_eq!(fetched.load(Ordering::SeqCst), 1);

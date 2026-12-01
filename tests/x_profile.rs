@@ -53,7 +53,7 @@ async fn x_profile_rules_fetch_posts_and_items() {
         .build()
         .with_concurrency(2);
 
-    engine.start_until_idle().await.unwrap();
+    engine.idle().await.unwrap();
     assert_eq!(
         engine.scheduler().failed_len(),
         0,

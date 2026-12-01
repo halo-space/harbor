@@ -11,6 +11,20 @@ capability-aware Scheduler claims, and deterministic response charset decoding.
 See the [architecture and feature overview](architecture.md) for the complete runtime model,
 current capabilities, and extension boundaries.
 
+For an external application, use the published crate roots directly:
+
+```toml
+[dependencies]
+halo = { package = "halo-harbor", version = "0.1.13" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.3" }
+worker = { package = "halo-harbor-worker", version = "0.2.13" }
+macros = { package = "halo-harbor-macros", version = "0.1.11" }
+```
+
+Use `halo::harbor::...` for core APIs, `halo_harbor_contrib::...` for contrib implementations,
+and `worker::...` for the Worker wrapper. The crates are independent; contrib and Worker are not
+re-exported from `halo`.
+
 ## Quick Start
 
 The complete code-mode example is in [examples/src/bin/basic.rs](../examples/src/bin/basic.rs). It
@@ -20,14 +34,15 @@ defines a Spider with the `#[spider]` macro, extracts an Item, and runs an Engin
 cargo run -p examples --bin basic
 ```
 
-The `halo-harbor-worker` crate provides a generic Worker library. The application injects a
-Scheduler with `Engine::with_scheduler(...)`; the Worker does not select a backend or read
+The `halo-harbor-worker` crate provides a long-running Worker library. The application injects a
+Scheduler with `worker::Engine::with_scheduler(...)`; the Worker does not select a backend or read
 Scheduler settings from environment variables. Registration, heartbeat, claiming, recovery, and
 settlement belong to the injected Scheduler backend.
 
 The macro supplies the internal event sender, so application code only defines Spider fields and
-handlers. Build an Engine with `engine::Engine::new().with_spider(...).build()`, then call
-`engine.start().await`.
+handlers. Build a core Engine with `engine::Engine::new().with_spider(...).build()`, or use
+`worker::Engine` for a long-running Worker service. Both use `start().await` or `run().await` and
+remain alive while waiting for new Scheduler work; stop them with Ctrl-C or SIGTERM.
 
 For code mode with the default Memory Scheduler, each start creates one run seed from
 `Spider.name`: a new `trace_id`, an immutable Trace Snapshot, and the initial Requests. A remote
@@ -46,11 +61,11 @@ use the normal admission path before `Scheduler::push`.
 
 ## Redis Scheduler
 
-`halo::contrib::scheduler::redis::Redis` is a complete implementation of the core `Scheduler` and `Init`
+`halo_harbor_contrib::scheduler::redis::Redis` is a complete implementation of the core `Scheduler` and `Init`
 contracts. It is assembled exactly like Memory; Engine has no Redis-specific path:
 
 ```rust
-use halo::contrib::scheduler::redis::Redis;
+use halo_harbor_contrib::scheduler::redis::Redis;
 use halo::harbor::{engine, net};
 
 let scheduler = Redis::new("redis://127.0.0.1:6379")?
@@ -123,12 +138,12 @@ example, `always` versus `everysec`).
 
 ## MySQL Scheduler
 
-`halo::contrib::scheduler::mysql::MySql` targets MySQL 9 and completely implements the same `Scheduler`
+`halo_harbor_contrib::scheduler::mysql::MySql` targets MySQL 9 and completely implements the same `Scheduler`
 and `Init` contracts as Memory and Redis. Isolation comes directly from the database selected by the
 DSN; there is no additional namespace:
 
 ```rust
-use halo::contrib::scheduler::mysql::MySql;
+use halo_harbor_contrib::scheduler::mysql::MySql;
 use halo::harbor::{engine, net};
 
 let scheduler = MySql::new("mysql://crawler:secret@127.0.0.1:3306/crawler")?
@@ -317,11 +332,11 @@ returns a URL array; multiple array variables must have the same length, while s
 broadcast to every rendered value. This is the batching form used when one list page fans out to
 several detail-page requests per row.
 
-`spider.topic` is configured alongside `spider.name` and defines the Spider's storage topic. Harbor
-writes it to the initial Request's `vals.topic`, carries it through descendant Requests, and exposes it
-as the routing value `Payload.vals["topic"]` to the Item Store. Other Request `vals` are not copied
-into the Payload. `start` and Request edges cannot override this reserved value. When omitted, the
-topic defaults to `spider.name`.
+`spider.topic` is configured alongside `spider.name` and defines the Rules Spider's storage topic. The
+effective topic precedence is `DSL spider.topic`, then `Engine::with_topic(...)`, then the code Spider's
+`name()`. Harbor writes the effective value to the initial Request's `vals.topic`, carries it through
+descendant Requests, and exposes it as the routing value `Payload.vals["topic"]` to the Item Store. Other
+Request `vals` are not copied into the Payload. `start` and Request edges cannot override this reserved value.
 For every Rules Request, the shared Executor first calls the Rust Spider's `index(response.clone())`
 business entry and then interprets the DSL node selected by `Request.node`; this is one Executor path,
 not a Code/Rules Executor swap.
@@ -361,11 +376,10 @@ each Item: callback failures are logged, while the original Store error remains 
 To write Items to a Redis queue, replace the Store:
 
 ```rust
-use halo::contrib::store::redis::Redis;
+use halo_harbor_contrib::store::redis::Redis;
 use halo::harbor::engine;
 
-let store = Redis::with_namespace("redis://127.0.0.1:6379", "harbor")?
-    .with_topic("items")?;
+let store = Redis::with_namespace("redis://127.0.0.1:6379", "harbor")?;
 
 let engine = engine::Engine::new()
     .with_spider(ExampleSpider::new())
@@ -373,9 +387,9 @@ let engine = engine::Engine::new()
     .build();
 ```
 
-The Redis Store appends one JSON message per Item to the Redis list key provided by the caller. It only produces
-queue messages; a downstream consumer reads them with Redis commands such as `BRPOP`. Request
-scheduling remains the Scheduler's responsibility.
+The Redis Store appends one JSON message per Item to the Redis list key
+`<namespace>:<Payload.vals["topic"]>`. It only produces queue messages; a downstream consumer reads them
+with Redis commands such as `BRPOP`. Request scheduling remains the Scheduler's responsibility.
 
 ## Request Execution
 
@@ -430,7 +444,7 @@ The default `middleware::dedup::Memory` implementation records one exact members
 Omitted TTL or `-1` lasts for the process lifetime, `0` bypasses lookup and storage, and a positive
 integer expires after that many milliseconds. Runtime Tx Request output is observed before
 `Scheduler::push`; Rules run seeds bypass admission and therefore never consume Dedup membership.
-`halo::contrib::middleware::dedup::Redis` uses RedisBloom with explicit `capacity / error_rate` options,
+`halo_harbor_contrib::middleware::dedup::Redis` uses RedisBloom with explicit `capacity / error_rate` options,
 accepts Bloom false positives, has no configurable namespace, and rejects positive finite TTL rather
 than emulating member expiry with Sets or rotating buckets. The first Worker that creates a
 `task_id + node` filter fixes its actual options; every Worker sharing that bucket must use equivalent
@@ -479,7 +493,7 @@ must use the Request cookie API.
 Each `rate_limit` group fixes its interval while active. Reusing the group with a conflicting QPS is
 invalid configuration; an inactive group is removed lazily only after its next permitted instant has
 passed. The default `middleware::rate_limit::Memory` is Worker-local.
-`halo::contrib::middleware::rate_limit::Redis` uses Redis server time to reserve one shared schedule per
+`halo_harbor_contrib::middleware::rate_limit::Redis` uses Redis server time to reserve one shared schedule per
 group across Workers; it derives the key only from the explicit group or, when omitted, the Request
 URL host, never from `task_id` or Worker identity.
 
@@ -722,7 +736,7 @@ All non-empty `selector`, `url`, and `cookie` checks must pass. Login `value` ac
 or a `$vals.<name>` reference. The referenced string comes from the current Request `vals`; credentials do not
 come from Worker environment variables.
 Cookies are reused in Worker memory by `login_key + origin`; inject
-`halo::contrib::browser::RedisCookieStore` explicitly when Workers must share them. `ttl` and `refresh_after` are milliseconds.
+`halo_harbor_contrib::browser::RedisCookieStore` explicitly when Workers must share them. `ttl` and `refresh_after` are milliseconds.
 Login failures use the existing `error_download.retry`. Browser is headless by default; manual QR or challenge
 flows require a visible remote WebDriver or `Browser::with_headless(false)`.
 

@@ -357,7 +357,7 @@ async fn engine_routes_http_and_browser_requests_together() {
         .with_spider(HybridSpider::new(http_url, browser_url, responses.clone()))
         .build();
 
-    engine.start_until_idle().await.unwrap();
+    engine.idle().await.unwrap();
     server.join().unwrap();
 
     let mut responses = responses.lock().unwrap().clone();

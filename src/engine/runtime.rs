@@ -256,8 +256,9 @@ where
         self.start_with(false).await
     }
 
+    /// Internal finite-run helper used by deterministic integration tests.
     #[doc(hidden)]
-    pub async fn start_until_idle(&mut self) -> Result<(), crate::Error> {
+    pub async fn idle(&mut self) -> Result<(), crate::Error> {
         self.start_with(true).await
     }
 

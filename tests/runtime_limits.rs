@@ -325,7 +325,7 @@ async fn claim_limit_fills_concurrency_in_multiple_single_claims() {
         .with_concurrency(16)
         .with_claim_limit(4);
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(max_active.load(Ordering::SeqCst), 16);
     assert_eq!(runtime.scheduler().max_active.load(Ordering::SeqCst), 1);
@@ -364,7 +364,7 @@ async fn scheduler_claim_limit_cannot_raise_request_concurrency() {
         .with_concurrency(4)
         .with_claim_limit(4);
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(runtime.scheduler().calls.lock().unwrap()[0].limit, 4);
     assert!(max_active.load(Ordering::SeqCst) <= 4);
@@ -388,7 +388,7 @@ async fn scheduler_owns_request_modes() {
         .with_spider(EmptySpider::new())
         .build();
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     let scheduler = runtime.scheduler();
     let calls = scheduler.calls.lock().unwrap();
@@ -403,7 +403,7 @@ async fn scheduler_open_receives_frozen_request_concurrency() {
         .build()
         .with_concurrency(7);
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(
         runtime
@@ -441,7 +441,7 @@ graph:
         })
         .build();
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     let scheduler = runtime.scheduler();
     let calls = scheduler.calls.lock().unwrap();
@@ -467,7 +467,7 @@ async fn transient_claim_failure_is_retried_without_losing_requests() {
         .with_concurrency(1)
         .with_claim_limit(1);
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(runtime.scheduler().inner.done_len(), 1);
     assert_eq!(runtime.scheduler().inner.processing_len(), 0);
@@ -494,7 +494,7 @@ async fn request_concurrency_above_the_default_is_not_clamped() {
         .build()
         .with_concurrency(concurrency);
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(max_active.load(Ordering::SeqCst), concurrency);
 }
@@ -517,7 +517,7 @@ async fn remote_scheduler_consumes_existing_requests_without_creating_a_seed() {
         .with_spider(ConsumeSpider::new(starts.clone()))
         .build();
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(starts.load(Ordering::SeqCst), 0);
     assert_eq!(runtime.scheduler().inner.trace_len(), 1);
@@ -551,7 +551,7 @@ async fn remote_rules_trace_uses_worker_openai_without_persisting_it() {
         .with_spider(EmptySpider::new())
         .build();
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(runtime.scheduler().inner.done_len(), 1);
     assert_eq!(runtime.scheduler().inner.failed_len(), 0);
@@ -578,7 +578,7 @@ async fn remote_rules_trace_without_worker_openai_records_the_failure() {
         .with_spider(EmptySpider::new())
         .build();
 
-    runtime.start_until_idle().await.unwrap();
+    runtime.idle().await.unwrap();
 
     assert_eq!(runtime.scheduler().inner.done_len(), 0);
     assert_eq!(runtime.scheduler().inner.failed_len(), 1);

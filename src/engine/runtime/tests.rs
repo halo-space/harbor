@@ -765,7 +765,7 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
 }
 
 #[tokio::test]
-async fn start_until_idle_uses_the_configured_idle_interval() {
+async fn idle_uses_the_configured_idle_interval() {
     let interval = Duration::from_millis(80);
     let (tx, events) = crate::harbor::tx::channel(MAX_EVENTS);
     drop(tx);
@@ -786,7 +786,7 @@ async fn start_until_idle_uses_the_configured_idle_interval() {
     })
     .with_idle_interval(interval);
 
-    tokio::time::timeout(Duration::from_secs(2), runtime.start_until_idle())
+    tokio::time::timeout(Duration::from_secs(2), runtime.idle())
         .await
         .expect("Engine did not stop after Scheduler became idle")
         .unwrap();

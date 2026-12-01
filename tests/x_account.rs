@@ -150,7 +150,7 @@ async fn x_account_rules_fetch_real_posts_and_follow_next_token() {
         .with_store(Jsonl::with_dir(&output_dir))
         .build();
 
-    engine.start_until_idle().await.unwrap();
+    engine.idle().await.unwrap();
     assert_eq!(engine.scheduler().failed_len(), 0);
     let trace_id = engine.scheduler().trace_ids().into_iter().next().unwrap();
     let stats = engine.scheduler().trace_stats(&trace_id);

@@ -113,7 +113,7 @@ async fn eastmoney_fund_rules_run_full_graph() {
         .build()
         .with_concurrency(4);
 
-    engine.start_until_idle().await.unwrap();
+    engine.idle().await.unwrap();
 
     assert_eq!(
         engine.scheduler().failed_len(),

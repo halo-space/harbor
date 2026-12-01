@@ -40,9 +40,10 @@ collects the paged ranking plus daily detail pages, while
 run. The daily/one-time schedule is created by the external Scheduler or Cron service; the Rules DSL
 only describes the Request graph.
 
-`halo-harbor-worker` is a generic Worker library. The application assembles it with a concrete
-Scheduler through `Engine::with_scheduler(...)`; Memory, Redis, MySQL, and PostgreSQL are replaceable Scheduler
-implementations and are not selected through Worker environment variables.
+`halo-harbor-worker` is a generic long-running Worker library. The application assembles it with a concrete
+Scheduler through `worker::Engine::with_scheduler(...)`; Memory, Redis, MySQL, and PostgreSQL are replaceable
+Scheduler implementations and are not selected through Worker environment variables. For local code-mode
+execution, use the core `halo::harbor::engine::Engine` directly.
 Each Scheduler owns its own registration, heartbeat, claiming, recovery, and settlement behavior.
 
 The smallest Engine assembly is:
@@ -64,8 +65,9 @@ For an external application, the core runtime and contrib implementations are se
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.11" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.1" }
+halo = { package = "halo-harbor", version = "0.1.13" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.3" }
+worker = { package = "halo-harbor-worker", version = "0.2.13" }
 ```
 
 Use the core and contrib APIs through their respective crate roots:
@@ -127,5 +129,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 Browser tests require `WEBDRIVER_URL`; X API account tests require `X_USERNAME` and `X_BEARER_TOKEN`. A failure in an external acceptance test only reports an issue with that real service or environment; it does not indicate a failure in the default deterministic test suite.
 
-Published versions are `halo-harbor 0.1.11`, `halo-harbor-contrib 0.4.1`,
-`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.2.11`. The project uses the MIT license.
+Published versions are `halo-harbor 0.1.13`, `halo-harbor-contrib 0.4.3`,
+`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.2.13`. The project uses the MIT license.
