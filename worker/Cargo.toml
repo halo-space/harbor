@@ -1,6 +1,6 @@
 [package]
 name = "halo-harbor-worker"
-version = "0.2.12"
+version = "0.2.13"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,5 +11,5 @@ repository = "https://github.com/halo-space/harbor"
 name = "worker"
 
 [dependencies]
-harbor = { package = "halo-harbor", path = "..", version = "0.1.12" }
+harbor = { package = "halo-harbor", path = "..", version = "0.1.13" }
 tokio = { workspace = true }
