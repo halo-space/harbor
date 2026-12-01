@@ -5,11 +5,8 @@ use halo_harbor_contrib::store::redis::Redis;
 
 #[test]
 fn redis_item_store_uses_the_public_contrib_path() {
-    let store = Redis::with_namespace("redis://127.0.0.1/", "harbor")
-        .unwrap()
-        .with_topic("items")
-        .unwrap();
-    assert_eq!(store.topic_key(), "harbor:items");
+    let store = Redis::with_namespace("redis://127.0.0.1/", "harbor").unwrap();
+    assert_eq!(store.topic_key("items"), "harbor:items");
 }
 
 #[test]

@@ -105,6 +105,10 @@ fn default_store_path() -> String {
 ///
 /// Implementations must honor `Config::timeout` and `Config::max_body_bytes` and
 /// write the actual downloaded byte count to each media object's `size` field.
+/// The framework may call this method again with the same Item after an error.
+/// Implementations must stage their changes and leave the Item logically
+/// unchanged when returning `Err`; the framework does not snapshot or roll back
+/// Item values.
 pub trait AttachmentDownloader: Send + Sync {
     fn download<'a>(
         &'a self,

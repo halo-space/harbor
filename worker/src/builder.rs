@@ -70,6 +70,13 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         }
     }
 
+    pub fn with_topic(self, topic: impl Into<String>) -> Self {
+        Engine {
+            config: self.config,
+            engine: self.engine.with_topic(topic),
+        }
+    }
+
     pub fn with_middleware<M>(self, name: impl Into<String>, middleware: M) -> Self
     where
         M: middleware::Middleware + 'static,

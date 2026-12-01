@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 const DEFAULT_NAMESPACE: &str = "crawler";
-const DEFAULT_TOPIC: &str = "items";
 
 /// A Redis-backed Item Store.
 ///
@@ -14,7 +13,6 @@ pub struct Redis {
     client: redis::Client,
     connection: Mutex<Option<redis::aio::ConnectionManager>>,
     namespace: String,
-    topic: String,
 }
 
 /// The message written to the Redis Item queue.
@@ -29,7 +27,7 @@ pub struct Record {
 }
 
 impl Redis {
-    /// Creates a Redis Item Store with the default `crawler:items` topic.
+    /// Creates a Redis Item Store with the default `crawler` namespace.
     pub fn new(url: impl Into<String>) -> Result<Self, redis::RedisError> {
         Self::with_namespace(url, DEFAULT_NAMESPACE)
     }
@@ -45,28 +43,15 @@ impl Redis {
             client: redis::Client::open(url.into())?,
             connection: Mutex::new(None),
             namespace,
-            topic: DEFAULT_TOPIC.to_string(),
         })
-    }
-
-    /// Selects the topic used for Item messages.
-    pub fn with_topic(mut self, topic: impl Into<String>) -> Result<Self, redis::RedisError> {
-        let topic = topic.into();
-        validate_key_part(&topic, "topic")?;
-        self.topic = topic;
-        Ok(self)
     }
 
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    pub fn topic(&self) -> &str {
-        &self.topic
-    }
-
-    pub fn topic_key(&self) -> String {
-        format!("{}:{}", self.namespace, self.topic)
+    pub fn topic_key(&self, topic: &str) -> String {
+        format!("{}:{topic}", self.namespace)
     }
 
     async fn manager(&self) -> Result<redis::aio::ConnectionManager, item::Error> {
@@ -109,6 +94,16 @@ impl item::Store for Redis {
         if payload.items.is_empty() {
             return Ok(());
         }
+        let topic = payload
+            .vals
+            .get("topic")
+            .and_then(serde_json::Value::as_str)
+            .filter(|topic| !topic.is_empty())
+            .ok_or_else(|| {
+                item::Error::Message("Item Payload requires a non-empty topic".to_string())
+            })?;
+        validate_key_part(topic, "topic")
+            .map_err(|error| item::Error::Message(error.to_string()))?;
 
         let mut connection = self.manager().await?;
         let mut messages = Vec::with_capacity(payload.items.len());
@@ -125,7 +120,7 @@ impl item::Store for Redis {
         }
 
         let mut command = redis::cmd("RPUSH");
-        command.arg(self.topic_key());
+        command.arg(self.topic_key(topic));
         for message in messages {
             command.arg(message);
         }
@@ -158,11 +153,8 @@ mod tests {
 
     #[test]
     fn topic_key_uses_only_namespace_and_topic() {
-        let store = Redis::with_namespace("redis://127.0.0.1/", "harbor")
-            .unwrap()
-            .with_topic("items")
-            .unwrap();
-        assert_eq!(store.topic_key(), "harbor:items");
+        let store = Redis::with_namespace("redis://127.0.0.1/", "harbor").unwrap();
+        assert_eq!(store.topic_key("items"), "harbor:items");
     }
 
     #[test]

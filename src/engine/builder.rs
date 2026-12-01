@@ -17,6 +17,7 @@ pub struct Engine<S = scheduler::Memory, D = downloader::Downloader, P = (), O =
     pub(super) middlewares: Vec<middleware::Spec>,
     pub(super) attachment: Option<crate::item::attachment::Config>,
     pub(super) load: Option<Arc<dyn crate::load::Load>>,
+    pub(super) topic: Option<String>,
 }
 
 impl Engine<scheduler::Memory, downloader::Downloader, (), crate::item::Jsonl> {
@@ -33,6 +34,7 @@ impl Engine<scheduler::Memory, downloader::Downloader, (), crate::item::Jsonl> {
             middlewares: Vec::new(),
             attachment: None,
             load: None,
+            topic: None,
         }
     }
 }
@@ -56,6 +58,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             middlewares: self.middlewares,
             attachment: self.attachment,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -71,6 +74,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             middlewares: self.middlewares,
             attachment: self.attachment,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -89,6 +93,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             middlewares: self.middlewares,
             attachment: self.attachment,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -104,6 +109,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             ai: self.ai,
             middlewares: self.middlewares,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -119,6 +125,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             middlewares: self.middlewares,
             attachment: self.attachment,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -127,6 +134,12 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         L: crate::load::Load + 'static,
     {
         self.load = Some(Arc::new(load));
+        self
+    }
+
+    /// Sets the fallback Item Store topic for code-mode spiders.
+    pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
+        self.topic = Some(topic.into());
         self
     }
 
@@ -176,7 +189,13 @@ where
         let run_init = (self.load.is_none() && self.scheduler.initializes_run()).then(|| {
             let task_id = spider.name().to_string();
             let trace_id = crate::trace::next_id();
-            spider.tx().set_trace(task_id.clone(), trace_id.clone());
+            let topic = self
+                .topic
+                .clone()
+                .unwrap_or_else(|| spider.name().to_string());
+            spider
+                .tx()
+                .set_trace(task_id.clone(), trace_id.clone(), topic);
             (task_id, trace_id, self.attachment.clone())
         });
         let executor = engine::executor::Executor::new(Arc::new(spider), self.schemas, self.ai);

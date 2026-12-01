@@ -523,6 +523,17 @@ pub(super) async fn init_task<S>(
 where
     S: scheduler::Scheduler + scheduler::Init + 'static,
 {
+    init_task_with_topic(scheduler, message, None).await
+}
+
+pub(super) async fn init_task_with_topic<S>(
+    scheduler: Arc<S>,
+    message: crate::load::Message,
+    fallback_topic: Option<String>,
+) -> Result<(), crate::Error>
+where
+    S: scheduler::Scheduler + scheduler::Init + 'static,
+{
     message
         .validate()
         .map_err(|error| crate::Error::message(error.to_string()))?;
@@ -532,10 +543,11 @@ where
         .as_ref()
         .ok_or_else(|| crate::Error::message("loaded task configuration must contain DSL"))?;
     let requests = config
-        .initial_requests(
+        .initial_requests_with_topic(
             message.task_id.clone(),
             message.trace_id.clone(),
             message.snapshot.params.clone(),
+            fallback_topic.as_deref(),
         )
         .map_err(crate::Error::Config)?;
     scheduler
@@ -552,6 +564,17 @@ where
     S: scheduler::Scheduler + scheduler::Init + 'static,
 {
     Box::pin(init_task(scheduler, message))
+}
+
+pub(super) fn task_initializer_with_topic<S>(
+    scheduler: Arc<S>,
+    message: crate::load::Message,
+    fallback_topic: Option<String>,
+) -> Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>
+where
+    S: scheduler::Scheduler + scheduler::Init + 'static,
+{
+    Box::pin(init_task_with_topic(scheduler, message, fallback_topic))
 }
 
 fn lifecycle_result(

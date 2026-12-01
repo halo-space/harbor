@@ -15,11 +15,11 @@
 
 状态：已确认，已实现
 
-当前实现：
+修复前表现：
 
 - 每次 Request 执行都会创建新的统计增量，并增加节点 `total`。
 - Request 失败后进入队列重试，下一次领取会再次增加 `total`。
-- Memory、MySQL、Redis 都会在每次结算时合并当前 Payload 的统计。
+- Memory、MySQL、Redis 曾经会在每次结算时合并当前 Payload 的统计。
 
 相关代码：
 
@@ -29,7 +29,7 @@
 - `contrib/src/scheduler/mysql/settle.rs`
 - `contrib/src/scheduler/redis/scripts/failure.lua`
 
-问题：
+历史问题：
 
 如果统计语义是“逻辑 Request 数量”，同一个 Request 多次失败会被重复计入 `total`、`download` 等字段，最终统计会大于真实 URL 数量。
 
@@ -41,10 +41,16 @@
 - `done`、`filter`、`dedup`、`validate` 和 `download` 只在该逻辑 Request 最终结算时累计。
 - 一条逻辑 Request 的最终结果只进入 `done / filter / dedup / validate / download` 其中一个字段。
 - Request 最终成功时累计 `done`；Request 最终失败时累计对应的最终失败原因。
-- `items` 复用同一个 `Counter`；其中 `items.download` 只表示附件下载最终失败。
+- `items` 复用同一个 `Counter`；`download` 只表示 Request 下载最终失败，不表示附件下载失败。
 - Item 提交失败不新增 `store` 字段，继续通过 `error_item` 和日志表达。
 - 重试中的中间失败不写入 `trace_stats`，只保留在当前执行过程和日志中。
 - Memory、Redis、MySQL 必须使用相同的统计语义。
+
+当前复查：
+
+- 当前实现只在 Request 最终成功或最终失败时合并统计增量。
+- 重试中的中间失败不会写入最终统计。
+- 相关实现和回归测试已覆盖，保留本项用于记录统计合同。
 
 修复方向：
 
@@ -84,14 +90,14 @@
 - DSL、配置、初始 Request 生成等非临时错误不重试，直接记录终态错误。
 - 重试耗尽后记录 `task_id / trace_id / error`，不自动重新入队，由人工处理。
 
-残余架构风险（待讨论）：
+残余架构风险（按约定保留）：
 
 - 当前语义是配置队列的 at-most-once 消费：`load()` 返回后消息即视为已移除。
 - Redis 使用 `LPOP`；消息反序列化失败、运行时校验失败或初始化最终失败时，原消息不会恢复。
 - 如果外部没有保留任务配置的持久化事实源，Worker 崩溃或初始化失败可能造成配置任务永久丢失。
-- 这不是当前实现遗漏，而是“消费即移除”边界带来的可靠性取舍，需要明确是否接受。
+- 这不是当前实现遗漏，而是“消费即移除”边界带来的可靠性取舍，当前版本按约定接受。
 
-修复方向：
+已处理方式：
 
 保留 Load 的消费即移除语义，只在 Worker 的任务初始化阶段增加有限的 Scheduler 临时错误重试。
 
@@ -284,7 +290,7 @@ Memory 提供显式 `Memory::cleanup(before)`，清理超过截止时间的终�
 
 ### 9. `download` Middleware 与 AttachmentDownloader 的边界容易误解
 
-状态：已确认
+状态：已确认，已实现
 
 当前实现：
 
@@ -304,9 +310,15 @@ Memory 提供显式 `Memory::cleanup(before)`，清理超过截止时间的终�
 - `with_middleware("download", ...)` 只控制下载流程，不替换下载器。
 - 用户需要替换下载实现时，使用 `with_attachment_downloader(...)`。
 
+实现结果：
+
+- `before_item` 的 `download` Middleware 支持按实例 `skip: true` 跳过附件下载。
+- 自定义 `AttachmentDownloader` 通过 `with_attachment_downloader(...)` 注入。
+- `rules_node_can_skip_item_download_middleware` 已覆盖跳过下载路径。
+
 ### 10. Cron 当前只有表达式解析能力
 
-状态：已确认
+状态：已确认，已实现
 
 职责边界：
 
@@ -327,14 +339,21 @@ Memory 提供显式 `Memory::cleanup(before)`，清理超过截止时间的终�
 
 `halo_harbor_contrib::cron` 只提供表达式解析、到期判断和 `next_time` 计算，不提供完整 Cron 控制面。
 
-### 11. 删除 Master API 后的文档残留检查
+实现结果：
+
+- `Crontab` 支持五位表达式和 IANA 时区。
+- `next_at` 和 `next_time` 已覆盖下一次执行时间计算。
+- `halo_harbor_contrib::cron` 不创建 Request、不调用 Worker、不管理 Scheduler。
+- Cron 相关单元测试 3/3 通过。
+
+### 11. 删除旧控制面设计后的文档残留检查
 
 状态：已处理（仅本地忽略的设计文档）
 
 问题：
 
-Master API、ApiScheduler 等旧设计已经不属于当前 Harbor 架构。文档如果继续保留这些名称，
-会把已经删除的调度模式重新带回实现和使用说明。
+已经删除的旧控制面设计不属于当前 Harbor 架构。文档如果继续保留旧名称，会把已经删除的调度
+模式重新带回实现和使用说明。
 
 当前复查结果：
 
@@ -344,7 +363,7 @@ Master API、ApiScheduler 等旧设计已经不属于当前 Harbor 架构。文�
 
 验证：
 
-- `rg -n -i 'api.?scheduler|master.?api|apischeduler|scheduler/api' docs README* src contrib worker examples tests` 无结果。
+- 旧控制面关键词扫描无结果。
 
 ### 12. Release 重试需要幂等
 
@@ -408,7 +427,7 @@ Harbor 自己的 YAML 入口已切换到 `serde-saphyr 3.0.0-rc.1`。它直接�
 
 ### 14. 外部真实环境验收未纳入默认自动化
 
-状态：已处理，待接入具备依赖的 CI 环境
+状态：已处理，按约定保留
 
 问题：
 
@@ -426,9 +445,17 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - 保留默认测试的离线确定性。
 - 已增加 `scripts/acceptance.sh`，提供 `network / browser / x-account / all` 四种入口；
   缺少依赖时明确跳过并给出原因。
-- 在具备服务和凭据的 CI 环境中单独执行，不把账号、Cookie、Token 或外部数据写入仓库。
+- 不增加默认 CI 的外部服务依赖，也不新增手动 CI Workflow。
+- 真实验收由具备对应服务和凭据的环境直接执行脚本完成。
 
-## 待讨论问题
+最近验收：
+
+- 真实 EastMoney 列表、详情和 JSON 解析测试通过。
+- 真实 HTTP POST 测试通过。
+- 使用本机 ChromeDriver 158 的 EastMoney Browser 完整 Graph 测试通过。
+- X 公开主页 Browser 测试重跑通过；首次运行受公开页面加载时序影响失败，未形成稳定代码失败。
+
+## 已确认保留的边界
 
 ### 15. RedisBloom 去重接受概率性误判
 
@@ -596,6 +623,142 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - Browser 不支持使用 Authorization、X-Token 等敏感 Header 调用 API。
 - 认证使用 Cookie、`spider.login`、Request `vals` 和登录后的 Session Cookie。
 - 后续如需支持敏感 Header，必须设计按 Request 隔离的 CDP 请求拦截，不在第一版扩展。
+
+### 22. 自定义附件下载器失败后的 Item 状态
+
+状态：已确认，已实现
+
+优先级：P2
+
+问题：
+
+- `Registry` 会使用同一个 Item 重试附件下载。
+- 自定义 `AttachmentDownloader` 如果已经修改 Item，再返回错误，下一次重试会继续使用这份部分修改后的 Item。
+- `AttachmentDownloader` 没有快照、回滚或失败后状态恢复接口。
+- 内置 `Local` 实现会先修改临时值，全部成功后才写回 Item；本问题主要针对自定义实现。
+
+相关代码：
+
+- `src/middleware/registry.rs`
+- `src/item/attachment.rs`
+- `src/item/contract.rs`
+
+已确定边界：
+
+- `AttachmentDownloader` 返回 `Err` 时不得修改 Item。
+- 只有返回 `Ok(())` 后，下载器对 Item 的修改才算生效。
+- 框架不增加 Item 快照、回滚或新的 Item 类型。
+- 内置和自定义下载器都遵守同一条失败状态约束。
+
+实现结果：
+
+- `AttachmentDownloader` 公共 trait 已明确失败时不得修改 Item。
+- 内置 `Local` 先处理临时值，全部成功后才写回 Item。
+- 框架不增加 Item 快照、回滚或新的 Item 类型。
+
+验收要求：
+
+- 自定义下载器实现必须保证失败后下一次重试看到的 Item 仍是失败前状态。
+- 自定义下载器成功后，修改后的媒体信息可以继续进入 Item Store。
+
+### 23. 附件下载最终失败的统计口径
+
+状态：已确认，已实现
+
+优先级：P2
+
+问题：
+
+- 附件下载重试耗尽后记录错误日志，并继续提交 Item。
+- Item 仍会进入 Store，并累计 `items.done`。
+- 附件下载失败不增加 `items.download`。
+- `items.download` 只表示 Request 下载最终失败。
+
+相关代码：
+
+- `src/middleware/registry.rs`
+- `src/engine/event/item.rs`
+- `src/stats/counter.rs`
+
+已确定边界：
+
+- 附件下载失败仍算 Item 成功，并保留原始媒体信息。
+- 附件下载失败不阻止 Store 提交。
+- 附件下载失败只通过错误日志表达，不写入 `items.download`。
+
+实现结果：
+
+- 当前 `before_item` 附件下载耗尽重试后保留 Item，并继续进入 Store。
+- 当前附件失败路径不会调用 Request 的 `download` 统计，也不会改变 Request 状态。
+- `exhausted_attachment_download_retries_keep_request_successful` 已覆盖附件失败不影响 Request 成功。
+
+### 24. Request 级 topic 是否可以覆盖代码模式 topic
+
+状态：已确认，已实现
+
+优先级：P2
+
+问题：
+
+- 当前代码模式通过 `Engine::with_topic(...)` 设置默认 topic。
+- `Tx::request()` 会把 Trace 中的 vals 补充到 Request；如果 Request 已经存在同名 `topic`，会保留 Request 原值。
+- 因此代码模式可以通过单条 Request 的 `vals.topic` 覆盖 `with_topic(...)` 的值。
+- DSL 模式已禁止在 start 和 edge Request 的 vals 中直接定义 `topic`。
+
+相关代码：
+
+- `src/harbor/tx.rs`
+- `src/engine/builder.rs`
+- `src/config/validate/harbor.rs`
+- `src/config/validate/graph.rs`
+
+已确定边界：
+
+- `topic` 是 Spider 级存储路由配置，不允许 Request 级覆盖。
+- DSL 的 `spider.topic` 优先于代码模式的 `Engine::with_topic(...)`。
+- 没有 DSL topic 时使用 `Engine::with_topic(...)`；两者都没有时使用 Spider `name()`。
+- DSL 和代码模式都禁止通过普通 Request `vals.topic` 改写最终 topic。
+- 如果未来需要动态 topic，另设计明确 API，不复用普通 `vals`。
+
+验证：
+
+- DSL topic 覆盖代码模式 fallback topic。
+- 代码模式 Request 不能通过 `vals.topic` 覆盖 `with_topic(...)`。
+- 没有显式 topic 时回退到 Spider `name()`。
+
+实现结果：
+
+- `Tx::request()` 现在强制使用 Trace 中的 Spider 级 topic。
+- 已增加 Request 级 `vals.topic` 不能覆盖 Trace topic 的回归测试。
+
+### 25. Redis claim 后损坏 Request 的处理
+
+状态：已确认，已实现
+
+优先级：P2
+
+问题：
+
+- 无效 Request 不得进入 Redis 队列；配置、DSL、Node、URL、Snapshot 结构等可验证问题必须在入队前拒绝。
+- 批量入队时，只要有一条 Request 无法生成合法存储记录，整批不写入，避免部分入队。
+- Redis claim 后如果仍发现记录无法反序列化，或缺少 `segment` / `version`，说明 Redis 存储数据已损坏。
+- 正常业务失败，例如 HTTP 404、解析失败和附件下载失败，不属于入队错误，按执行阶段处理。
+
+相关代码：
+
+- `contrib/src/scheduler/redis/request.rs`
+
+已确定边界：
+
+- 入队前拒绝所有可验证的无效 Request。
+- claim 阶段发现的存储结构异常不进入业务重试，不新增死信或隔离状态。
+- 正常 Request 继续执行；损坏记录记录完整错误日志，由人工清理。
+
+实现结果：
+
+- Redis 入队会先完成整批 Request 的校验、Snapshot 转换和序列化，再执行 Redis 写入脚本。
+- 任一 Request 无法生成合法存储记录时，整批在写入前失败，不会部分入队。
+- claim 阶段发现无法识别身份的损坏记录时，不进入业务重试，不新增死信或隔离状态，保留错误日志供人工清理。
 
 ## 外部验收测试
 

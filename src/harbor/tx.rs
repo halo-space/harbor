@@ -93,9 +93,14 @@ impl Tx {
         })
     }
 
-    pub(crate) fn set_trace(&self, task_id: impl Into<String>, trace_id: impl Into<String>) {
+    pub(crate) fn set_trace(
+        &self,
+        task_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        topic: impl Into<String>,
+    ) {
         assert!(
-            self.trace.set(Trace::new(task_id, trace_id)).is_ok(),
+            self.trace.set(Trace::new(task_id, trace_id, topic)).is_ok(),
             "Tx Trace can only be initialized once"
         );
     }
@@ -115,6 +120,9 @@ impl Tx {
                         .vals
                         .entry(name.clone())
                         .or_insert_with(|| value.clone());
+                }
+                if let Some(topic) = context.trace.vals.get("topic") {
+                    request.vals.insert("topic".to_string(), topic.clone());
                 }
             }
         }
@@ -196,11 +204,17 @@ impl Tx {
 }
 
 impl Trace {
-    fn new(task_id: impl Into<String>, trace_id: impl Into<String>) -> Self {
+    fn new(
+        task_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        topic: impl Into<String>,
+    ) -> Self {
+        let mut vals = HashMap::new();
+        vals.insert("topic".to_string(), serde_json::Value::String(topic.into()));
         Self {
             task_id: task_id.into(),
             trace_id: trace_id.into(),
-            vals: HashMap::new(),
+            vals,
         }
     }
 
@@ -338,6 +352,27 @@ mod tests {
         let id = uuid::Uuid::parse_str(item.id()).unwrap();
 
         assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+    }
+
+    #[tokio::test]
+    async fn trace_topic_overrides_request_topic() {
+        let (tx, mut accepted, _actor) = test_channel(1, 1);
+        tx.set_trace("task-1", "trace-1", "spider-topic");
+        let send = tokio::spawn(async move {
+            let mut request = net::Request::follow("https://example.com").unwrap();
+            request
+                .vals
+                .insert("topic".to_string(), serde_json::json!("request-topic"));
+            tx.request(vec![request]).await
+        });
+
+        let Accepted { kind, reply } = accepted.recv().await.unwrap();
+        let Kind::Requests { requests, .. } = kind else {
+            panic!("expected request event");
+        };
+        assert_eq!(requests[0].vals["topic"], serde_json::json!("spider-topic"));
+        complete(reply);
+        send.await.unwrap().unwrap();
     }
 
     #[tokio::test]

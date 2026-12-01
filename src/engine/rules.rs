@@ -22,6 +22,7 @@ pub struct Rules<S, D, P, O = crate::item::Jsonl> {
     pub(super) ai: Option<Arc<crate::ai::OpenAI>>,
     pub(super) middlewares: Vec<middleware::Spec>,
     pub(super) load: Option<Arc<dyn crate::load::Load>>,
+    pub(super) topic: Option<String>,
 }
 
 impl<S, D, P, O> Rules<S, D, P, O> {
@@ -40,6 +41,7 @@ impl<S, D, P, O> Rules<S, D, P, O> {
             ai: self.ai,
             middlewares: self.middlewares,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -55,6 +57,7 @@ impl<S, D, P, O> Rules<S, D, P, O> {
             ai: self.ai,
             middlewares: self.middlewares,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -70,6 +73,7 @@ impl<S, D, P, O> Rules<S, D, P, O> {
             ai: self.ai,
             middlewares: self.middlewares,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -85,6 +89,7 @@ impl<S, D, P, O> Rules<S, D, P, O> {
             ai: self.ai,
             middlewares: self.middlewares,
             load: self.load,
+            topic: self.topic,
         }
     }
 
@@ -99,6 +104,12 @@ impl<S, D, P, O> Rules<S, D, P, O> {
         L: crate::load::Load + 'static,
     {
         self.load = Some(Arc::new(load));
+        self
+    }
+
+    /// Sets the fallback Item Store topic when the DSL does not define one.
+    pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
+        self.topic = Some(topic.into());
         self
     }
 
@@ -139,14 +150,26 @@ where
                 .or_else(|| validate_item_functions(spider.as_ref(), &self.config))
         });
         let validation_error = validation_error.flatten();
-        let config = Arc::new(self.config);
+        let fallback_topic = self.topic.clone();
+        let mut config = self.config;
+        if config.spider.topic.is_none() {
+            config.spider.topic.clone_from(&fallback_topic);
+        }
+        let config = Arc::new(config);
         let schemas = self.schemas;
         let executor =
             super::executor::Executor::new(Arc::clone(&spider), schemas.clone(), self.ai.clone());
         let trace_id = config.next_trace_id();
         let load_enabled = self.load.is_some();
         let task_initializer = self.load.as_ref().map(|_| {
-            Arc::new(super::runtime::task_initializer::<S>) as super::runtime::TaskInitializer<S>
+            let fallback_topic = fallback_topic.clone();
+            Arc::new(move |scheduler, message| {
+                super::runtime::task_initializer_with_topic(
+                    scheduler,
+                    message,
+                    fallback_topic.clone(),
+                )
+            }) as super::runtime::TaskInitializer<S>
         });
         let load_validator = self.load.as_ref().map(|_| {
             let spider = Arc::clone(&spider);

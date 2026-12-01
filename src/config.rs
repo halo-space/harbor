@@ -59,6 +59,16 @@ impl Config {
         trace_id: impl Into<String>,
         vals: HashMap<String, Value>,
     ) -> Result<Vec<Request>, Error> {
+        self.initial_requests_with_topic(task_id, trace_id, vals, None)
+    }
+
+    pub(crate) fn initial_requests_with_topic(
+        &self,
+        task_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        vals: HashMap<String, Value>,
+        fallback_topic: Option<&str>,
+    ) -> Result<Vec<Request>, Error> {
         self.validate()?;
 
         let task_id = task_id.into();
@@ -67,6 +77,7 @@ impl Config {
             .spider
             .topic
             .as_deref()
+            .or(fallback_topic)
             .unwrap_or(self.spider.name.as_str())
             .to_string();
         self.spider
@@ -568,6 +579,23 @@ item:
             panic!("expected a JSON body");
         };
         assert_eq!(body["page"], Value::from(2));
+    }
+
+    #[test]
+    fn initial_request_topic_prefers_dsl_then_engine_fallback() {
+        let config = Config::from_yaml(RULES).unwrap();
+        let fallback = config
+            .initial_requests_with_topic("task-1", "trace-1", HashMap::new(), Some("engine-topic"))
+            .unwrap();
+        assert_eq!(fallback[0].vals["topic"], "engine-topic");
+
+        let config =
+            Config::from_yaml(&RULES.replace("  name: books", "  name: books\n  topic: dsl-topic"))
+                .unwrap();
+        let dsl = config
+            .initial_requests_with_topic("task-1", "trace-1", HashMap::new(), Some("engine-topic"))
+            .unwrap();
+        assert_eq!(dsl[0].vals["topic"], "dsl-topic");
     }
 
     #[test]

@@ -16,7 +16,7 @@ impl Default for Config {
         Self {
             concurrency: 5,
             claim_limit: 5,
-            store_dir: PathBuf::from("./data/items"),
+            store_dir: PathBuf::from("."),
             download_modes: vec![Mode::Http],
             browser: BrowserConfig::default(),
         }
