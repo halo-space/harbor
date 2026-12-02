@@ -41,10 +41,7 @@ impl Store {
         }
         let schema = halo_validator::validator::Schema::from_json(schema.to_string())
             .map_err(|error| crate::item::Error::Message(error.to_string()))?;
-        let validator = Arc::new(
-            halo_validator::validator::Validator::try_with_schema(schema)
-                .map_err(|error| crate::item::Error::Message(error.to_string()))?,
-        );
+        let validator = Arc::new(halo_validator::validator::Validator::with_schema(schema));
         if let Err(error) = futures_executor::block_on(validator.check_map(&serde_json::json!({})))
             && !error.is_failed()
         {

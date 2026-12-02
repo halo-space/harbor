@@ -58,9 +58,9 @@ engine.start().await?;
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.14" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.4" }
-worker = { package = "halo-harbor-worker", version = "0.2.14" }
+halo = { package = "halo-harbor", version = "0.1.15" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.5" }
+worker = { package = "halo-harbor-worker", version = "0.2.15" }
 ```
 
 分别从两个 crate 根使用核心和 contrib API：
@@ -122,5 +122,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 其中 Browser 测试需要 `WEBDRIVER_URL`，X 账号接口测试需要 `X_USERNAME` 和 `X_BEARER_TOKEN`。外部测试失败只表示对应真实服务或运行环境未通过验收，不代表默认确定性测试失败。
 
-当前已发布版本为：`halo-harbor 0.1.14`、`halo-harbor-contrib 0.4.4`、
-`halo-harbor-macros 0.1.11`、`halo-harbor-worker 0.2.14`。项目使用 MIT License。
+当前已发布版本为：`halo-harbor 0.1.15`、`halo-harbor-contrib 0.4.5`、
+`halo-harbor-macros 0.1.11`、`halo-harbor-worker 0.2.15`。项目使用 MIT License。

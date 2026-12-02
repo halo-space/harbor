@@ -23,13 +23,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.1.14" }
+halo = { package = "halo-harbor", version = "0.1.15" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.4" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.5" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.2.14" }
+worker = { package = "halo-harbor-worker", version = "0.2.15" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "0.1.11" }

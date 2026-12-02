@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-openai",
  "bytes",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-contrib"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-worker"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "halo-harbor",
  "tokio",
@@ -1245,9 +1245,9 @@ dependencies = [
 
 [[package]]
 name = "halo-validator"
-version = "0.3.1"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09a1694e9fef5468c048c5d4d62d3f837ef0fbe277742c9bcb52b11010666be1"
+checksum = "4e7152cfab143cc96c1bbbb4ff7a36dc4321c33f4b40a0fea3fb545b5bc0ce8a"
 dependencies = [
  "halo-validator-derive",
  "http",
@@ -1262,9 +1262,9 @@ dependencies = [
 
 [[package]]
 name = "halo-validator-derive"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10b4c8ea87764d3b80bec8ba0ed01e9289ec9d48f47851671b3ce5e10951a02d"
+checksum = "7368bd43b800d4d57aba7518ff109dc5d4c68226a4447f62da22103bc4785bb2"
 dependencies = [
  "proc-macro2",
  "quote",
