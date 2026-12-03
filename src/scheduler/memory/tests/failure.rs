@@ -10,7 +10,7 @@ fn processing(request: &net::Request) -> payload::Payload {
 async fn failure_rejects_stats_overflow_without_partial_settlement() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 1;
+    request.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -141,12 +141,22 @@ async fn retryable_failure_does_not_update_stats_until_terminal() {
     scheduler.failure(&first_failure).await.unwrap();
     assert!(scheduler.trace_stats(TRACE).is_empty());
 
+    let stats = first_failure.stats.clone();
     let second = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     scheduler.ack(&processing(&second)).await.unwrap();
-    let mut final_failure = payload::Payload::for_request(&second, WORKER).failed("final");
-    final_failure.start_time = Some(3);
-    final_failure.end_time = Some(4);
-    final_failure.stats = first_failure.stats;
+    let mut second_failure = payload::Payload::for_request(&second, WORKER).failed("second");
+    second_failure.start_time = Some(3);
+    second_failure.end_time = Some(4);
+    second_failure.stats = stats.clone();
+    scheduler.failure(&second_failure).await.unwrap();
+    assert!(scheduler.trace_stats(TRACE).is_empty());
+
+    let third = scheduler.next_requests(1).await.unwrap().pop().unwrap();
+    scheduler.ack(&processing(&third)).await.unwrap();
+    let mut final_failure = payload::Payload::for_request(&third, WORKER).failed("final");
+    final_failure.start_time = Some(5);
+    final_failure.end_time = Some(6);
+    final_failure.stats = stats;
     scheduler.failure(&final_failure).await.unwrap();
 
     assert_eq!(scheduler.trace_stats(TRACE)["detail"].total, 1);
@@ -203,7 +213,7 @@ async fn failure_moves_to_failed_when_retry_budget_is_exhausted() {
 }
 
 #[tokio::test]
-async fn retry_counter_overflow_still_reaches_a_terminal_completion() {
+async fn an_invalid_large_retry_counter_still_reaches_a_terminal_completion() {
     let scheduler = memory();
     let request = request("https://example.com");
     scheduler
@@ -225,7 +235,6 @@ async fn retry_counter_overflow_still_reaches_a_terminal_completion() {
     failure.end_time = Some(2);
 
     scheduler.failure(&failure).await.unwrap();
-    scheduler.failure(&failure).await.unwrap();
 
     assert_eq!(scheduler.processing_len(), 0);
     assert_eq!(scheduler.queued_len(), 0);
@@ -233,7 +242,6 @@ async fn retry_counter_overflow_still_reaches_a_terminal_completion() {
     let errors = scheduler.errors();
     assert_eq!(errors.len(), 1);
     assert!(errors[0].contains("overflow"));
-    assert!(errors[0].contains("request retry overflow"));
 }
 
 #[tokio::test]

@@ -31,7 +31,7 @@ local function snapshot_retry_limit(key)
     if not ok or type(snapshot) ~= 'table' then return nil end
     local value = snapshot.max_retry_count
     if type(value) ~= 'number' or value ~= math.floor(value)
-        or value < 1 or value > MAX_RETRY_COUNT then
+        or value < 0 or value > MAX_RETRY_COUNT then
         return nil
     end
     return value
@@ -165,18 +165,20 @@ if redis.call('HGET', key, 'ack_version') ~= payload.version then return 'NOT_AC
 local mode = redis.call('HGET', key, 'mode')
 if mode ~= 'http' and mode ~= 'browser' then return 'CORRUPT_REQUEST_MODE' end
 local retry_count = parse_i32(redis.call('HGET', key, 'retry_count'), 0, 2147483647)
-local retry_limit = parse_i32(redis.call('HGET', key, 'retry_limit'), 1, MAX_RETRY_COUNT)
+local retry_limit = parse_i32(redis.call('HGET', key, 'retry_limit'), 0, MAX_RETRY_COUNT)
 local snapshot_limit = snapshot_retry_limit(key)
 if not retry_count or not retry_limit
-    or retry_count < 0 or retry_limit <= 0 or retry_count >= retry_limit then
+    or retry_count < 0 or retry_count > retry_limit then
     return 'CORRUPT_REQUEST_RETRY'
 end
 if not snapshot_limit or snapshot_limit ~= retry_limit then
     return 'CORRUPT_REQUEST_RETRY'
 end
-local retry = retry_count + 1
+local should_retry = retry_count < retry_limit
+local retry = retry_count
+if should_retry then retry = retry_count + 1 end
 local priority = nil
-if retry < retry_limit then
+if should_retry then
     priority = parse_i32(redis.call('HGET', key, 'priority'), -2147483648, 2147483647)
     if not priority then return 'CORRUPT_REQUEST_PRIORITY' end
 end
@@ -190,7 +192,7 @@ local exclusions = prefix .. 'pending_exclusions:' .. mode
 local ready_events = prefix .. 'ready_events:' .. mode
 if not has_type(failed_workers, 'list') then return 'CORRUPT_FAILED_WORKERS' end
 if redis.call('LLEN', failed_workers) > MAX_RETRY_COUNT then return 'CORRUPT_FAILED_WORKERS' end
-if retry < retry_limit then
+if should_retry then
     if not has_type(meta, 'hash') then return 'CORRUPT_META' end
     if not has_type(prefix .. 'queue:' .. mode .. ':ready', 'zset') then
         return 'CORRUPT_READY_QUEUE'
@@ -200,14 +202,14 @@ if retry < retry_limit then
 end
 
 local stats = {}
-if retry >= retry_limit then
+if not should_retry then
     local merged, stats_error = merged_stats()
     if not merged then return stats_error end
     stats = merged
 end
 
 local sequence = nil
-if retry < retry_limit then
+if should_retry then
     sequence = next_sequence()
     if not sequence then return 'SEQUENCE_OVERFLOW' end
 end
@@ -229,7 +231,7 @@ redis.call('HSET', completion,
     'task_id', payload.task_id, 'trace_id', payload.trace_id, 'node', payload.node,
     'worker_id', worker_id, 'state', payload.state, 'error', payload.error)
 
-if retry < retry_limit then
+if should_retry then
     local function pad(value, width)
         value = tostring(value)
         return string.rep('0', width - string.len(value)) .. value

@@ -116,8 +116,9 @@ Requests. Before returning a claim, the Worker recalculates the immutable Reques
 a mismatch follows the same recovery path and is never executed. A verified Snapshot retry limit
 cannot be overridden by the mutable Hash, and a failed recovery cannot withhold valid Requests from
 the same claim. A corrupt shared index type instead fails the claim explicitly before state mutation.
-A Request Snapshot must set `max_retry_count` within `1..=128`; the immutable Snapshot value controls
-recovery and the mutable Hash cannot expand it. The current key layout does not migrate an older Redis
+A Request Snapshot accepts `max_retry_count` within `0..=128`; it is the maximum number of times a
+failed Request may be re-enqueued. `0` means one execution with no re-enqueue, while `1` means one
+re-enqueue and at most two executions. The immutable Snapshot value controls recovery and the mutable Hash cannot expand it. The current key layout does not migrate an older Redis
 namespace; deployment starts with a new namespace.
 
 Failed-Worker eligibility is projected into a mode-scoped `pending_exclusions` ZSET. Ready selection
@@ -337,9 +338,9 @@ effective topic precedence is `DSL spider.topic`, then `Engine::with_topic(...)`
 `name()`. Harbor writes the effective value to the initial Request's `vals.topic`, carries it through
 descendant Requests, and exposes it as the routing value `Payload.vals["topic"]` to the Item Store. Other
 Request `vals` are not copied into the Payload. `start` and Request edges cannot override this reserved value.
-For every Rules Request, the shared Executor first calls the Rust Spider's `index(response.clone())`
-business entry and then interprets the DSL node selected by `Request.node`; this is one Executor path,
-not a Code/Rules Executor swap.
+For every Rules Request, the shared Executor directly interprets the DSL node selected by `Request.node`;
+it does not call the Rust Spider's Code-mode `index` entry. The same Executor path handles both modes,
+with the Trace Snapshot deciding whether the Request is Code or Rules.
 Every concrete Item derives `serde::Serialize`, `serde::Deserialize`, and `macros::Item`, rejects unknown
 serde fields, and explicitly owns one `#[serde(skip)] item::State`. The Item derive generates
 `from_values / state / state_mut`; business code does not write those adapter methods. Additional Item

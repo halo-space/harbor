@@ -202,12 +202,12 @@ impl Snapshot {
             return Err("queued Request Snapshot must not have an active lease".to_string());
         }
         if self.retry_count < 0
-            || self.max_retry_count <= 0
+            || self.max_retry_count < 0
             || self.max_retry_count > MAX_RETRY_COUNT
-            || self.retry_count >= self.max_retry_count
+            || self.retry_count > self.max_retry_count
         {
             return Err(format!(
-                "Request Snapshot retry fields must use at most {MAX_RETRY_COUNT} attempts"
+                "Request Snapshot retry fields must use at most {MAX_RETRY_COUNT} re-enqueues"
             ));
         }
         let mut workers = std::collections::HashSet::with_capacity(self.failed_workers.len());
@@ -450,6 +450,9 @@ graph:
 
     #[test]
     fn enforces_the_retry_limit_boundary() {
+        let default = request("https://example.com/default");
+        assert!(Snapshot::try_from(default).is_ok());
+
         let mut accepted = request("https://example.com/accepted");
         accepted.max_retry_count = MAX_RETRY_COUNT;
         assert!(Snapshot::try_from(accepted).is_ok());

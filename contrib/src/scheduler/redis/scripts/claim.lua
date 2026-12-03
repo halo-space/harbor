@@ -781,9 +781,9 @@ while scan_complete and #claimed < limit do
                     or not priority
                     or not retry_count
                     or not retry_limit
-                    or retry_limit <= 0
+                    or retry_limit < 0
                     or retry_limit > MAX_RETRY_COUNT
-                    or retry_count >= retry_limit
+                    or retry_count > retry_limit
                     or (failed_workers_type ~= 'none' and failed_workers_type ~= 'list')
                     or not next_time
                     or not string.match(next_time, '^%d+$')

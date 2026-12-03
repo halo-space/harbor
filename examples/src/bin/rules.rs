@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use halo::harbor::item::State;
-use halo::harbor::{config, engine, net};
+use halo::harbor::{config, engine};
 
 #[derive(serde::Deserialize, serde::Serialize, macros::Item)]
 #[serde(deny_unknown_fields)]
@@ -23,10 +23,6 @@ struct Newspaper;
 impl Newspaper {
     fn name(&self) -> &str {
         "newspaper-worker"
-    }
-
-    async fn index(&self, _response: net::Response) -> Result<(), halo::harbor::Error> {
-        Ok(())
     }
 
     #[item]

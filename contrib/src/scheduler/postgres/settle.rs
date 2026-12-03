@@ -146,9 +146,14 @@ impl Scheduler {
         let now = database_time(&mut transaction).await?;
         validate_execution(&request, payload, worker_id, now, self.lease, true)?;
         let retry_limit = trusted_retry_limit(&request, &payload.id)?;
-        let retry_count = request.retry_count.checked_add(1).ok_or_else(|| {
-            scheduler::Error::Message(format!("request retry overflow: {}", payload.id))
-        })?;
+        let should_retry = request.retry_count < retry_limit;
+        let retry_count = if should_retry {
+            request.retry_count.checked_add(1).ok_or_else(|| {
+                scheduler::Error::Message(format!("request retry overflow: {}", payload.id))
+            })?
+        } else {
+            request.retry_count
+        };
         let failed_workers = failed_workers(&mut transaction, &payload.id).await?;
         if !failed_workers
             .iter()
@@ -170,11 +175,11 @@ impl Scheduler {
             .map_err(sql_error)?;
         }
 
-        if retry_count >= retry_limit {
+        if !should_retry {
             merge_stats(&mut transaction, &payload.trace_id, counters).await?;
         }
         insert_completion(&mut transaction, payload, &request.leased_by).await?;
-        if retry_count < retry_limit {
+        if should_retry {
             sqlx::query::<Postgres>(
                 "INSERT INTO queues \
                  (request_id, mode, priority, next_time, created_time, updated_time) \
@@ -265,7 +270,7 @@ fn trusted_retry_limit(request: &Request, id: &str) -> Result<i32, scheduler::Er
         || snapshot.node != request.node
         || snapshot_mode(&snapshot.mode) != request.mode
         || snapshot.priority != request.priority
-        || !(1..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count)
+        || !(0..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count)
     {
         return Err(scheduler::Error::InvalidRequest {
             id: id.to_string(),

@@ -114,7 +114,7 @@ async fn retryable_failure_does_not_duplicate_stats() {
     super::run::init(&scheduler).await;
 
     let mut request = request::new("stats-retry-request", "https://example.com/stats-retry");
-    request.max_retry_count = 2;
+    request.max_retry_count = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

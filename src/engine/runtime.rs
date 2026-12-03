@@ -454,6 +454,7 @@ async fn load_tasks<S>(
                     tracing::error!(
                         task_id = %task_id,
                         trace_id = %trace_id,
+                        phase = "validation",
                         error = %error,
                         "loaded crawler task failed runtime validation"
                     );
@@ -466,6 +467,8 @@ async fn load_tasks<S>(
                     tracing::error!(
                         task_id = %task_id,
                         trace_id = %trace_id,
+                        phase = "scheduler_init",
+                        attempts = TASK_INIT_ATTEMPTS,
                         error = %error,
                         "failed to initialize loaded crawler task"
                     );
@@ -473,7 +476,7 @@ async fn load_tasks<S>(
             }
             Ok(None) => return,
             Err(error) => {
-                tracing::warn!(error = %error, "failed to load a crawler task configuration");
+                tracing::warn!(phase = "load", error = %error, "failed to load a crawler task configuration");
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
@@ -499,6 +502,7 @@ where
                 tracing::warn!(
                     task_id = %message.task_id,
                     trace_id = %message.trace_id,
+                    phase = "scheduler_init",
                     attempt = attempt + 1,
                     delay_ms = delay.as_millis(),
                     error = %error,

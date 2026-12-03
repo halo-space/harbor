@@ -47,6 +47,11 @@ serde-saphyr = "3.0.0-rc.1"
 等待，有任务时继续执行，通过 Ctrl-C 或 SIGTERM 停止。Scheduler、Downloader、Spider、Middleware
 和 Store 都从应用侧注入，Worker 不通过环境变量选择调度后端。
 
+Request 队列级重试使用 `max_retry_count`。它表示失败后最多重新入队的次数：`0` 表示失败一次
+后直接结束，`1` 表示最多重新入队一次，因此最多执行两次。DSL 在起始 Request 或边的
+`request` 下配置同名字段；代码模式使用 `Request::with_max_retry_count(...)`。它和
+Middleware 的 `with_retry(...)` 是两套独立机制。
+
 ## 2. 代码模式
 
 代码模式适合需要在 Rust 中自由编写解析逻辑的爬虫。
@@ -215,7 +220,7 @@ impl ArticleSpider {
         "article"
     }
 
-    // Rules 每条 Request 仍会经过这个入口。
+    // 仅代码模式使用 index；Rules 模式直接解释 DSL node。
     async fn index(&self, _response: net::Response) -> Result<(), halo::harbor::Error> {
         Ok(())
     }

@@ -167,21 +167,6 @@ impl AiCodeSpider {
     }
 }
 
-#[macros::harbor]
-struct AiRulesSpider;
-
-#[macros::harbor]
-impl AiRulesSpider {
-    fn name(&self) -> &str {
-        "ai-rules"
-    }
-
-    async fn index(&self, response: net::Response) -> Result<(), halo::harbor::Error> {
-        response.ai("extract metadata as JSON").await?;
-        Ok(())
-    }
-}
-
 #[macros::harbor(item = RulesItem)]
 impl RetryingRulesSpider {
     fn name(&self) -> &str {
@@ -561,16 +546,16 @@ async fn code_parse_retry_keeps_openai_after_scheduler_replacement() {
 }
 
 #[tokio::test]
-async fn rules_code_and_declarative_parsers_share_engine_openai() {
+async fn rules_declarative_parser_uses_engine_openai() {
     let _guard = ai_test_lock().lock().await;
-    let provider = ai::Server::start([r#"{"source":"code"}"#, r#"{"source":"rules"}"#]);
+    let provider = ai::Server::start([r#"{"source":"rules"}"#]);
     let openai =
         halo::harbor::ai::OpenAI::new(provider.base_url(), "engine-secret", "engine-model")
             .unwrap();
     let mut engine = engine::Engine::new()
         .with_ai(openai)
         .with_rules(ai_rules())
-        .with_spider(AiRulesSpider::new())
+        .with_spider(RulesSpider::new())
         .with_downloader(TestDownload)
         .build();
 
@@ -578,7 +563,7 @@ async fn rules_code_and_declarative_parsers_share_engine_openai() {
 
     assert_eq!(engine.scheduler().done_len(), 1);
     let requests = provider.finish();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1);
     requests.iter().for_each(assert_ai_request);
 }
 
@@ -2943,6 +2928,11 @@ struct LateEventSpider;
 struct DetachedItemSpider;
 
 #[macros::harbor]
+struct RulesIndexProbeSpider {
+    indexed: Arc<AtomicBool>,
+}
+
+#[macros::harbor]
 impl LateEventSpider {
     fn name(&self) -> &str {
         "late-event"
@@ -2965,6 +2955,18 @@ impl LateEventSpider {
                 tx.item(vec![TestItem::new()]).await.unwrap();
             });
         }
+        Ok(())
+    }
+}
+
+#[macros::harbor]
+impl RulesIndexProbeSpider {
+    fn name(&self) -> &str {
+        "rules-late-event"
+    }
+
+    async fn index(&self, _response: net::Response) -> Result<(), halo::harbor::Error> {
+        self.indexed.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -3619,7 +3621,7 @@ async fn stale_empty_claim_is_rechecked_after_detached_output() {
 }
 
 #[tokio::test]
-async fn detached_rules_output_keeps_trace_identity_and_topic() {
+async fn rules_does_not_invoke_spider_index() {
     let config = halo::harbor::config::Config::from_yaml(
         r#"
 spider:
@@ -3637,48 +3639,16 @@ graph:
 "#,
     )
     .unwrap();
-    let pushed_requests = Arc::new(Mutex::new(Vec::new()));
-    let records = Arc::new(Mutex::new(Vec::new()));
-    let pushed_items = Arc::new(Mutex::new(Vec::new()));
-    let scheduler = RecordingScheduler::new(pushed_requests.clone(), records);
-    let store = RecordingStore::new(pushed_items.clone());
+    let indexed = Arc::new(AtomicBool::new(false));
     let mut engine = engine::Engine::new()
-        .with_scheduler(scheduler)
-        .with_store(store)
         .with_rules(config)
-        .with_spider(LateEventSpider::new())
+        .with_spider(RulesIndexProbeSpider::new(indexed.clone()))
         .with_downloader(TestDownload)
         .build()
         .with_concurrency(1);
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), engine.idle())
-        .await
-        .expect("engine must drain detached Rules output")
-        .unwrap();
-
-    let pushed_requests = pushed_requests.lock().unwrap();
-    let (_, emitted) = pushed_requests
-        .iter()
-        .find(|(_, requests)| {
-            requests
-                .iter()
-                .any(|request| request.url.ends_with("/emitted"))
-        })
-        .unwrap();
-    assert_eq!(emitted[0].task_id, "rules-late-event");
-    assert!(!emitted[0].trace_id.is_empty());
-    assert_eq!(emitted[0].vals["account"], "account-001");
-    assert_eq!(emitted[0].vals["topic"], "rules-late-topic");
-    let trace_id = emitted[0].trace_id.clone();
-    drop(pushed_requests);
-
-    let items = pushed_items.lock().unwrap();
-    assert_eq!(items[0].task_id, "rules-late-event");
-    assert_eq!(items[0].trace_id, trace_id);
-    assert_eq!(items[0].vals["topic"], "rules-late-topic");
-    assert!(items[0].id.is_empty());
-    assert!(items[0].worker_id.is_empty());
-    assert!(items[0].node.is_empty());
+    engine.idle().await.unwrap();
+    assert!(!indexed.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

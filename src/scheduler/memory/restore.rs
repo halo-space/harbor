@@ -47,17 +47,16 @@ fn retry(
     {
         snapshot.failed_workers.push(worker_id.to_string());
     }
-    let Some(retry_count) = snapshot.retry_count.checked_add(1) else {
-        state.fail_snapshot(
-            &snapshot,
-            worker_id,
-            format!("{error}; request retry overflow"),
-        );
-        return;
-    };
-    snapshot.retry_count = retry_count;
-
-    if retry_count < snapshot.max_retry_count {
+    if snapshot.retry_count < snapshot.max_retry_count {
+        let Some(retry_count) = snapshot.retry_count.checked_add(1) else {
+            state.fail_snapshot(
+                &snapshot,
+                worker_id,
+                format!("{error}; request retry overflow"),
+            );
+            return;
+        };
+        snapshot.retry_count = retry_count;
         snapshot.state = net::State::Pending;
         snapshot.leased_by.clear();
         snapshot.lease_time = 0;

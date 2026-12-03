@@ -832,7 +832,7 @@ fn snapshot_retry_limit(claimed: &Claimed) -> Option<i32> {
         && snapshot.node == claimed.node
         && mode(&snapshot.mode) == claimed.mode
         && snapshot.priority == claimed.priority
-        && (1..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count);
+        && (0..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count);
     matches.then_some(snapshot.max_retry_count)
 }
 

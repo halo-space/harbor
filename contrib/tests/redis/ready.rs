@@ -52,7 +52,7 @@ async fn ready_events_follow_release_retry_and_terminal_settlement() {
     assert_clear(&server, &namespace, "retried").await;
 
     let mut terminal = request::new("terminal", "https://example.com/terminal");
-    terminal.max_retry_count = 1;
+    terminal.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![terminal]))
         .await

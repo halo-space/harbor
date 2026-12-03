@@ -98,7 +98,7 @@ graph:
 
     assert_eq!(started.load(Ordering::SeqCst), 0);
     assert_eq!(fetched.load(Ordering::SeqCst), 1);
-    assert_eq!(indexed.load(Ordering::SeqCst), 1);
+    assert_eq!(indexed.load(Ordering::SeqCst), 0);
 }
 
 struct LocalSpider {

@@ -131,7 +131,7 @@ where
     succeed(scheduler.as_ref(), &replayed[0]).await;
 
     let mut failed = request("replay-failed", "https://example.com/replay/failed");
-    failed.max_retry_count = 1;
+    failed.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![failed.clone()]))
         .await

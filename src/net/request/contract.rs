@@ -209,7 +209,7 @@ impl Request {
             leased_by: String::new(),
             lease_time: 0,
             retry_count: 0,
-            max_retry_count: 1,
+            max_retry_count: 0,
             failed_workers: Vec::new(),
             node: "index".to_string(),
             snapshot: None,
@@ -312,6 +312,12 @@ impl Request {
         self
     }
 
+    /// Sets the maximum number of times this Request may be re-enqueued after failure.
+    pub fn with_max_retry_count(mut self, count: i32) -> Self {
+        self.max_retry_count = count;
+        self
+    }
+
     pub fn wait_selector(mut self, selector: impl Into<String>) -> Self {
         self.wait_selector = selector.into();
         self
@@ -407,10 +413,10 @@ impl Request {
             return Err("new Request next_time must not be negative".to_string());
         }
         if self.retry_count != 0
-            || !(1..=super::snapshot::MAX_RETRY_COUNT).contains(&self.max_retry_count)
+            || !(0..=super::snapshot::MAX_RETRY_COUNT).contains(&self.max_retry_count)
         {
             return Err(format!(
-                "new Request requires retry_count 0 and max_retry_count between 1 and {}",
+                "new Request requires retry_count 0 and max_retry_count between 0 and {}",
                 super::snapshot::MAX_RETRY_COUNT
             ));
         }
@@ -578,6 +584,15 @@ mod tests {
     }
 
     #[test]
+    fn queue_retry_builder_counts_requeues() {
+        let request = Request::follow("https://example.com")
+            .unwrap()
+            .with_max_retry_count(2);
+
+        assert_eq!(request.max_retry_count, 2);
+    }
+
+    #[test]
     fn middleware_helpers_write_specs() {
         let request = Request::follow("https://example.com")
             .unwrap()
@@ -679,8 +694,8 @@ mod tests {
                 "new Request requires retry_count 0 and max_retry_count between",
             ),
             (
-                "zero retry limit",
-                |request| request.max_retry_count = 0,
+                "negative retry limit",
+                |request| request.max_retry_count = -1,
                 "new Request requires retry_count 0 and max_retry_count between",
             ),
             (

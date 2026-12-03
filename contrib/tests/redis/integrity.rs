@@ -185,7 +185,7 @@ async fn mutable_hash_cannot_override_the_snapshot_retry_limit() {
     super::run::init(&scheduler).await;
 
     let mut request = request::new("retry-limit", "https://example.com/retry-limit");
-    request.max_retry_count = 1;
+    request.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -223,9 +223,9 @@ async fn mutable_hash_cannot_override_the_snapshot_retry_limit() {
             .await
             .unwrap();
     assert_eq!(state, "3");
-    assert_eq!(retry_count, 1);
-    assert_eq!(retry_limit, 1);
-    assert_eq!(max_retry_count, 1);
+    assert_eq!(retry_count, 0);
+    assert_eq!(retry_limit, 0);
+    assert_eq!(max_retry_count, 0);
     assert!(!scheduler.has_pending_requests().await.unwrap());
 
     scheduler.close().await.unwrap();

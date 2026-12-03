@@ -75,7 +75,7 @@ if mode ~= 'http' and mode ~= 'browser' then return 'CORRUPT_REQUEST_MODE' end
 local retry_count = parse_i32(redis.call('HGET', key, 'retry_count'), 0, 2147483647)
 local trusted_max_retry = nil
 if snapshot_max_retry ~= '' then
-    trusted_max_retry = parse_i32(snapshot_max_retry, 1, MAX_RETRY_COUNT)
+    trusted_max_retry = parse_i32(snapshot_max_retry, 0, MAX_RETRY_COUNT)
     if not trusted_max_retry then return 'CORRUPT_REQUEST_RETRY' end
 end
 local quarantine = not retry_count or not trusted_max_retry
@@ -83,7 +83,7 @@ local quarantine = not retry_count or not trusted_max_retry
 local retry = not quarantine and (require_offline and 0
     or (preserve_retry and retry_count or retry_count + 1)) or nil
 local priority = nil
-if not quarantine and retry < trusted_max_retry then
+if not quarantine and (require_offline or retry < trusted_max_retry) then
     priority = parse_i32(redis.call('HGET', key, 'priority'), -2147483648, 2147483647)
     if not priority then return 'CORRUPT_REQUEST_PRIORITY' end
 end
@@ -101,7 +101,7 @@ if not reset_failed_workers
     reset_failed_workers = true
 end
 local reset_completion = not has_type(completion, 'hash')
-if not quarantine and retry < trusted_max_retry then
+if not quarantine and (require_offline or retry < trusted_max_retry) then
     if not has_type(KEYS[2], 'hash') then return 'CORRUPT_META' end
     if not has_type(prefix .. 'queue:' .. mode .. ':ready', 'zset') then
         return 'CORRUPT_READY_QUEUE'
@@ -111,7 +111,7 @@ if not quarantine and retry < trusted_max_retry then
 end
 
 local sequence = nil
-if not quarantine and retry < trusted_max_retry then
+if not quarantine and (require_offline or retry < trusted_max_retry) then
     sequence = next_sequence()
     if not sequence then return 'SEQUENCE_OVERFLOW' end
 end
@@ -141,7 +141,7 @@ if quarantine then
     return 'OK'
 end
 
-if retry < trusted_max_retry then
+if require_offline or retry < trusted_max_retry then
     local function pad(value, width)
         value = tostring(value)
         return string.rep('0', width - string.len(value)) .. value

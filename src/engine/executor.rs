@@ -78,9 +78,6 @@ where
                 return Self::parse_code(spider.as_ref(), &request, response).await;
             };
 
-            // Rules Requests always pass through the same Rust business entry
-            // before the declarative node is interpreted.
-            spider.index(response.clone()).await?;
             crate::engine::rules::executor::execute(
                 spider.as_ref(),
                 schemas,

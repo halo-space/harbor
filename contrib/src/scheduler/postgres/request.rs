@@ -927,14 +927,18 @@ async fn recover_claim(
     let Some(max_retry_count) = max_retry_count else {
         return quarantine_claim(transaction, claimed, &reason).await;
     };
-    let retry =
+    let should_retry = claimed.retry_count < max_retry_count;
+    let retry = if should_retry {
         claimed
             .retry_count
             .checked_add(1)
             .ok_or_else(|| scheduler::Error::InvalidRequest {
                 id: claimed.id.clone(),
                 message: format!("{reason}; request retry overflow"),
-            })?;
+            })?
+    } else {
+        claimed.retry_count
+    };
     record_failed_worker(transaction, &claimed.id, &claimed.leased_by).await?;
     record_failure(
         transaction,
@@ -948,7 +952,7 @@ async fn recover_claim(
     )
     .await?;
 
-    if retry < max_retry_count {
+    if should_retry {
         sqlx::query::<SqlPostgres>(
             "UPDATE requests SET state = 0, retry_count = $1, max_retry_count = $2, \
                     next_time = 0, \
@@ -1018,7 +1022,7 @@ fn trusted_retry_limit(
         && snapshot.node == node
         && mode(&snapshot.mode) == stored_mode
         && snapshot.priority == priority
-        && (1..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count);
+        && (0..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count);
     matches.then_some(snapshot.max_retry_count)
 }
 

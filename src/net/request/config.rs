@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub max_body_bytes: Option<u64>,
     #[serde(default)]
+    pub max_retry_count: Option<i32>,
+    #[serde(default)]
     pub wait_selector: String,
     #[serde(default)]
     pub dont_filter: Option<bool>,
@@ -49,6 +51,7 @@ impl fmt::Debug for Config {
             .field("method", &self.method)
             .field("timeout", &self.timeout)
             .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_retry_count", &self.max_retry_count)
             .field("wait_selector", &self.wait_selector)
             .field("dont_filter", &self.dont_filter)
             .field("headers_len", &self.headers.len())
@@ -88,6 +91,14 @@ impl Config {
         if self.max_body_bytes == Some(0) {
             return Err(Error::Message(format!(
                 "node {node} max_body_bytes must be positive"
+            )));
+        }
+        if let Some(max_retry_count) = self.max_retry_count
+            && !(0..=super::snapshot::MAX_RETRY_COUNT).contains(&max_retry_count)
+        {
+            return Err(Error::Message(format!(
+                "node {node} max_retry_count must be between 0 and {}",
+                super::snapshot::MAX_RETRY_COUNT
             )));
         }
         if !self.wait_selector.is_empty() {
@@ -174,6 +185,9 @@ impl Config {
             .unwrap_or_default();
         request.timeout = self.timeout;
         request.max_body_bytes = self.max_body_bytes;
+        if let Some(max_retry_count) = self.max_retry_count {
+            request.max_retry_count = max_retry_count;
+        }
         request.wait_selector.clone_from(&self.wait_selector);
         request.dont_filter = self.dont_filter.unwrap_or(false);
         if let Some(mode) = self.download_mode.as_deref() {
@@ -333,6 +347,20 @@ mod tests {
         config.apply_with(&mut request, |_| None).unwrap();
 
         assert_eq!(request.max_body_bytes, Some(4_096));
+    }
+
+    #[test]
+    fn validates_and_applies_the_queue_retry_limit() {
+        let config = serde_json::from_value::<Config>(serde_json::json!({
+            "max_retry_count": 2
+        }))
+        .unwrap();
+        config.validate("detail").unwrap();
+
+        let mut request = Request::follow("https://example.com").unwrap();
+        config.apply_with(&mut request, |_| None).unwrap();
+
+        assert_eq!(request.max_retry_count, 2);
     }
 
     #[test]

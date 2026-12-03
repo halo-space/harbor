@@ -37,7 +37,9 @@ pub trait Spider: Send + Sync {
         }
     }
 
-    fn index(&self, response: net::Response) -> impl Future<Output = Result<(), Error>> + Send;
+    fn index(&self, _response: net::Response) -> impl Future<Output = Result<(), Error>> + Send {
+        async { Ok(()) }
+    }
 
     fn item(&self, item: Self::Item) -> impl Future<Output = Result<(), Error>> + Send {
         async move { self.tx().item(vec![item]).await }

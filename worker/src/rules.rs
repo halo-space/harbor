@@ -1,5 +1,5 @@
 use harbor::item::Map;
-use harbor::{Error as HarborError, Spider, Tx};
+use harbor::{Spider, Tx};
 
 #[derive(Clone)]
 pub struct RulesSpider {
@@ -15,10 +15,6 @@ impl Spider for RulesSpider {
 
     fn tx(&self) -> &Tx {
         &self.tx
-    }
-
-    async fn index(&self, _response: harbor::net::Response) -> Result<(), HarborError> {
-        Ok(())
     }
 }
 

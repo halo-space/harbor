@@ -163,12 +163,11 @@ pub(super) fn retry(mut request: net::Request, worker_id: &str) -> RetryOutcome 
     {
         request.failed_workers.push(worker_id.to_string());
     }
-    let Some(retry_count) = request.retry_count.checked_add(1) else {
-        return RetryOutcome::Failed(Some(format!("request retry overflow: {}", request.id)));
-    };
-    request.retry_count = retry_count;
-
     if request.retry_count < request.max_retry_count {
+        let Some(retry_count) = request.retry_count.checked_add(1) else {
+            return RetryOutcome::Failed(Some(format!("request retry overflow: {}", request.id)));
+        };
+        request.retry_count = retry_count;
         request.state = net::State::Pending;
         request.leased_by.clear();
         request.lease_time = 0;

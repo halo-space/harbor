@@ -271,7 +271,7 @@ async fn failure_stats_overflow_names_the_counter_without_partial_settlement() {
         "failure-overflow-task",
         "failure-overflow-trace",
     );
-    request.max_retry_count = 1;
+    request.max_retry_count = 0;
     scheduler
         .init(
             "failure-overflow-trace".to_string(),

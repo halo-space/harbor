@@ -118,7 +118,7 @@ async fn terminal_settlement_clears_lease_and_queue_fields() {
 
     let mut failed_request =
         request::new("terminal-failure", "https://example.com/terminal-failure");
-    failed_request.max_retry_count = 1;
+    failed_request.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![failed_request]))
         .await

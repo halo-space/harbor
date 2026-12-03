@@ -100,7 +100,7 @@ where
 {
     open_run(&scheduler).await;
     let mut original = request("failure", "https://example.com/failure");
-    original.max_retry_count = 1;
+    original.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![original.clone()]))
         .await

@@ -870,7 +870,7 @@ async fn queue_retry_replays_the_same_child_request() {
 
     engine.idle().await.unwrap();
 
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_eq!(engine.scheduler().inner.done_len(), 1);
     assert_eq!(engine.scheduler().inner.failed_len(), 1);
 }

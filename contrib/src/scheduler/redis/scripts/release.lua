@@ -33,7 +33,7 @@ local function snapshot_retry_limit(key)
     if not ok or type(snapshot) ~= 'table' then return nil end
     local value = snapshot.max_retry_count
     if type(value) ~= 'number' or value ~= math.floor(value)
-        or value < 1 or value > MAX_RETRY_COUNT then
+        or value < 0 or value > MAX_RETRY_COUNT then
         return nil
     end
     return value
@@ -99,9 +99,9 @@ local retry_count = parse_retry(redis.call('HGET', key, 'retry_count'))
 local retry_limit = parse_retry(redis.call('HGET', key, 'retry_limit'))
 local snapshot_limit = snapshot_retry_limit(key)
 if not retry_count or not retry_limit
-    or retry_limit <= 0 or retry_limit > MAX_RETRY_COUNT
+    or retry_limit < 0 or retry_limit > MAX_RETRY_COUNT
     or not snapshot_limit or snapshot_limit ~= retry_limit
-    or retry_count >= retry_limit then
+    or retry_count > retry_limit then
     return 'CORRUPT_REQUEST_RETRY'
 end
 local processing = prefix .. 'processing:' .. mode

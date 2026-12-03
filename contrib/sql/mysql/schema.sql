@@ -49,7 +49,7 @@ CREATE TABLE requests (
     CONSTRAINT chk_requests_next_time CHECK (next_time >= 0),
     CONSTRAINT chk_requests_retry CHECK (
         retry_count >= 0
-        AND max_retry_count BETWEEN 1 AND 128
+        AND max_retry_count BETWEEN 0 AND 128
         AND retry_count <= max_retry_count
     ),
     CONSTRAINT chk_requests_ack CHECK (

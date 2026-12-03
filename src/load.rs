@@ -43,6 +43,9 @@ impl Message {
 }
 
 /// Loads one complete crawler configuration for a Worker.
+///
+/// A successful load consumes the configuration from the backing queue. The runtime records
+/// validation and initialization failures; it does not reinsert a consumed configuration.
 pub trait Load: Send + Sync {
     fn load<'a>(
         &'a self,
