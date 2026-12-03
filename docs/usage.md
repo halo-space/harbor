@@ -15,9 +15,9 @@ For an external application, use the published crate roots directly:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.16" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.6" }
-worker = { package = "halo-harbor-worker", version = "0.2.16" }
+halo = { package = "halo-harbor", version = "0.1.17" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.7" }
+worker = { package = "halo-harbor-worker", version = "0.2.17" }
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
 ```
 
@@ -58,6 +58,83 @@ Rules startup statically validates the configuration, freezes the Trace Snapshot
 initial Requests, and passes both directly to atomic `Scheduler::init`. Publishing a run seed never
 executes Worker Middleware, `before_scheduler`, or Dedup. Requests emitted later through `Tx` still
 use the normal admission path before `Scheduler::push`.
+
+## Deployment Notes
+
+Harbor does not start Redis, MySQL, PostgreSQL, Chrome, or WebDriver for the application. Prepare the
+required services before starting the Engine and construct the selected Scheduler explicitly in the
+application. `CRAWLER_REDIS_URL`, `CRAWLER_MYSQL_URL`, and `CRAWLER_POSTGRES_URL` are useful test or
+launcher variables, but Harbor does not select a backend from environment variables by itself.
+
+### Service requirements
+
+- Memory Scheduler needs no external service. Mount a writable directory when the default JSONL Store
+  must survive a process or container restart.
+- Redis Scheduler requires one Redis 7+ standalone primary. Redis Cluster is not supported by the
+  current multi-key Lua transitions. For durable queues, enable AOF and use `noeviction`; mount the
+  Redis data directory so the persistence settings are meaningful.
+- Redis-backed Dedup requires RedisBloom. Redis Stack includes it; a plain `redis:7-alpine` image
+  is enough for the Redis Scheduler and Redis Store, but fails when the Redis Dedup Middleware calls
+  `BF.INSERT` or `BF.EXISTS`.
+- MySQL Scheduler requires MySQL 9 and PostgreSQL Scheduler requires PostgreSQL 17. Install the
+  matching schema before opening the Scheduler:
+
+  ```bash
+  mysql --protocol=tcp -h 127.0.0.1 -u crawler -p harbor \
+    < contrib/sql/mysql/schema.sql
+
+  psql "$CRAWLER_POSTGRES_URL" -f contrib/sql/postgres/schema.sql
+  ```
+
+  `open()` validates the schema but does not create or migrate operator-owned tables. Apply schema
+  changes during deployment, back up the database before upgrades, and give each environment its
+  own database or namespace.
+
+### Docker examples
+
+These commands are development examples; use private networks, secrets, volumes, and restricted
+ports in production:
+
+```bash
+docker run -d --name harbor-redis \
+  -p 6379:6379 \
+  -v harbor-redis-data:/data \
+  redis/redis-stack-server:7.4.0-v8 \
+  redis-stack-server --appendonly yes --maxmemory-policy noeviction
+
+docker run -d --name harbor-mysql \
+  -e MYSQL_ROOT_PASSWORD='change-me' \
+  -e MYSQL_USER=crawler \
+  -e MYSQL_PASSWORD='change-me' \
+  -e MYSQL_DATABASE=harbor \
+  -p 3306:3306 \
+  -v harbor-mysql-data:/var/lib/mysql \
+  mysql:9.7
+
+docker run -d --name harbor-postgres \
+  -e POSTGRES_PASSWORD='change-me' \
+  -e POSTGRES_DB=harbor \
+  -p 5432:5432 \
+  -v harbor-postgres-data:/var/lib/postgresql/data \
+  postgres:17
+```
+
+If the Worker also runs inside Docker, `127.0.0.1` means the Worker container itself. Use the
+Compose service name or an internal DNS name in the Scheduler DSN, for example
+`redis://harbor-redis:6379` or `mysql://crawler:password@harbor-mysql:3306/harbor`.
+Do not commit passwords or tokens in source code or image layers.
+
+### Worker and local files
+
+Each active Worker must use a unique stable Worker ID. Do not start two online processes with the
+same ID. Stop a Worker with SIGINT or SIGTERM so it can stop new claims, finish accepted work, and
+close its Scheduler; avoid `SIGKILL` for normal deployments. Mount the configured JSONL directory,
+including `data/items/snapshots`, on persistent storage when Item output or manual recovery files
+must survive container replacement.
+
+Browser mode additionally needs a compatible Chrome/Chromium and WebDriver reachable by the Worker.
+HTTP-only deployments do not need either dependency. Browser Sessions are Worker-local temporary
+state; cookies and browser processes are not recovered from a Scheduler after a Worker restart.
 
 ## Redis Scheduler
 

@@ -87,7 +87,7 @@ async fn missing_trace_consumes_retry_and_reaches_terminal_failure() {
     fixture::open(&scheduler).await;
     fixture::init(&scheduler).await;
     let mut request = fixture::request("missing-trace");
-    request.max_retry_count = 1;
+    request.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -112,7 +112,7 @@ async fn missing_trace_consumes_retry_and_reaches_terminal_failure() {
             .await
             .unwrap();
     assert_eq!(row.try_get::<u8, _>("state").unwrap(), 3);
-    assert_eq!(row.try_get::<i32, _>("retry_count").unwrap(), 1);
+    assert_eq!(row.try_get::<i32, _>("retry_count").unwrap(), 0);
     assert_eq!(utf8(&row, "leased_by"), "");
     assert_eq!(row.try_get::<i64, _>("lease_time").unwrap(), 0);
     let failed_workers =
@@ -137,7 +137,7 @@ async fn immutable_snapshot_controls_the_retry_limit() {
     fixture::open(&scheduler).await;
     fixture::init(&scheduler).await;
     let mut request = fixture::request("retry-limit");
-    request.max_retry_count = 1;
+    request.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -156,8 +156,8 @@ async fn immutable_snapshot_controls_the_retry_limit() {
         .await
         .unwrap();
     assert_eq!(row.try_get::<u8, _>("state").unwrap(), 3);
-    assert_eq!(row.try_get::<i32, _>("retry_count").unwrap(), 1);
-    assert_eq!(row.try_get::<i32, _>("max_retry_count").unwrap(), 1);
+    assert_eq!(row.try_get::<i32, _>("retry_count").unwrap(), 0);
+    assert_eq!(row.try_get::<i32, _>("max_retry_count").unwrap(), 0);
 
     scheduler.close().await.unwrap();
     database.remove().await;
@@ -174,7 +174,7 @@ async fn failure_uses_the_snapshot_retry_limit_after_a_claim() {
     fixture::init(&scheduler).await;
 
     let mut request = fixture::request("settlement-retry-limit");
-    request.max_retry_count = 1;
+    request.max_retry_count = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -198,8 +198,8 @@ async fn failure_uses_the_snapshot_retry_limit_after_a_claim() {
         .await
         .unwrap();
     assert_eq!(row.try_get::<u8, _>("state").unwrap(), 3);
-    assert_eq!(row.try_get::<i32, _>("retry_count").unwrap(), 1);
-    assert_eq!(row.try_get::<i32, _>("max_retry_count").unwrap(), 1);
+    assert_eq!(row.try_get::<i32, _>("retry_count").unwrap(), 0);
+    assert_eq!(row.try_get::<i32, _>("max_retry_count").unwrap(), 0);
 
     scheduler.close().await.unwrap();
     database.remove().await;

@@ -10,5 +10,5 @@ publish = false
 macros = { package = "halo-harbor-macros", path = "../macros" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-halo = { package = "halo-harbor", path = "..", version = "0.1.16" }
+halo = { package = "halo-harbor", path = "..", version = "0.1.17" }
 tokio = { workspace = true }

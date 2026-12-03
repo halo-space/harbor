@@ -23,13 +23,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.1.16" }
+halo = { package = "halo-harbor", version = "0.1.17" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.6" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.7" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.2.16" }
+worker = { package = "halo-harbor-worker", version = "0.2.17" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
@@ -51,6 +51,78 @@ Request 队列级重试使用 `max_retry_count`。它表示失败后最多重新
 后直接结束，`1` 表示最多重新入队一次，因此最多执行两次。DSL 在起始 Request 或边的
 `request` 下配置同名字段；代码模式使用 `Request::with_max_retry_count(...)`。它和
 Middleware 的 `with_retry(...)` 是两套独立机制。
+
+## 部署注意事项
+
+Harbor 不会替应用启动 Redis、MySQL、PostgreSQL、Chrome 或 WebDriver。启动 Engine 前需要先
+准备所需服务，并由应用代码显式装配对应的 Scheduler。`CRAWLER_REDIS_URL`、
+`CRAWLER_MYSQL_URL`、`CRAWLER_POSTGRES_URL` 可以用于测试或启动脚本，但 Harbor 不会自行从
+环境变量选择调度后端。
+
+### 外部服务要求
+
+- Memory Scheduler 不需要外部服务。默认 JSONL Store 使用本地目录；如果进程或容器重启后仍要
+  保留数据，需要挂载可写的持久化目录。
+- Redis Scheduler 需要一个 Redis 7+ 单实例主节点。当前多 key Lua 操作不支持 Redis Cluster。
+  生产环境建议开启 AOF、使用 `noeviction`，并挂载 Redis 数据目录，否则持久化配置没有实际作用。
+- Redis 去重中间件需要 RedisBloom。Redis Stack 已内置 RedisBloom；普通的 `redis:7-alpine`
+  可以用于 Redis Scheduler 和 Redis Store，但在 Redis 去重中间件调用 `BF.INSERT` 或
+  `BF.EXISTS` 时会失败。
+- MySQL Scheduler 需要 MySQL 9，PostgreSQL Scheduler 需要 PostgreSQL 17。启动 Scheduler
+  前必须先安装对应表结构：
+
+  ```bash
+  mysql --protocol=tcp -h 127.0.0.1 -u crawler -p harbor \
+    < contrib/sql/mysql/schema.sql
+
+  psql "$CRAWLER_POSTGRES_URL" -f contrib/sql/postgres/schema.sql
+  ```
+
+  `open()` 只校验表结构，不会自动创建或迁移业务表。升级时应在部署流程中执行表结构变更，
+  先备份数据库，并为不同环境使用独立数据库或 namespace。
+
+### Docker 示例
+
+下面是本地开发示例；生产环境应使用私有网络、密钥管理、数据卷和受限端口：
+
+```bash
+docker run -d --name harbor-redis \
+  -p 6379:6379 \
+  -v harbor-redis-data:/data \
+  redis/redis-stack-server:7.4.0-v8 \
+  redis-stack-server --appendonly yes --maxmemory-policy noeviction
+
+docker run -d --name harbor-mysql \
+  -e MYSQL_ROOT_PASSWORD='change-me' \
+  -e MYSQL_USER=crawler \
+  -e MYSQL_PASSWORD='change-me' \
+  -e MYSQL_DATABASE=harbor \
+  -p 3306:3306 \
+  -v harbor-mysql-data:/var/lib/mysql \
+  mysql:9.7
+
+docker run -d --name harbor-postgres \
+  -e POSTGRES_PASSWORD='change-me' \
+  -e POSTGRES_DB=harbor \
+  -p 5432:5432 \
+  -v harbor-postgres-data:/var/lib/postgresql/data \
+  postgres:17
+```
+
+如果 Worker 也运行在 Docker 容器中，`127.0.0.1` 指向的是 Worker 容器自身。Scheduler DSN
+应使用 Compose 服务名或内部 DNS 名称，例如 `redis://harbor-redis:6379` 或
+`mysql://crawler:password@harbor-mysql:3306/harbor`。不要把密码或 Token 提交到源码或镜像层。
+
+### Worker 与本地文件
+
+每个在线 Worker 都必须使用唯一且稳定的 Worker ID，不能让两个在线进程共用同一个 ID。正常停止
+请发送 SIGINT 或 SIGTERM，让 Worker 停止领取新任务、完成已接受的工作并关闭 Scheduler；日常部署
+不要使用 `SIGKILL`。如果 Item 输出或人工处理文件需要跨容器保留，应把配置的 JSONL 目录以及
+`data/items/snapshots` 挂载到持久化存储。
+
+Browser 模式还需要 Worker 能访问兼容的 Chrome/Chromium 和 WebDriver；纯 HTTP 部署不需要这些
+依赖。Browser Session 是 Worker 本地临时状态，Worker 重启后不会从 Scheduler 恢复浏览器进程或
+Cookie 会话。
 
 ## 2. 代码模式
 

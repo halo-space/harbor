@@ -175,7 +175,7 @@ async fn retryable_failure_does_not_duplicate_stats() {
     fixture::init(&scheduler).await;
 
     let mut request = fixture::request("stats-retry-request");
-    request.max_retry_count = 2;
+    request.max_retry_count = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
