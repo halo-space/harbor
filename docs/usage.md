@@ -15,9 +15,9 @@ For an external application, use the published crate roots directly:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.15" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.5" }
-worker = { package = "halo-harbor-worker", version = "0.2.15" }
+halo = { package = "halo-harbor", version = "0.1.16" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.6" }
+worker = { package = "halo-harbor-worker", version = "0.2.16" }
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
 ```
 
