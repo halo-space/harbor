@@ -875,7 +875,9 @@ name = "examples"
 version = "0.2.5"
 dependencies = [
  "halo-harbor",
+ "halo-harbor-contrib",
  "halo-harbor-macros",
+ "halo-harbor-worker",
  "serde",
  "serde_json",
  "tokio",
@@ -1161,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-openai",
  "bytes",
@@ -1203,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-contrib"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1237,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-worker"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "halo-harbor",
  "tokio",

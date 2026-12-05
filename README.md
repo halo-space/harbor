@@ -40,6 +40,19 @@ collects the paged ranking plus daily detail pages, while
 run. The daily/one-time schedule is created by the external Scheduler or Cron service; the Rules DSL
 only describes the Request graph.
 
+The Worker example is [examples/src/bin/worker.rs](examples/src/bin/worker.rs). It uses the Redis
+Scheduler and Redis Load, then stays alive waiting for task configurations:
+
+```bash
+HARBOR_REDIS_URL=redis://127.0.0.1:6379 \
+HARBOR_WORKER_ID=worker-01 \
+cargo run -p examples --bin worker
+```
+
+The Cron or task producer writes validated `load::Message` values to the `harbor:task-config` Redis
+list. The Worker consumes those configurations, creates the Trace and initial Requests, and then
+uses the injected Redis Scheduler to claim and execute Requests. It does not create tasks by itself.
+
 `halo-harbor-worker` is a generic long-running Worker library. The application assembles it with a concrete
 Scheduler through `worker::Engine::with_scheduler(...)`; Memory, Redis, MySQL, and PostgreSQL are replaceable
 Scheduler implementations and are not selected through Worker environment variables. For local code-mode
@@ -65,9 +78,9 @@ For an external application, the core runtime and contrib implementations are se
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.17" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.7" }
-worker = { package = "halo-harbor-worker", version = "0.2.17" }
+halo = { package = "halo-harbor", version = "0.1.18" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.8" }
+worker = { package = "halo-harbor-worker", version = "0.2.18" }
 ```
 
 Use the core and contrib APIs through their respective crate roots:
@@ -129,5 +142,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 Browser tests require `WEBDRIVER_URL`; X API account tests require `X_USERNAME` and `X_BEARER_TOKEN`. A failure in an external acceptance test only reports an issue with that real service or environment; it does not indicate a failure in the default deterministic test suite.
 
-Published versions are `halo-harbor 0.1.17`, `halo-harbor-contrib 0.4.7`,
-`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.2.17`. The project uses the MIT license.
+Published versions are `halo-harbor 0.1.18`, `halo-harbor-contrib 0.4.8`,
+`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.2.18`. The project uses the MIT license.

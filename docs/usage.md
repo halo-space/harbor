@@ -15,9 +15,9 @@ For an external application, use the published crate roots directly:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.17" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.7" }
-worker = { package = "halo-harbor-worker", version = "0.2.17" }
+halo = { package = "halo-harbor", version = "0.1.18" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.8" }
+worker = { package = "halo-harbor-worker", version = "0.2.18" }
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
 ```
 
@@ -43,6 +43,47 @@ The macro supplies the internal event sender, so application code only defines S
 handlers. Build a core Engine with `engine::Engine::new().with_spider(...).build()`, or use
 `worker::Engine` for a long-running Worker service. Both use `start().await` or `run().await` and
 remain alive while waiting for new Scheduler work; stop them with Ctrl-C or SIGTERM.
+
+### Worker service example
+
+For a Rules Worker, `worker::Engine` provides the long-running service. It receives task configurations
+from `Load`, uses the injected Scheduler for Request execution, and stays alive while the queues are
+empty. The complete compilable example is
+[`examples/src/bin/worker.rs`](../examples/src/bin/worker.rs):
+
+```rust
+use std::env;
+
+use halo::harbor::net;
+use halo_harbor_contrib::load::redis::Redis as RedisLoad;
+use halo_harbor_contrib::scheduler::redis::Redis;
+use worker::{Config, Engine};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let redis_url = env::var("HARBOR_REDIS_URL")
+        .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+    let scheduler = Redis::new(redis_url.clone())?
+        .with_namespace("harbor")?
+        .with_worker_id("worker-01")?
+        .with_worker_host("worker-host")?
+        .with_worker_version("worker-example")?
+        .with_modes([net::Mode::Http])?;
+    let load = RedisLoad::new(redis_url, "harbor:task-config")?;
+
+    Engine::new(Config::default().with_download_modes([net::Mode::Http]))
+        .with_scheduler(scheduler)
+        .with_load(load)
+        .run()
+        .await?;
+    Ok(())
+}
+```
+
+The Cron or task producer writes validated `load::Message` values to the
+`harbor:task-config` Redis list. The Worker consumes a configuration, creates its Trace and initial
+Requests, and then claims Requests through the injected Scheduler. It does not create tasks itself.
+Use a unique Worker ID for every online process. Stop it with Ctrl-C or SIGTERM.
 
 For code mode with the default Memory Scheduler, each start creates one run seed from
 `Spider.name`: a new `trace_id`, an immutable Trace Snapshot, and the initial Requests. A remote

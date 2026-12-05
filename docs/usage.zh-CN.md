@@ -23,13 +23,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.1.17" }
+halo = { package = "halo-harbor", version = "0.1.18" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.7" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.8" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.2.17" }
+worker = { package = "halo-harbor-worker", version = "0.2.18" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
@@ -46,6 +46,45 @@ serde-saphyr = "3.0.0-rc.1"
 `worker::Engine`。核心 Engine 使用 `start().await`，Worker 使用 `run().await`；没有任务时持续
 等待，有任务时继续执行，通过 Ctrl-C 或 SIGTERM 停止。Scheduler、Downloader、Spider、Middleware
 和 Store 都从应用侧注入，Worker 不通过环境变量选择调度后端。
+
+### Worker 服务示例
+
+Rules Worker 使用 `worker::Engine` 作为常驻服务入口。它从 `Load` 获取任务配置，通过注入的
+Scheduler 执行 Request，队列为空时继续等待。完整且可编译的示例位于
+[examples/src/bin/worker.rs](../examples/src/bin/worker.rs)：
+
+```rust
+use std::env;
+
+use halo::harbor::net;
+use halo_harbor_contrib::load::redis::Redis as RedisLoad;
+use halo_harbor_contrib::scheduler::redis::Redis;
+use worker::{Config, Engine};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let redis_url = env::var("HARBOR_REDIS_URL")
+        .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+    let scheduler = Redis::new(redis_url.clone())?
+        .with_namespace("harbor")?
+        .with_worker_id("worker-01")?
+        .with_worker_host("worker-host")?
+        .with_worker_version("worker-example")?
+        .with_modes([net::Mode::Http])?;
+    let load = RedisLoad::new(redis_url, "harbor:task-config")?;
+
+    Engine::new(Config::default().with_download_modes([net::Mode::Http]))
+        .with_scheduler(scheduler)
+        .with_load(load)
+        .run()
+        .await?;
+    Ok(())
+}
+```
+
+Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `harbor:task-config`。Worker
+消费配置后创建 Trace 和初始 Request，再通过注入的 Scheduler 领取 Request。Worker 本身不创建
+任务。每个在线进程使用唯一的 Worker ID，使用 Ctrl-C 或 SIGTERM 停止。
 
 Request 队列级重试使用 `max_retry_count`。它表示失败后最多重新入队的次数：`0` 表示失败一次
 后直接结束，`1` 表示最多重新入队一次，因此最多执行两次。DSL 在起始 Request 或边的
