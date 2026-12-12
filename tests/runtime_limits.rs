@@ -476,7 +476,7 @@ async fn transient_claim_failure_is_retried_without_losing_requests() {
 
 #[tokio::test]
 async fn request_concurrency_above_the_default_is_not_clamped() {
-    let concurrency = engine::MAX_REQUEST_CONCURRENCY + 1;
+    let concurrency = engine::CONCURRENCY + 1;
     let scheduler = ClaimScheduler::new(0);
     init_run(&scheduler).await;
     scheduler

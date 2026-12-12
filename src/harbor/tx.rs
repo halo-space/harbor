@@ -448,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_limit_above_the_default_is_not_clamped() {
-        let limit = crate::engine::MAX_EVENTS + 1;
+        let limit = crate::engine::EVENT_LIMIT + 1;
         let (tx, mut accepted, _actor) = test_channel(1, limit);
         let mut sends = Vec::with_capacity(limit);
         for index in 0..limit {

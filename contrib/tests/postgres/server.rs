@@ -105,6 +105,10 @@ impl Server {
 }
 
 impl Database {
+    pub(super) fn pool(&self) -> &PgPool {
+        self.pool.as_ref().expect("test database is still open")
+    }
+
     pub(super) fn url(&self) -> &str {
         &self.url
     }

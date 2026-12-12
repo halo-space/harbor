@@ -2,7 +2,6 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::FutureExt;
 use kameo::actor::Spawn;
@@ -10,23 +9,12 @@ use kameo::actor::Spawn;
 use crate::harbor::tx::{Event, Events};
 use crate::{downloader, engine, middleware, scheduler};
 
-pub const MAX_REQUEST_CONCURRENCY: usize = 16;
-pub const MAX_EVENTS: usize = 32;
-pub const DEFAULT_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-const TASK_INIT_ATTEMPTS: usize = 5;
-const TASK_INIT_BACKOFF: Duration = Duration::from_millis(100);
-
+/// Initial request concurrency, configurable with [`Runtime::with_concurrency`].
+pub const CONCURRENCY: usize = 16;
+/// Initial event capacity, configurable with [`Runtime::with_event_limit`].
+pub const EVENT_LIMIT: usize = 32;
+pub const IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 type ShutdownSignal = Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>;
-pub(super) type TaskInitializer<S> = Arc<
-    dyn Fn(
-            Arc<S>,
-            crate::load::Message,
-        ) -> Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>
-        + Send
-        + Sync,
->;
-pub(super) type TaskValidator =
-    Arc<dyn Fn(&crate::load::Message) -> Result<(), crate::Error> + Send + Sync>;
 
 pub(super) struct Setup<S, D, E, O> {
     pub(super) scheduler: S,
@@ -36,9 +24,7 @@ pub(super) struct Setup<S, D, E, O> {
     pub(super) events: Events,
     pub(super) registry: middleware::Registry,
     pub(super) middlewares: Vec<middleware::Spec>,
-    pub(super) load: Option<Arc<dyn crate::load::Load>>,
-    pub(super) load_validator: Option<TaskValidator>,
-    pub(super) task_initializer: Option<TaskInitializer<S>>,
+    pub(super) load: Option<engine::load::Loader<S>>,
 }
 
 pub struct Runtime<S, D, E, N = engine::NoInit, O = crate::item::Jsonl> {
@@ -49,9 +35,7 @@ pub struct Runtime<S, D, E, N = engine::NoInit, O = crate::item::Jsonl> {
     events: Option<Events>,
     registry: Arc<middleware::Registry>,
     middlewares: Arc<Vec<middleware::Spec>>,
-    load: Option<Arc<dyn crate::load::Load>>,
-    load_validator: Option<TaskValidator>,
-    task_initializer: Option<TaskInitializer<S>>,
+    load: Option<engine::load::Loader<S>>,
     concurrency: usize,
     claim_limit: Option<usize>,
     event_limit: usize,
@@ -74,12 +58,10 @@ where
             registry: Arc::new(setup.registry),
             middlewares: Arc::new(setup.middlewares),
             load: setup.load,
-            load_validator: setup.load_validator,
-            task_initializer: setup.task_initializer,
-            concurrency: MAX_REQUEST_CONCURRENCY,
+            concurrency: CONCURRENCY,
             claim_limit: None,
-            event_limit: MAX_EVENTS,
-            idle_interval: DEFAULT_IDLE_INTERVAL,
+            event_limit: EVENT_LIMIT,
+            idle_interval: IDLE_INTERVAL,
             tracing: crate::trace::Tracing::default(),
             init: engine::NoInit,
         }
@@ -97,8 +79,6 @@ impl<S, D, E, N, O> Runtime<S, D, E, N, O> {
             registry: self.registry,
             middlewares: self.middlewares,
             load: self.load,
-            load_validator: self.load_validator,
-            task_initializer: self.task_initializer,
             concurrency: self.concurrency,
             claim_limit: self.claim_limit,
             event_limit: self.event_limit,
@@ -374,38 +354,52 @@ where
         let actor_ref = prepared.actor_ref().clone();
         events.bind(actor_ref.clone().reply_recipient::<Event>())?;
         let mut handle = prepared.spawn((actor, init));
-        let load_task = match (self.load.as_ref(), self.task_initializer.as_ref()) {
-            (Some(load), Some(initializer)) => {
-                let scheduler = self.scheduler.clone();
-                let load = Arc::clone(load);
-                let initializer = Arc::clone(initializer);
-                Some(tokio::spawn(load_tasks(
-                    scheduler,
-                    load,
-                    self.load_validator.clone(),
-                    initializer,
-                )))
-            }
-            _ => None,
-        };
-        let stopped = tokio::select! {
-            stopped = &mut handle => stopped,
-            signal = shutdown.as_mut() => {
-                if let Err(error) = actor_ref.tell(engine::actor::Shutdown).await
-                    && !actor_ref.is_alive()
-                {
-                    tracing::debug!(error = %error, "Engine Actor stopped before shutdown signal was delivered");
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut loading = self
+            .load
+            .take()
+            .map(|load| load(self.scheduler.clone(), stopped));
+        let mut failure = None;
+        let actor_result = loop {
+            tokio::select! {
+                result = &mut handle => break Some(result),
+                signal = shutdown.as_mut() => {
+                    failure = signal.err();
+                    break None;
                 }
-                let stopped = handle.await;
-                signal?;
-                stopped
+                Some(result) = async {
+                    match loading.as_mut() {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    loading = None;
+                    if let Err(error) = result {
+                        failure = Some(crate::Error::message(format!("task loader failed: {error}")));
+                        break None;
+                    }
+                }
             }
         };
-        if let Some(load_task) = load_task {
-            load_task.abort();
-            let _ = load_task.await;
+        // Stop new reads first. A configuration already popped owns its initialization.
+        let _ = stop.send(());
+        let result = match actor_result {
+            Some(result) => result,
+            None => {
+                if let Err(error) = actor_ref.tell(engine::actor::Shutdown).await {
+                    tracing::debug!(%error, "Engine Actor stopped before shutdown was delivered");
+                }
+                handle.await
+            }
+        };
+        if let Some(task) = loading {
+            task.await
+                .map_err(|error| crate::Error::message(format!("task loader failed: {error}")))?;
         }
-        let (actor, reason) = stopped
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let (actor, reason) = result
             .map_err(|error| crate::Error::message(error.to_string()))?
             .map_err(|error| crate::Error::message(error.to_string()))?;
         if !reason.is_normal() {
@@ -433,153 +427,6 @@ where
         }
         Ok(())
     }
-}
-
-async fn load_tasks<S>(
-    scheduler: Arc<S>,
-    load: Arc<dyn crate::load::Load>,
-    validator: Option<TaskValidator>,
-    initializer: TaskInitializer<S>,
-) where
-    S: scheduler::Scheduler + 'static,
-{
-    loop {
-        match load.load().await {
-            Ok(Some(message)) => {
-                let task_id = message.task_id.clone();
-                let trace_id = message.trace_id.clone();
-                if let Some(validator) = &validator
-                    && let Err(error) = validator(&message)
-                {
-                    tracing::error!(
-                        task_id = %task_id,
-                        trace_id = %trace_id,
-                        phase = "validation",
-                        error = %error,
-                        "loaded crawler task failed runtime validation"
-                    );
-                    continue;
-                }
-                if let Err(error) =
-                    init_task_with_retry(Arc::clone(&scheduler), Arc::clone(&initializer), message)
-                        .await
-                {
-                    tracing::error!(
-                        task_id = %task_id,
-                        trace_id = %trace_id,
-                        phase = "scheduler_init",
-                        attempts = TASK_INIT_ATTEMPTS,
-                        error = %error,
-                        "failed to initialize loaded crawler task"
-                    );
-                }
-            }
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(phase = "load", error = %error, "failed to load a crawler task configuration");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-        }
-    }
-}
-
-async fn init_task_with_retry<S>(
-    scheduler: Arc<S>,
-    initializer: TaskInitializer<S>,
-    message: crate::load::Message,
-) -> Result<(), crate::Error>
-where
-    S: scheduler::Scheduler + 'static,
-{
-    for attempt in 0..TASK_INIT_ATTEMPTS {
-        match initializer(Arc::clone(&scheduler), message.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if is_transient_task_init_error(&error) && attempt + 1 < TASK_INIT_ATTEMPTS =>
-            {
-                let multiplier = u32::try_from(attempt + 1).unwrap_or(u32::MAX);
-                let delay = TASK_INIT_BACKOFF.saturating_mul(multiplier);
-                tracing::warn!(
-                    task_id = %message.task_id,
-                    trace_id = %message.trace_id,
-                    phase = "scheduler_init",
-                    attempt = attempt + 1,
-                    delay_ms = delay.as_millis(),
-                    error = %error,
-                    "task initialization failed; retrying"
-                );
-                tokio::time::sleep(delay).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    unreachable!("task initialization attempts must be positive")
-}
-
-fn is_transient_task_init_error(error: &crate::Error) -> bool {
-    matches!(error, crate::Error::Scheduler(error) if error.is_transient())
-}
-
-pub(super) async fn init_task<S>(
-    scheduler: Arc<S>,
-    message: crate::load::Message,
-) -> Result<(), crate::Error>
-where
-    S: scheduler::Scheduler + scheduler::Init + 'static,
-{
-    init_task_with_topic(scheduler, message, None).await
-}
-
-pub(super) async fn init_task_with_topic<S>(
-    scheduler: Arc<S>,
-    message: crate::load::Message,
-    fallback_topic: Option<String>,
-) -> Result<(), crate::Error>
-where
-    S: scheduler::Scheduler + scheduler::Init + 'static,
-{
-    message
-        .validate()
-        .map_err(|error| crate::Error::message(error.to_string()))?;
-    let config = message
-        .snapshot
-        .dsl
-        .as_ref()
-        .ok_or_else(|| crate::Error::message("loaded task configuration must contain DSL"))?;
-    let requests = config
-        .initial_requests_with_topic(
-            message.task_id.clone(),
-            message.trace_id.clone(),
-            message.snapshot.params.clone(),
-            fallback_topic.as_deref(),
-        )
-        .map_err(crate::Error::Config)?;
-    scheduler
-        .init(message.trace_id, message.snapshot, requests)
-        .await
-        .map_err(crate::Error::Scheduler)
-}
-
-pub(super) fn task_initializer<S>(
-    scheduler: Arc<S>,
-    message: crate::load::Message,
-) -> Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>
-where
-    S: scheduler::Scheduler + scheduler::Init + 'static,
-{
-    Box::pin(init_task(scheduler, message))
-}
-
-pub(super) fn task_initializer_with_topic<S>(
-    scheduler: Arc<S>,
-    message: crate::load::Message,
-    fallback_topic: Option<String>,
-) -> Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>
-where
-    S: scheduler::Scheduler + scheduler::Init + 'static,
-{
-    Box::pin(init_task_with_topic(scheduler, message, fallback_topic))
 }
 
 fn lifecycle_result(

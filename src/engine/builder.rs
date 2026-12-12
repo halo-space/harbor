@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use super::runtime::{MAX_EVENTS, Runtime};
+use super::runtime::{EVENT_LIMIT, Runtime};
 use crate::harbor::tx;
 use crate::{config, downloader, engine, harbor, middleware, scheduler};
 
@@ -137,7 +137,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         self
     }
 
-    /// Sets the fallback Item Store topic for code-mode spiders.
+    /// Sets the Item Store topic when the spider has no explicit topic.
     pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
         self.topic = Some(topic.into());
         self
@@ -184,9 +184,9 @@ where
     O: crate::item::Store + 'static,
 {
     pub fn build(self) -> Runtime<S, D, engine::executor::Executor<P>, engine::code::Init, O> {
-        let (tx, events) = tx::channel(MAX_EVENTS);
+        let (tx, events) = tx::channel(EVENT_LIMIT);
         let spider = (self.spider)(tx);
-        let run_init = (self.load.is_none() && self.scheduler.initializes_run()).then(|| {
+        let trace = (self.load.is_none() && self.scheduler.initializes_run()).then(|| {
             let task_id = spider.name().to_string();
             let trace_id = crate::trace::next_id();
             let topic = self
@@ -198,10 +198,15 @@ where
                 .set_trace(task_id.clone(), trace_id.clone(), topic);
             (task_id, trace_id, self.attachment.clone())
         });
-        let executor = engine::executor::Executor::new(Arc::new(spider), self.schemas, self.ai);
-        let task_initializer = self.load.as_ref().map(|_| {
-            Arc::new(super::runtime::task_initializer::<S>) as super::runtime::TaskInitializer<S>
-        });
+        let spider = Arc::new(spider);
+        let load = super::load::bind(
+            self.load,
+            self.topic,
+            &spider,
+            &self.schemas,
+            self.ai.as_ref(),
+        );
+        let executor = engine::executor::Executor::new(spider, self.schemas, self.ai);
 
         Runtime::new(super::runtime::Setup {
             scheduler: self.scheduler,
@@ -211,10 +216,8 @@ where
             events,
             registry: self.registry,
             middlewares: self.middlewares,
-            load: self.load,
-            load_validator: None,
-            task_initializer,
+            load,
         })
-        .with_init(engine::code::Init::new(run_init))
+        .with_init(engine::code::Init::new(trace))
     }
 }

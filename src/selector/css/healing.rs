@@ -5,7 +5,7 @@ use crate::selector;
 mod reference;
 mod score;
 
-const DEFAULT_MIN: f64 = 0.8;
+const MIN_SIMILARITY: f64 = 0.8;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Config {
@@ -29,7 +29,9 @@ impl Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { min: DEFAULT_MIN }
+        Self {
+            min: MIN_SIMILARITY,
+        }
     }
 }
 
@@ -51,7 +53,7 @@ impl<'de> Deserialize<'de> for Config {
 }
 
 const fn default_min() -> f64 {
-    DEFAULT_MIN
+    MIN_SIMILARITY
 }
 
 pub(super) fn recover<'a>(

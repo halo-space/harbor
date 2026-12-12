@@ -253,6 +253,48 @@ async fn a_new_worker_cannot_shorten_the_existing_workers_online_window() {
 }
 
 #[tokio::test]
+async fn expired_heartbeat_does_not_transfer_processing_requests() {
+    let Some(server) = server::Handle::connect().await else {
+        return;
+    };
+    let namespace = server::namespace("expired-restart");
+    let first = server
+        .redis(&namespace)
+        .with_heartbeat(Duration::from_secs(60), Duration::from_secs(120))
+        .unwrap();
+    let replacement = server.redis(&namespace);
+    let other = server.redis_as(&namespace, B);
+    first.open(4).await.unwrap();
+    other.open(4).await.unwrap();
+    run::init(&first).await;
+    first
+        .push(
+            payload::Payload::new()
+                .requests(vec![request::new("first", "https://example.com/first")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.next_requests(1).await.unwrap().len(), 1);
+    let mut connection = server.connection().await;
+    redis::cmd("HSET")
+        .arg(key::worker(&namespace, A))
+        .arg("last_heartbeat")
+        .arg(0)
+        .query_async::<usize>(&mut connection)
+        .await
+        .unwrap();
+    let error = replacement.open(4).await.unwrap_err();
+    assert!(error.to_string().contains("recover"), "{error}");
+    assert!(other.recover_worker(A).await.is_err());
+    first.close().await.unwrap();
+    assert_eq!(other.recover_worker(A).await.unwrap(), 1);
+    replacement.open(4).await.unwrap();
+    replacement.close().await.unwrap();
+    other.close().await.unwrap();
+    server.clear(&namespace).await;
+}
+
+#[tokio::test]
 async fn a_timed_out_worker_id_can_register_again() {
     let Some(server) = server::Handle::connect().await else {
         return;
@@ -295,6 +337,23 @@ async fn a_timed_out_worker_id_can_register_again() {
         .unwrap();
     assert_ne!(registration["token"], first_token);
     assert_eq!(registration["offline_time"], "");
+
+    run::init(&second).await;
+    second
+        .push(payload::Payload::new().requests(vec![request::new(
+            "after-restart",
+            "https://example.com/after-restart",
+        )]))
+        .await
+        .unwrap();
+    assert!(first.next_requests(1).await.unwrap().is_empty());
+    let claimed = second.next_requests(1).await.unwrap().pop().unwrap();
+    assert_eq!(claimed.id, "after-restart");
+    second.ack(&settlement::processing(&claimed)).await.unwrap();
+    second
+        .success(&settlement::success(&claimed))
+        .await
+        .unwrap();
 
     let stale_heartbeat = redis::Script::new(include_str!(
         "../../src/scheduler/redis/scripts/heartbeat.lua"

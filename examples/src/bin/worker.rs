@@ -13,7 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("HARBOR_WORKER_ID").unwrap_or_else(|_| "worker-example-01".to_string());
     let worker_host = env::var("HARBOR_WORKER_HOST").unwrap_or_else(|_| "localhost".to_string());
 
-    let config = Config::default().with_download_modes([net::Mode::Http]);
+    let config = Config::default();
     let scheduler = Redis::new(redis_url.clone())?
         .with_namespace("harbor")?
         .with_worker_id(worker_id)?

@@ -8,12 +8,8 @@ pub(super) fn check(config: &graph::Config, item_configured: bool) -> Result<(),
             "graph.nodes must not contain an empty node name".to_string(),
         ));
     }
-    if config.nodes.contains_key("items") {
-        return Err(config::Error::Message(
-            "graph.nodes must not use the reserved name: items".to_string(),
-        ));
-    }
     for (name, node) in &config.nodes {
+        crate::net::request::check_node(name).map_err(config::Error::Message)?;
         if let Some(domains) = node.allowed_domains.as_ref() {
             super::harbor::check_allowed_domains(domains, &format!("node {name} allowed_domains"))?;
         }

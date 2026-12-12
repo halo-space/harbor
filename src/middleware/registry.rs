@@ -850,8 +850,8 @@ mod tests {
             configs.lock().unwrap().as_slice(),
             &[
                 (
-                    crate::item::attachment::DEFAULT_TIMEOUT_MILLIS,
-                    crate::item::attachment::DEFAULT_MAX_BODY_BYTES
+                    crate::item::attachment::TIMEOUT_MILLIS,
+                    crate::item::attachment::MAX_BODY_BYTES
                 ),
                 (12_345, 1_024)
             ]

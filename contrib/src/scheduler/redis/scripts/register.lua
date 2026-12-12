@@ -24,6 +24,28 @@ local now = tonumber(now_text)
 local token = redis.sha1hex(worker_id .. '\0' .. open_key)
 if kind == 'hash' then
     local stored_token = redis.call('HGET', key, 'token')
+    local offline_time = redis.call('HGET', key, 'offline_time')
+    local last_heartbeat = redis.call('HGET', key, 'last_heartbeat')
+    local previous_timeout = tonumber(redis.call('HGET', key, 'heartbeat_timeout'))
+    if not stored_token or not offline_time or not tonumber(last_heartbeat)
+        or not previous_timeout or previous_timeout <= 0 then
+        return {500, 'stored Worker heartbeat policy is invalid', ''}
+    end
+    local online = offline_time == '' and now - tonumber(last_heartbeat) < previous_timeout
+    if online and stored_token ~= token then
+        return {100, 'worker_id is already online', ''}
+    end
+    if not online then
+        -- The caller scans processing in bounded batches outside Lua. Only accept its
+        -- result while the previous registration and heartbeat are still unchanged.
+        local revision = redis.sha1hex(stored_token .. '\0' .. last_heartbeat .. '\0' .. offline_time)
+        if not ARGV[9] then
+            return {101, 'check processing requests', revision}
+        end
+        if ARGV[9] ~= revision then
+            return {100, 'Worker changed during registration; retry registration', ''}
+        end
+    end
     if stored_token == token then
         local stored = redis.call('HMGET', key,
             'worker_id', 'host', 'version', 'modes', 'concurrency', 'claim_limit',
@@ -43,8 +65,7 @@ if kind == 'hash' then
             or not stored_created or stored_created <= 0 or stored_created > now then
             return {500, 'stored Worker does not match the registration replay', ''}
         end
-        -- Rebuild the Hash so the persistent Worker contract contains exactly
-        -- the ten documented fields, even when an older writer left metadata.
+        -- A registration replay must not retain obsolete Worker fields.
         redis.call('DEL', key)
         redis.call('HSET', key,
             'worker_id', worker_id,
@@ -59,18 +80,6 @@ if kind == 'hash' then
             'offline_time', '',
             'created_time', stored[10])
         return {200, 'success', token}
-    end
-
-    local offline_time = redis.call('HGET', key, 'offline_time') or ''
-    local last_heartbeat = tonumber(redis.call('HGET', key, 'last_heartbeat'))
-    if offline_time == '' then
-        local previous_timeout = tonumber(redis.call('HGET', key, 'heartbeat_timeout'))
-        if not last_heartbeat or not previous_timeout or previous_timeout <= 0 then
-            return {500, 'stored online Worker heartbeat policy is invalid', ''}
-        end
-        if now - last_heartbeat < previous_timeout then
-            return {100, 'worker_id is already online', ''}
-        end
     end
 end
 

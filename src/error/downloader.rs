@@ -8,13 +8,16 @@ pub enum Error {
     #[error("http request failed: {0}")]
     Http(#[source] reqwest::Error),
 
-    #[error("invalid HTTP Downloader configuration: {0}")]
+    #[error("invalid downloader configuration: {0}")]
     InvalidConfig(String),
 
     #[error("browser session limit reached ({limit}); no reusable session is available")]
     SessionLimitReached { limit: usize },
 
-    #[error("HTTP download timed out")]
+    #[error("browser operation failed: {0}")]
+    Browser(String),
+
+    #[error("download timed out")]
     Timeout,
 
     #[error("decoded response body exceeds the {limit}-byte limit")]

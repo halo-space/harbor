@@ -50,7 +50,24 @@ mod tests {
     use super::*;
 
     fn message() -> Message {
-        Message::new("task-1", "trace-1", harbor::trace::Snapshot::code("task-1"))
+        let config = harbor::config::Config::from_yaml(
+            "spider: {name: books, start: [{node: index, url: 'https://example.com'}]}\n\
+             graph: {nodes: {index: {}}, edges: []}",
+        )
+        .unwrap();
+        Message::new(
+            "task-1",
+            "trace-1",
+            harbor::trace::Snapshot::rules("task-1", config),
+        )
+    }
+
+    #[tokio::test]
+    async fn rejects_code_snapshots_before_enqueue() {
+        let load = Memory::new(1).unwrap();
+        let invalid = Message::new("task-1", "trace-1", harbor::trace::Snapshot::code("task-1"));
+        assert!(load.push(invalid).await.is_err());
+        assert!(load.receiver.lock().await.is_empty());
     }
 
     #[tokio::test]

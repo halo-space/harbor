@@ -50,6 +50,22 @@ pub fn check(spec: &Spec) -> Result<(), Error> {
     }
 }
 
+pub(crate) fn check_request(spec: &Spec) -> Result<(), Error> {
+    check(spec)?;
+    if let Some(hook) = spec.hook.as_deref()
+        && matches!(
+            hook,
+            "before_item" | "error_item" | "before_spider" | "after_spider"
+        )
+    {
+        return Err(invalid(spec, &format!("Request cannot use hook: {hook}")));
+    }
+    if spec.name == "download" {
+        return Err(invalid(spec, "download requires an Item"));
+    }
+    Ok(())
+}
+
 fn invalid(spec: &Spec, message: &str) -> Error {
     Error::InvalidConfig {
         name: spec.name.clone(),
@@ -60,6 +76,15 @@ fn invalid(spec: &Spec, message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_hooks_exclude_spider_and_item_hooks() {
+        for hook in ["before_spider", "after_spider", "before_item", "error_item"] {
+            assert!(check_request(&Spec::new("custom").hook(hook)).is_err());
+        }
+        assert!(check_request(&Spec::new("download")).is_err());
+        assert!(check_request(&Spec::new("custom").hook("before_parse")).is_ok());
+    }
 
     #[test]
     fn validates_builtin_specs_for_api_callers() {

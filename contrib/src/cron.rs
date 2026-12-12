@@ -3,7 +3,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 use thiserror::Error;
 
-const DEFAULT_TIMEZONE: &str = "UTC";
+const TIMEZONE: &str = "UTC";
 
 /// A standard five-field crontab expression with an explicit IANA timezone.
 #[derive(Clone, Debug)]
@@ -16,7 +16,7 @@ pub struct Crontab {
 impl Crontab {
     /// Parses a five-field expression using UTC.
     pub fn parse(expression: impl Into<String>) -> Result<Self, Error> {
-        Self::with_timezone(expression, DEFAULT_TIMEZONE)
+        Self::with_timezone(expression, TIMEZONE)
     }
 
     /// Parses a five-field expression using an IANA timezone.

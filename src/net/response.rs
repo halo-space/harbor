@@ -88,6 +88,10 @@ impl Response {
     }
 
     pub fn text(&self) -> Result<String, Error> {
+        // WebDriver serializes the rendered DOM as UTF-8, regardless of the original charset.
+        if self.request.mode == crate::net::Mode::Browser {
+            return Ok(String::from_utf8_lossy(&self.body).into_owned());
+        }
         Ok(encoding::decode(&self.body, &self.headers))
     }
 
@@ -416,6 +420,18 @@ mod tests {
             "桂林米粉"
         );
         assert_eq!(response.body().as_ref(), BODY);
+    }
+
+    #[test]
+    fn rendered_dom_is_utf8_even_when_the_original_charset_is_gbk() {
+        let body = "<meta charset=gbk><h1>桂林米粉</h1>";
+        let mut response = encoded_response(body.as_bytes(), "text/html; charset=gbk");
+        response.request.mode = crate::net::Mode::Browser;
+        assert_eq!(response.text().unwrap(), body);
+        assert_eq!(
+            response.css().unwrap().find("h1").unwrap().unwrap().text(),
+            "桂林米粉"
+        );
     }
 
     #[test]

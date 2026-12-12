@@ -2,43 +2,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use super::super::worker::{Config, milliseconds, registration_token};
 use harbor::{net, scheduler};
-use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Postgres, Row as _, Transaction};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::decode;
 use super::error::{database_code, sqlx as sql_error};
-
-pub(super) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-pub(super) const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const DEFAULT_CLAIM_LIMIT: usize = 5;
-
-#[derive(Debug)]
-struct Config {
-    id: Option<String>,
-    host: Option<String>,
-    version: Option<String>,
-    modes: Vec<net::Mode>,
-    claim_limit: usize,
-    heartbeat_interval: Duration,
-    heartbeat_timeout: Duration,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            id: None,
-            host: None,
-            version: None,
-            modes: vec![net::Mode::Http],
-            claim_limit: DEFAULT_CLAIM_LIMIT,
-            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
-            heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT,
-        }
-    }
-}
 
 pub(super) struct Worker {
     config: Config,
@@ -127,27 +98,7 @@ impl Worker {
         &mut self,
         modes: impl IntoIterator<Item = net::Mode>,
     ) -> Result<(), scheduler::Error> {
-        let mut http = false;
-        let mut browser = false;
-        for mode in modes {
-            match mode {
-                net::Mode::Http => http = true,
-                net::Mode::Browser => browser = true,
-            }
-        }
-        if !http && !browser {
-            return Err(scheduler::Error::Message(
-                "worker modes must not be empty".to_string(),
-            ));
-        }
-        self.config.modes.clear();
-        if http {
-            self.config.modes.push(net::Mode::Http);
-        }
-        if browser {
-            self.config.modes.push(net::Mode::Browser);
-        }
-        Ok(())
+        self.config.set_modes(modes)
     }
 
     pub(super) fn set_heartbeat(
@@ -155,26 +106,11 @@ impl Worker {
         interval: Duration,
         timeout: Duration,
     ) -> Result<(), scheduler::Error> {
-        let interval_ms = milliseconds("heartbeat interval", interval)?;
-        let timeout_ms = milliseconds("heartbeat timeout", timeout)?;
-        if interval_ms >= timeout_ms {
-            return Err(scheduler::Error::Message(
-                "heartbeat interval must be shorter than heartbeat timeout".to_string(),
-            ));
-        }
-        self.config.heartbeat_interval = interval;
-        self.config.heartbeat_timeout = timeout;
-        Ok(())
+        self.config.set_heartbeat(interval, timeout)
     }
 
     pub(super) fn set_claim_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
-        if limit == 0 {
-            return Err(scheduler::Error::Message(
-                "worker claim limit must be positive".to_string(),
-            ));
-        }
-        self.config.claim_limit = limit;
-        Ok(())
+        self.config.set_claim_limit(limit)
     }
 
     pub(super) fn id(&self) -> Result<&str, scheduler::Error> {
@@ -253,6 +189,9 @@ impl Worker {
         let host = decode::string(&row, "host")?;
         let version = decode::string(&row, "version")?;
         let token = decode::string(&row, "token")?;
+        if !token.is_empty() && self.runtime().token.as_deref() != Some(token.as_str()) {
+            return Ok((false, now));
+        }
         let modes = row
             .try_get::<serde_json::Value, _>("modes")
             .map_err(sql_error)?;
@@ -341,6 +280,31 @@ impl Worker {
                 ));
             }
             claim_limit = stored_claim_limit;
+            let last_heartbeat = row.try_get::<i64, _>("last_heartbeat").map_err(sql_error)?;
+            let stored_timeout = row
+                .try_get::<i64, _>("heartbeat_timeout")
+                .map_err(sql_error)?;
+            let offline_time = row
+                .try_get::<Option<i64>, _>("offline_time")
+                .map_err(sql_error)?;
+            let online = offline_time.is_none()
+                && last_heartbeat >= 0
+                && stored_timeout > 0
+                && now.saturating_sub(last_heartbeat) < stored_timeout;
+            if online && stored_token != token {
+                return Err(worker_conflict());
+            }
+            // Claims and recovery lock this same Worker row. Check all modes before replacing it.
+            if !online
+                && sqlx::query("SELECT 1 FROM requests WHERE state = 1 AND leased_by = $1 LIMIT 1")
+                    .bind(&worker_id)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(sql_error)?
+                    .is_some()
+            {
+                return Err(super::super::worker::pending_recovery(&worker_id));
+            }
             if stored_token == token {
                 let stored_host = decode::string(&row, "host")?;
                 let stored_version = decode::string(&row, "version")?;
@@ -348,9 +312,6 @@ impl Worker {
                     .try_get::<serde_json::Value, _>("modes")
                     .map_err(sql_error)?;
                 let stored_concurrency = row.try_get::<i32, _>("concurrency").map_err(sql_error)?;
-                let stored_timeout = row
-                    .try_get::<i64, _>("heartbeat_timeout")
-                    .map_err(sql_error)?;
                 if stored_host != host
                     || stored_version != version
                     || stored_modes != modes
@@ -387,20 +348,6 @@ impl Worker {
                 return Ok(());
             }
 
-            let last_heartbeat = row.try_get::<i64, _>("last_heartbeat").map_err(sql_error)?;
-            let stored_timeout = row
-                .try_get::<i64, _>("heartbeat_timeout")
-                .map_err(sql_error)?;
-            let offline_time = row
-                .try_get::<Option<i64>, _>("offline_time")
-                .map_err(sql_error)?;
-            if offline_time.is_none()
-                && last_heartbeat >= 0
-                && stored_timeout > 0
-                && now.saturating_sub(last_heartbeat) < stored_timeout
-            {
-                return Err(worker_conflict());
-            }
             sqlx::query::<Postgres>("DELETE FROM workers WHERE worker_id = $1")
                 .bind(&worker_id)
                 .execute(&mut *transaction)
@@ -651,20 +598,6 @@ pub(super) async fn database_time(
     .map_err(sql_error)
 }
 
-fn registration_token(worker_id: &str, open_key: &str) -> String {
-    let mut hash = Sha256::new();
-    hash.update(worker_id.as_bytes());
-    hash.update(b"\0");
-    hash.update(open_key.as_bytes());
-    let bytes = hash.finalize();
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    value
-}
-
 fn database_concurrency(value: usize) -> Result<i32, scheduler::Error> {
     i32::try_from(value).map_err(|_| {
         scheduler::Error::Message(
@@ -679,21 +612,6 @@ fn database_claim_limit(value: usize) -> Result<i32, scheduler::Error> {
             "worker claim limit exceeds the PostgreSQL integer range".to_string(),
         )
     })
-}
-
-fn milliseconds(name: &str, value: Duration) -> Result<i64, scheduler::Error> {
-    let value = i64::try_from(value.as_millis()).map_err(|_| {
-        scheduler::Error::Message(format!(
-            "{name} does not fit a signed 64-bit millisecond value"
-        ))
-    })?;
-    if value <= 0 {
-        Err(scheduler::Error::Message(format!(
-            "{name} must be positive"
-        )))
-    } else {
-        Ok(value)
-    }
 }
 
 fn required(name: &str, value: String) -> Result<String, scheduler::Error> {

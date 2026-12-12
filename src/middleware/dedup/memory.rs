@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::item::Item;
@@ -9,9 +9,9 @@ use crate::net::Request;
 
 use super::{Config, Fingerprint, Ttl, invalid};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Memory {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
@@ -38,10 +38,23 @@ impl Middleware for Memory {
             let Some(fingerprint) = config.fingerprint(&request)? else {
                 return Ok(Next::Continue(request));
             };
-            if self.contains_or_insert(fingerprint, config.ttl())? {
-                Ok(Next::Skip)
-            } else {
+            let ttl = config.ttl();
+            let now = Instant::now();
+            expires(now, ttl)?;
+            {
+                let mut state = self.state();
+                state.remove_expired(now);
+                if state.values.contains_key(&fingerprint) {
+                    return Ok(Next::Skip);
+                }
+            }
+            let memory = self.clone();
+            if super::defer(fingerprint.clone(), async move {
+                memory.contains_or_insert(fingerprint, ttl).map(|_| ())
+            }) {
                 Ok(Next::Continue(request))
+            } else {
+                Ok(Next::Skip)
             }
         })
     }
@@ -72,13 +85,10 @@ impl Memory {
         ttl: Ttl,
     ) -> Result<bool, crate::middleware::Error> {
         let now = Instant::now();
-        let expires = match ttl {
-            Ttl::Permanent => None,
-            Ttl::Finite(ttl) => Some(now.checked_add(ttl).ok_or_else(|| {
-                invalid("ttl exceeds the runtime clock range; use -1 for permanent")
-            })?),
-            Ttl::Disabled => return Ok(false),
-        };
+        if ttl == Ttl::Disabled {
+            return Ok(false);
+        }
+        let expires = expires(now, ttl)?;
         let mut state = self.state();
         state.remove_expired(now);
         if state.values.contains_key(&fingerprint) {
@@ -95,6 +105,16 @@ impl Memory {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn expires(now: Instant, ttl: Ttl) -> Result<Option<Instant>, crate::middleware::Error> {
+    match ttl {
+        Ttl::Finite(duration) => now
+            .checked_add(duration)
+            .map(Some)
+            .ok_or_else(|| invalid("ttl exceeds the runtime clock range; use -1 for permanent")),
+        Ttl::Disabled | Ttl::Permanent => Ok(None),
     }
 }
 
@@ -117,10 +137,26 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
     use super::*;
+
+    async fn enqueue(memory: &Memory, mut request: Request, spec: &Spec) -> Next<Request> {
+        use crate::middleware::registry::Output;
+        let registry = crate::middleware::Registry::new();
+        registry.register("dedup", memory.clone());
+        request.middlewares.push(spec.clone());
+        let mut batch = crate::middleware::dedup::Batch::default();
+        let result = batch
+            .check(registry.before_scheduler(request))
+            .await
+            .unwrap();
+        batch.commit().await;
+        match result {
+            Output::Continue(value) => Next::Continue(value),
+            Output::Skip { .. } => Next::Skip,
+        }
+    }
 
     fn spec(ttl: serde_json::Value) -> Spec {
         Spec::new("dedup").args(serde_json::json!({
@@ -144,10 +180,7 @@ mod tests {
         second.trace_id = "trace-b".to_string();
 
         assert!(matches!(
-            memory
-                .before_scheduler(first, &spec((-1).into()))
-                .await
-                .unwrap(),
+            enqueue(&memory, first, &spec((-1).into())).await,
             Next::Continue(_)
         ));
         assert!(matches!(
@@ -168,10 +201,7 @@ mod tests {
             request("task-a", "page", "https://example.com/article"),
         ] {
             assert!(matches!(
-                memory
-                    .before_scheduler(request, &spec((-1).into()))
-                    .await
-                    .unwrap(),
+                enqueue(&memory, request, &spec((-1).into())).await,
                 Next::Continue(_)
             ));
         }
@@ -184,13 +214,12 @@ mod tests {
         let second = spec((-1).into()).key("second");
 
         assert!(matches!(
-            memory
-                .before_scheduler(
-                    request("task", "detail", "https://example.com/article"),
-                    &first,
-                )
-                .await
-                .unwrap(),
+            enqueue(
+                &memory,
+                request("task", "detail", "https://example.com/article"),
+                &first
+            )
+            .await,
             Next::Continue(_)
         ));
         assert!(matches!(
@@ -241,7 +270,7 @@ mod tests {
         let value = || request("task", "detail", "https://example.com/article");
 
         assert!(matches!(
-            memory.before_scheduler(value(), &ttl).await.unwrap(),
+            enqueue(&memory, value(), &ttl).await,
             Next::Continue(_)
         ));
         assert!(matches!(
@@ -277,32 +306,26 @@ mod tests {
         assert!(state.expirations.is_empty());
     }
 
-    #[test]
-    fn concurrent_identical_requests_have_one_winner() {
-        let memory = Arc::new(Memory::default());
-        let barrier = Arc::new(Barrier::new(8));
-        let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let memory = memory.clone();
-            let barrier = barrier.clone();
-            tasks.push(std::thread::spawn(move || {
-                barrier.wait();
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(memory.before_scheduler(
-                    request("task", "detail", "https://example.com/article"),
-                    &spec((-1).into()),
-                ))
-            }));
-        }
-        let continued = tasks
-            .into_iter()
-            .map(|task| task.join().unwrap().unwrap())
-            .filter(|result| matches!(result, Next::Continue(_)))
-            .count();
-        assert_eq!(continued, 1);
+    #[tokio::test]
+    async fn concurrent_checks_are_read_only_until_a_push_succeeds() {
+        let memory = Memory::default();
+        let spec = spec((-1).into());
+        let value = || request("task", "detail", "https://example.com/article");
+        let (a, b) = tokio::join!(
+            memory.before_scheduler(value(), &spec),
+            memory.before_scheduler(value(), &spec)
+        );
+        assert!(matches!(a.unwrap(), Next::Continue(_)));
+        assert!(matches!(b.unwrap(), Next::Continue(_)));
+        assert!(memory.state().values.is_empty());
+        assert!(matches!(
+            enqueue(&memory, value(), &spec).await,
+            Next::Continue(_)
+        ));
+        assert!(matches!(
+            memory.before_scheduler(value(), &spec).await.unwrap(),
+            Next::Skip
+        ));
     }
 
     #[tokio::test]

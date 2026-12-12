@@ -6,6 +6,7 @@ pub(super) async fn apply(
     requests: Vec<net::Request>,
     context: Option<&Context>,
     registry: &middleware::Registry,
+    dedup: &mut middleware::dedup::Batch,
 ) -> Result<Vec<net::Request>, crate::Error> {
     for request in &requests {
         validate_identity(request, context)?;
@@ -14,8 +15,8 @@ pub(super) async fn apply(
     let mut accepted = Vec::with_capacity(requests.len());
     for request in requests {
         let node = request.node_key().to_string();
-        match registry
-            .before_scheduler(request)
+        match dedup
+            .check(registry.before_scheduler(request))
             .await
             .map_err(crate::Error::Middleware)?
         {
@@ -63,7 +64,21 @@ fn record_skip(stats: &stats::Delta, node: &str, middleware: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Context, middleware, net};
+
+    async fn apply(
+        requests: Vec<net::Request>,
+        context: Option<&Context>,
+        registry: &middleware::Registry,
+    ) -> Result<Vec<net::Request>, crate::Error> {
+        super::apply(
+            requests,
+            context,
+            registry,
+            &mut middleware::dedup::Batch::default(),
+        )
+        .await
+    }
     use crate::middleware::{BoxFuture, Middleware, Next, Spec};
 
     struct ChangeIdentity {

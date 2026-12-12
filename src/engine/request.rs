@@ -85,15 +85,18 @@ where
                     continue;
                 }
                 let message = error.to_string();
-                crate::trace::operation(
+                stats.download(claimed.node_key(), 1);
+                if let Err(callback_error) = crate::trace::operation(
                     "middleware.error_download",
                     None,
                     registry.error_download(&request, &message),
                     |_| "middleware",
                 )
                 .await
-                .map_err(crate::Error::Middleware)?;
-                stats.download(claimed.node_key(), 1);
+                {
+                    tracing::error!(request_id = %claimed.id, %callback_error,
+                        "failed to run download error middleware");
+                }
                 return Err(crate::Error::Download(error));
             }
         }
@@ -147,7 +150,6 @@ where
     let accepted_items = Arc::new(Mutex::new(HashSet::new()));
     let mut parse_attempt = 0;
     loop {
-        let error_response = response.clone();
         let parsing = crate::trace::operation(
             "executor.parse",
             Some(parse_attempt + 1),
@@ -181,14 +183,17 @@ where
                     continue;
                 }
                 let message = error.to_string();
-                crate::trace::operation(
+                if let Err(callback_error) = crate::trace::operation(
                     "middleware.error_parse",
                     None,
-                    registry.error_parse(&error_response, &message),
+                    registry.error_parse(&response, &message),
                     |_| "middleware",
                 )
                 .await
-                .map_err(crate::Error::Middleware)?;
+                {
+                    tracing::error!(request_id = %claimed.id, %callback_error,
+                        "failed to run parse error middleware");
+                }
                 return Err(error);
             }
             Err(error) => return Err(error),
@@ -424,6 +429,53 @@ mod tests {
         assert_eq!(executor.parses.load(Ordering::SeqCst), 0);
         assert_eq!(delta.snapshot()["index"]["filter"], 1);
         assert_eq!(delta.snapshot()["index"]["download"], 0);
+    }
+
+    #[tokio::test]
+    async fn callback_errors_do_not_replace_download_or_parse_failures() {
+        struct Timeout;
+        impl downloader::Download for Timeout {
+            async fn open(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn fetch(&self, _: net::Request) -> Result<net::Response, downloader::Error> {
+                Err(downloader::Error::Timeout)
+            }
+        }
+        let request = claimed("https://example.com")
+            .with_retry(1, [0])
+            .with_middleware(middleware::Spec::new("missing").hook("error_download"))
+            .with_middleware(middleware::Spec::new("missing").hook("error_parse"));
+        let executor = Arc::new(TypedErrorExecutor {
+            parses: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(middleware::Registry::new());
+        let delta = Arc::new(stats::Delta::default());
+        let error = execute(
+            &request,
+            Arc::new(Timeout),
+            executor.clone(),
+            registry.clone(),
+            delta.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::Download(downloader::Error::Timeout)
+        ));
+        assert_eq!(delta.snapshot()["index"]["download"], 1);
+
+        let download = Arc::new(ResponseDownload {
+            calls: AtomicUsize::new(0),
+        });
+        let error = execute(&request, download, executor, registry, delta)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::Selector(_)));
     }
 
     #[tokio::test]

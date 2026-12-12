@@ -137,7 +137,7 @@ impl Config {
         transport::check_proxy(node, self.proxy.as_ref())?;
         transport::check_tls(node, self.tls.as_ref())?;
         for spec in &self.middlewares {
-            middleware::check(spec).map_err(|error| {
+            middleware::check_request(spec).map_err(|error| {
                 Error::Message(format!("node {node} has invalid middleware: {error}"))
             })?;
         }

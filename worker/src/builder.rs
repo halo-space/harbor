@@ -97,7 +97,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         }
     }
 
-    pub fn with_middleware_spec(self, spec: Spec) -> Self {
+    pub fn with_spider_middleware(self, spec: Spec) -> Self {
         Engine {
             config: self.config,
             engine: self.engine.with_spider_middleware(spec),

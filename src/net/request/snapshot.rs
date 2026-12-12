@@ -145,6 +145,7 @@ impl Snapshot {
         if self.node.is_empty() {
             return Err("Request Snapshot node must not be empty".to_string());
         }
+        super::check_node(&self.node)?;
         let parsed = url::Url::parse(&self.url)
             .map_err(|error| format!("Request Snapshot URL is invalid: {error}"))?;
         if !parsed.has_host() {
@@ -226,7 +227,7 @@ impl Snapshot {
             ));
         }
         for spec in &self.middlewares {
-            crate::middleware::check(spec)
+            crate::middleware::check_request(spec)
                 .map_err(|error| format!("Request Snapshot has invalid middleware: {error}"))?;
         }
         Ok(())

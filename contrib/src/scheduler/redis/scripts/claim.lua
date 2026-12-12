@@ -43,6 +43,9 @@ local worker_modes = redis.call('HGET', KEYS[3], 'modes')
 local worker_concurrency_text = redis.call('HGET', KEYS[3], 'concurrency')
 local worker_claim_limit_text = redis.call('HGET', KEYS[3], 'claim_limit')
 local registration_token = redis.call('HGET', KEYS[3], 'token')
+if registration_token and registration_token ~= '' and registration_token ~= ARGV[9] then
+    return {'', '', '', '', 1, {}}
+end
 local worker_created_text = redis.call('HGET', KEYS[3], 'created_time')
 local worker_concurrency = tonumber(worker_concurrency_text)
 local worker_claim_limit = tonumber(worker_claim_limit_text)

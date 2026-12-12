@@ -9,7 +9,14 @@ mod transport;
 pub use config::Config;
 pub use contract::{Mode, ProxyConfig, Request, Scroll, State, TlsConfig};
 pub use snapshot::{MAX_RETRY_COUNT, Snapshot};
+
+pub(crate) fn check_node(node: &str) -> Result<(), String> {
+    if node == "items" {
+        return Err("Request node must not use the reserved name: items".to_string());
+    }
+    Ok(())
+}
 pub(crate) use template::references as template_references;
 
 /// Default total execution timeout for one Request attempt, in milliseconds.
-pub const DEFAULT_TIMEOUT_MILLIS: u64 = 600_000;
+pub const TIMEOUT_MILLIS: u64 = 600_000;

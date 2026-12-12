@@ -1,0 +1,48 @@
+use harbor::scheduler::Init;
+use harbor::{Scheduler, net, trace};
+
+use super::conformance::payload;
+
+pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: S) {
+    first.open(2).await.unwrap();
+    other.open(2).await.unwrap();
+    let request =
+        payload::request("restart", "https://example.com/restart").mode(net::Mode::Browser);
+    first
+        .init(
+            request.trace_id.clone(),
+            trace::Snapshot::code(&request.task_id),
+            vec![request],
+        )
+        .await
+        .unwrap();
+    let claimed = first.next_requests(1).await.unwrap().pop().unwrap();
+    first.ack(&payload::processing(&claimed)).await.unwrap();
+    first.close().await.unwrap();
+
+    // A replacement with different capabilities still has to wait for the old Browser request.
+    let rejected = replacement.open(2).await;
+    if rejected.is_ok() {
+        replacement.close().await.unwrap();
+    }
+    let error = rejected.unwrap_err();
+    assert!(error.to_string().contains("recover"), "{error}");
+    assert!(other.next_requests(1).await.unwrap().is_empty());
+    assert_eq!(other.recover_worker(&claimed.leased_by).await.unwrap(), 1);
+    let recovered = other.next_requests(1).await.unwrap().pop().unwrap();
+    assert_eq!(recovered.id, claimed.id);
+    assert!(recovered.version > claimed.version);
+
+    // Processing by a different worker does not block reuse of the old ID.
+    replacement.open(2).await.unwrap();
+    assert!(
+        replacement
+            .success(&payload::success(&claimed))
+            .await
+            .is_err()
+    );
+    other.ack(&payload::processing(&recovered)).await.unwrap();
+    other.success(&payload::success(&recovered)).await.unwrap();
+    replacement.close().await.unwrap();
+    other.close().await.unwrap();
+}

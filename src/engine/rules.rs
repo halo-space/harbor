@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::runtime::MAX_EVENTS;
+use super::runtime::EVENT_LIMIT;
 use crate::harbor::tx;
 use crate::{config, downloader, harbor, middleware, scheduler};
 
@@ -143,42 +143,23 @@ where
     O: crate::item::Store + 'static,
 {
     pub fn build(self) -> Runtime<S, D, P, O> {
-        let (tx, events) = tx::channel(MAX_EVENTS);
+        let (tx, events) = tx::channel(EVENT_LIMIT);
         let spider = Arc::new((self.spider)(tx));
         let validation_error = self.load.is_none().then(|| {
             validate_ai(&self.config, self.ai.as_deref())
                 .or_else(|| validate_item_functions(spider.as_ref(), &self.config))
         });
         let validation_error = validation_error.flatten();
-        let fallback_topic = self.topic.clone();
         let mut config = self.config;
         if config.spider.topic.is_none() {
-            config.spider.topic.clone_from(&fallback_topic);
+            config.spider.topic.clone_from(&self.topic);
         }
         let config = Arc::new(config);
         let schemas = self.schemas;
-        let executor =
-            super::executor::Executor::new(Arc::clone(&spider), schemas.clone(), self.ai.clone());
         let trace_id = config.next_trace_id();
         let load_enabled = self.load.is_some();
-        let task_initializer = self.load.as_ref().map(|_| {
-            let fallback_topic = fallback_topic.clone();
-            Arc::new(move |scheduler, message| {
-                super::runtime::task_initializer_with_topic(
-                    scheduler,
-                    message,
-                    fallback_topic.clone(),
-                )
-            }) as super::runtime::TaskInitializer<S>
-        });
-        let load_validator = self.load.as_ref().map(|_| {
-            let spider = Arc::clone(&spider);
-            let schemas = Arc::clone(&schemas);
-            let ai = self.ai.clone();
-            Arc::new(move |message: &crate::load::Message| {
-                validate_loaded_message(message, spider.as_ref(), ai.as_deref(), schemas.as_ref())
-            }) as super::runtime::TaskValidator
-        });
+        let load = super::load::bind(self.load, self.topic, &spider, &schemas, self.ai.as_ref());
+        let executor = super::executor::Executor::new(spider, schemas.clone(), self.ai);
 
         super::runtime::Runtime::new(super::runtime::Setup {
             scheduler: self.scheduler,
@@ -188,9 +169,7 @@ where
             events,
             registry: self.registry,
             middlewares: self.middlewares,
-            load: self.load,
-            load_validator,
-            task_initializer,
+            load,
         })
         .with_init(Init::new(
             config,
@@ -235,12 +214,12 @@ where
     None
 }
 
-fn validate_loaded_message<P>(
-    message: &crate::load::Message,
+pub(super) fn validate_loaded_message<'a, P>(
+    message: &'a crate::load::Message,
     spider: &P,
     ai: Option<&crate::ai::OpenAI>,
     schemas: &crate::item::schema::Store,
-) -> Result<(), crate::Error>
+) -> Result<&'a config::Config, crate::Error>
 where
     P: harbor::Spider,
 {
@@ -261,7 +240,7 @@ where
     if let Some(item) = &config.item {
         schemas.register(&item.schema).map_err(crate::Error::Item)?;
     }
-    Ok(())
+    Ok(config)
 }
 
 #[doc(hidden)]
@@ -353,7 +332,7 @@ mod tests {
     }
 
     fn validation_spider() -> ValidationSpider {
-        let (tx, _) = crate::harbor::tx::channel(super::super::runtime::MAX_EVENTS);
+        let (tx, _) = crate::harbor::tx::channel(super::super::runtime::EVENT_LIMIT);
         ValidationSpider { tx }
     }
 

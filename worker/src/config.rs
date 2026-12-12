@@ -24,7 +24,8 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn with_download_modes(mut self, modes: impl IntoIterator<Item = Mode>) -> Self {
+    /// Sets the modes for the built-in Memory scheduler. Custom schedulers set their own.
+    pub fn with_modes(mut self, modes: impl IntoIterator<Item = Mode>) -> Self {
         self.download_modes.clear();
         for mode in modes {
             if !self.download_modes.contains(&mode) {
@@ -63,8 +64,7 @@ mod tests {
 
     #[test]
     fn download_modes_are_explicit_and_unique() {
-        let config =
-            Config::default().with_download_modes([Mode::Browser, Mode::Http, Mode::Browser]);
+        let config = Config::default().with_modes([Mode::Browser, Mode::Http, Mode::Browser]);
 
         assert_eq!(config.download_modes, [Mode::Browser, Mode::Http]);
     }

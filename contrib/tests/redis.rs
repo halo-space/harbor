@@ -12,6 +12,8 @@ mod redis {
     mod processing;
     mod ready;
     mod request;
+    #[path = "../support/scheduler/restart.rs"]
+    mod restart;
     mod run;
     mod server;
     mod settlement;

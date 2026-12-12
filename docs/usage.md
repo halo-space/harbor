@@ -5,7 +5,7 @@
 `Harbor` is a Rust crawler runtime. Its default single-process topology uses the in-memory
 Scheduler, HTTP downloader, middleware hooks, async Spider handlers, CSS healing, explicit AI
 selectors, and local JSONL item output. `halo-harbor-contrib` provides Redis/MySQL Schedulers and distributed
-middleware while preserving the same Engine contract. The runtime includes Task/Trace run seeds,
+middleware while preserving the same Engine contract. The runtime includes Task and Trace initialization,
 capability-aware Scheduler claims, and deterministic response charset decoding.
 
 See the [architecture and feature overview](architecture.md) for the complete runtime model,
@@ -15,9 +15,9 @@ For an external application, use the published crate roots directly:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.1.18" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.8" }
-worker = { package = "halo-harbor-worker", version = "0.2.18" }
+halo = { package = "halo-harbor", version = "0.2.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.5.0" }
+worker = { package = "halo-harbor-worker", version = "0.3.0" }
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
 ```
 
@@ -71,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_modes([net::Mode::Http])?;
     let load = RedisLoad::new(redis_url, "harbor:task-config")?;
 
-    Engine::new(Config::default().with_download_modes([net::Mode::Http]))
+    Engine::new(Config::default())
         .with_scheduler(scheduler)
         .with_load(load)
         .run()
@@ -85,18 +85,33 @@ The Cron or task producer writes validated `load::Message` values to the
 Requests, and then claims Requests through the injected Scheduler. It does not create tasks itself.
 Use a unique Worker ID for every online process. Stop it with Ctrl-C or SIGTERM.
 
-For code mode with the default Memory Scheduler, each start creates one run seed from
+Use `Config::with_modes(...)` for the built-in Memory scheduler. For an injected scheduler, set
+`.with_modes(...)` on the scheduler itself. Loaded tasks use the first configured Store topic in
+this order: DSL `spider.topic`, Engine `.with_topic(...)`, DSL `spider.name`.
+
+In a custom `Load::load()`, wait when the queue is temporarily empty. Returning `Ok(None)` ends
+configuration reads, but the Worker keeps claiming Requests. Returning `Ok(Some(message))` consumes
+the message; validation or initialization failures do not reinsert it. On shutdown, the Worker stops
+reading new configurations and waits for any configuration already returned to finish initialization.
+
+Before restarting a Redis, MySQL or PostgreSQL Worker with the same ID, confirm that the old
+Worker is offline. Registration is blocked while it still owns processing Requests, even if the new
+Worker supports different download modes. Run `scheduler.recover_worker("worker-01").await?` on
+another open scheduler, then retry registration. You do not need to wait for another Worker to finish
+the recovered Requests. Heartbeat and lease expiration alone do not recover Requests.
+
+For code mode with the default Memory Scheduler, each start creates one Trace from
 `Spider.name`: a new `trace_id`, an immutable Trace Snapshot, and the initial Requests. A remote
 Scheduler can declare that it consumes an existing run; in that code-mode path Engine neither
 creates a local Trace nor calls `Spider.start()`. Persisted code Requests contain only the stable
 node name, and the Worker resolves that node through its local Spider registry.
 `Request::follow()` only constructs a Request specification, so its `task_id / trace_id` remain empty
-until a run seed or current Tx context binds them. `Scheduler::init` and `Scheduler::push` reject an
+until a Trace or current Tx context binds them. `Scheduler::init` and `Scheduler::push` reject an
 unbound Request; queued Snapshots, claims, retries, and recovery always carry both identities and a
 real Trace Snapshot. Code mode uses a Trace Snapshot whose `dsl` is empty rather than omitting Trace.
 
 Rules startup statically validates the configuration, freezes the Trace Snapshot, materializes the
-initial Requests, and passes both directly to atomic `Scheduler::init`. Publishing a run seed never
+initial Requests, and passes both directly to atomic `Scheduler::init`. Initializing a Trace never
 executes Worker Middleware, `before_scheduler`, or Dedup. Requests emitted later through `Tx` still
 use the normal admission path before `Scheduler::push`.
 
@@ -116,7 +131,7 @@ launcher variables, but Harbor does not select a backend from environment variab
   Redis data directory so the persistence settings are meaningful.
 - Redis-backed Dedup requires RedisBloom. Redis Stack includes it; a plain `redis:7-alpine` image
   is enough for the Redis Scheduler and Redis Store, but fails when the Redis Dedup Middleware calls
-  `BF.INSERT` or `BF.EXISTS`.
+  `BF.EXISTS`, `BF.INFO` or `BF.INSERT`.
 - MySQL Scheduler requires MySQL 9 and PostgreSQL Scheduler requires PostgreSQL 17. Install the
   matching schema before opening the Scheduler:
 
@@ -223,8 +238,8 @@ Worker and namespace settings remain frozen from the first registration attempt 
 confirmed or `close()` explicitly abandons it. This keeps cancellation retries bound to the same Worker
 identity and namespace.
 
-Redis bounds recurring claim maintenance: one `next_requests` call recovers at most 64 expired
-leases per mode, inspects at most 128 processing records across both modes, and promotes and
+Redis bounds recurring claim maintenance: one `next_requests` call inspects at most 64 processing
+records per mode (128 across both modes), and promotes and
 inspects at most 128 delayed Requests
 for each requested mode. Missing per-Request records found while recovering, promoting, inspecting,
 or selecting work have their dangling indexes removed. A valid processing Hash repairs a stale score
@@ -498,7 +513,7 @@ To write Items to a Redis queue, replace the Store:
 use halo_harbor_contrib::store::redis::Redis;
 use halo::harbor::engine;
 
-let store = Redis::with_namespace("redis://127.0.0.1:6379", "harbor")?;
+let store = Redis::new("redis://127.0.0.1:6379")?.with_namespace("harbor")?;
 
 let engine = engine::Engine::new()
     .with_spider(ExampleSpider::new())
@@ -552,17 +567,23 @@ for the corresponding Scheduler and Middleware work to finish.
 
 ## Deduplication
 
-Dedup is Request-only. One effective `dedup` Spec defines one rule with flat
+One effective `dedup` Spec defines one rule with flat
 `args.key / normalize / ttl`; the old nested `args.rules` shape is invalid. Membership is scoped by
 `task_id + node`, while SHA-256 hashes only the canonical JSON representation of the explicitly
 configured ordered values. `trace_id`, Middleware name, `Spec.key`, Rules names, and an implicit URL
 do not participate. Object keys are sorted recursively; array order, configured path order, JSON
 types, and duplicate values remain significant. `before_scheduler` may not rewrite the node.
 
-The default `middleware::dedup::Memory` implementation records one exact membership atomically.
-Omitted TTL or `-1` lasts for the process lifetime, `0` bypasses lookup and storage, and a positive
-integer expires after that many milliseconds. Runtime Tx Request output is observed before
-`Scheduler::push`; Rules run seeds bypass admission and therefore never consume Dedup membership.
+For `Tx::request`, `before_scheduler` checks existing fingerprints. Within a batch only the first
+Request with that fingerprint to pass all middleware is queued. A skipped Request or failed push
+does not record a fingerprint. After `Scheduler::push` succeeds, a fingerprint write failure is
+logged without resubmitting the accepted Requests. Concurrent Workers may both admit the same
+fingerprint before either write completes. Initial Rules Requests bypass admission; Item Dedup
+still checks and records membership at `before_item`.
+
+`middleware::dedup::Memory` uses exact membership. Omitted TTL or `-1` lasts for the process
+lifetime, `0` bypasses lookup and storage, and a positive integer expires after that many
+milliseconds from insertion. Use `.with_dedup(["$request.url"], None)` for permanent membership.
 `halo_harbor_contrib::middleware::dedup::Redis` uses RedisBloom with explicit `capacity / error_rate` options,
 accepts Bloom false positives, has no configurable namespace, and rejects positive finite TTL rather
 than emulating member expiry with Sets or rotating buckets. The first Worker that creates a
@@ -879,7 +900,7 @@ the document height has not grown for that many rounds. Without `scroll`, Browse
 HTML next-page links remain ordinary Rules pagination: extract the link with a CSS field and create the
 next Request through `when` and a Request edge. API pagination uses the same edge flow with JSON fields.
 Memory uses the internal identity `local`, defaults to HTTP mode, and can replace its capability set
-with `Memory::with_modes(...)`; it does not register or heartbeat. Redis, MySQL, and API require stable Worker
+with `Memory::with_modes(...)`; it does not register or heartbeat. Redis, MySQL, and PostgreSQL require stable Worker
 ID, host, and version values on the Scheduler, while `with_modes(...)` freezes their download
 capabilities. Missing metadata or an empty mode set is rejected during Scheduler configuration/open.
 

@@ -15,6 +15,27 @@ const TIMING: conformance::Timing = conformance::Timing::new(
 );
 
 #[tokio::test]
+async fn restart_requires_recovery() {
+    let Some(server) = Handle::connect().await else {
+        return;
+    };
+    let namespace = super::server::namespace("restart");
+    let browser = |id| {
+        server
+            .redis_as(&namespace, id)
+            .with_modes([harbor::net::Mode::Browser])
+            .unwrap()
+    };
+    super::restart::check(
+        browser("worker-a"),
+        server.redis(&namespace),
+        browser("worker-b"),
+    )
+    .await;
+    server.clear(&namespace).await;
+}
+
+#[tokio::test]
 async fn all_operations_conform() {
     let Some(server) = Handle::connect().await else {
         return;

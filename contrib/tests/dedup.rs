@@ -9,7 +9,7 @@ const DEFAULT_URL: &str = "redis://127.0.0.1:6379";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[tokio::test]
-async fn concurrent_workers_only_admit_one_fingerprint() {
+async fn concurrent_checks_do_not_record_a_fingerprint_before_push() {
     let Some(url) = redis_url().await else {
         return;
     };
@@ -34,8 +34,46 @@ async fn concurrent_workers_only_admit_one_fingerprint() {
         .filter(|result| matches!(result, Next::Continue(_)))
         .count();
 
-    assert_eq!(continued, 1);
+    assert_eq!(continued, 2);
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async::<bool>(&mut connection(&url).await)
+            .await
+            .unwrap()
+    );
     clear(&url, &[&key]).await;
+}
+
+struct Page {
+    tx: harbor::Tx,
+    task: String,
+    url: String,
+}
+
+impl harbor::Spider for Page {
+    type Item = harbor::item::Map;
+
+    fn name(&self) -> &str {
+        &self.task
+    }
+
+    fn tx(&self) -> &harbor::Tx {
+        &self.tx
+    }
+
+    async fn start(&self) -> Result<(), harbor::Error> {
+        let request = Request::follow(&self.url)
+            .unwrap()
+            .with_middleware(spec().key("first"));
+        let mut invalid = request.clone();
+        invalid.version = 1;
+        // Both attempts must reach the Scheduler: an earlier rejection is not a duplicate.
+        for _ in 0..2 {
+            assert!(self.tx.request(vec![invalid.clone()]).await.is_err());
+        }
+        self.tx.request(vec![request]).await
+    }
 }
 
 #[tokio::test]
@@ -46,33 +84,58 @@ async fn isolates_task_and_node_but_shares_membership_across_traces() {
     let first_task = unique("task-a");
     let second_task = unique("task-b");
     let keys = [
-        bucket(&first_task, "detail"),
-        bucket(&second_task, "detail"),
+        bucket(&first_task, "index"),
+        bucket(&second_task, "index"),
         bucket(&first_task, "page"),
     ];
-    clear(&url, &keys.iter().map(String::as_str).collect::<Vec<_>>()).await;
     let dedup = Dedup::new(&url, Options::new(10_000, 0.001).unwrap()).unwrap();
-    let first = spec().key("first");
     let second = spec().key("second");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let page = format!("http://{}/article", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        let mut len = 0;
+        while !buffer[..len].windows(4).any(|value| value == b"\r\n\r\n") {
+            let n = stream.read(&mut buffer[len..]).await.unwrap();
+            assert_ne!(n, 0);
+            len += n;
+        }
+        assert!(buffer[..len].starts_with(b"GET /article "));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let mut engine = harbor::engine::Engine::new()
+        .with_spider({
+            let task = first_task.clone();
+            let url = page.clone();
+            move |tx| Page { tx, task, url }
+        })
+        .with_middleware(
+            "dedup",
+            Dedup::new(&url, Options::new(10_000, 0.001).unwrap()).unwrap(),
+        )
+        .build();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        engine.idle().await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 
-    let mut initial = request(&first_task, "detail");
-    initial.trace_id = "trace-a".to_string();
-    assert!(matches!(
-        dedup.before_scheduler(initial, &first).await.unwrap(),
-        Next::Continue(_)
-    ));
-
-    let mut same_bucket = request(&first_task, "detail");
+    let mut same_bucket = request(&first_task, "index");
+    same_bucket.url = page.clone();
     same_bucket.trace_id = "trace-b".to_string();
     assert!(matches!(
         dedup.before_scheduler(same_bucket, &second).await.unwrap(),
         Next::Skip
     ));
 
-    for value in [
-        request(&second_task, "detail"),
-        request(&first_task, "page"),
-    ] {
+    for mut value in [request(&second_task, "index"), request(&first_task, "page")] {
+        value.url = page.clone();
         assert!(matches!(
             dedup.before_scheduler(value, &spec()).await.unwrap(),
             Next::Continue(_)

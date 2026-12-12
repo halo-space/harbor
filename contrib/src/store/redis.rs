@@ -2,7 +2,7 @@ use harbor::{item, payload};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-const DEFAULT_NAMESPACE: &str = "crawler";
+const NAMESPACE: &str = "crawler";
 
 /// A Redis-backed Item Store.
 ///
@@ -29,21 +29,21 @@ pub struct Record {
 impl Redis {
     /// Creates a Redis Item Store with the default `crawler` namespace.
     pub fn new(url: impl Into<String>) -> Result<Self, redis::RedisError> {
-        Self::with_namespace(url, DEFAULT_NAMESPACE)
+        Ok(Self {
+            client: redis::Client::open(url.into())?,
+            connection: Mutex::new(None),
+            namespace: NAMESPACE.into(),
+        })
     }
 
-    /// Creates a Redis Item Store with a caller-provided namespace.
     pub fn with_namespace(
-        url: impl Into<String>,
+        mut self,
         namespace: impl Into<String>,
     ) -> Result<Self, redis::RedisError> {
         let namespace = namespace.into();
         validate_key_part(&namespace, "namespace")?;
-        Ok(Self {
-            client: redis::Client::open(url.into())?,
-            connection: Mutex::new(None),
-            namespace,
-        })
+        self.namespace = namespace;
+        Ok(self)
     }
 
     pub fn namespace(&self) -> &str {
@@ -153,7 +153,10 @@ mod tests {
 
     #[test]
     fn topic_key_uses_only_namespace_and_topic() {
-        let store = Redis::with_namespace("redis://127.0.0.1/", "harbor").unwrap();
+        let store = Redis::new("redis://127.0.0.1/")
+            .unwrap()
+            .with_namespace("harbor")
+            .unwrap();
         assert_eq!(store.topic_key("items"), "harbor:items");
     }
 

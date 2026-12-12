@@ -18,6 +18,7 @@ pub struct Options {
 pub struct Redis {
     connection: Connection,
     options: Options,
+    contains: redis::Script,
 }
 
 impl Options {
@@ -48,20 +49,21 @@ impl Redis {
             connection: Connection::new(url)
                 .map_err(|error| invalid(format!("Redis URL is invalid: {error}")))?,
             options,
+            contains: redis::Script::new(include_str!("dedup/contains.lua")),
         })
     }
 
     async fn contains_or_insert(
-        &self,
+        mut connection: redis::aio::ConnectionManager,
+        options: Options,
         fingerprint: &harbor::middleware::dedup::Fingerprint,
     ) -> Result<bool, harbor::middleware::Error> {
-        let mut connection = self.connection.manager().await.map_err(redis_error)?;
         let inserted = redis::cmd("BF.INSERT")
             .arg(key(fingerprint.task_id(), fingerprint.node()))
             .arg("ERROR")
-            .arg(self.options.error_rate)
+            .arg(options.error_rate)
             .arg("CAPACITY")
-            .arg(self.options.capacity)
+            .arg(options.capacity)
             .arg("ITEMS")
             .arg(fingerprint.value())
             .query_async::<Vec<bool>>(&mut connection)
@@ -104,7 +106,22 @@ impl Middleware for Redis {
             let fingerprint = config
                 .fingerprint(&request)?
                 .expect("permanent Dedup configuration always produces a fingerprint");
-            if self.contains_or_insert(&fingerprint).await? {
+            let mut connection = self.connection.manager().await.map_err(redis_error)?;
+            let exists = self
+                .contains
+                .key(key(fingerprint.task_id(), fingerprint.node()))
+                .arg(fingerprint.value())
+                .invoke_async::<bool>(&mut connection)
+                .await
+                .map_err(redis_error)?;
+            let options = self.options;
+            if exists
+                || !harbor::middleware::dedup::defer(fingerprint.clone(), async move {
+                    Self::contains_or_insert(connection, options, &fingerprint)
+                        .await
+                        .map(|_| ())
+                })
+            {
                 Ok(Next::Skip)
             } else {
                 Ok(Next::Continue(request))
@@ -119,15 +136,20 @@ impl Middleware for Redis {
     ) -> BoxFuture<'a, Next<Box<dyn Item>>> {
         Box::pin(async move {
             let config = Config::from_spec(spec)?;
-            if !matches!(config.ttl(), Ttl::Permanent) {
-                return Err(invalid(
-                    "Redis Bloom does not support finite Item Dedup ttl; use -1 for permanent",
-                ));
+            match config.ttl() {
+                Ttl::Disabled => return Ok(Next::Continue(item)),
+                Ttl::Finite(_) => {
+                    return Err(invalid(
+                        "Redis Bloom does not support finite Item Dedup ttl; use -1 for permanent",
+                    ));
+                }
+                Ttl::Permanent => {}
             }
             let fingerprint = config
                 .fingerprint_item(item.as_ref())?
                 .expect("permanent Dedup configuration always produces an Item fingerprint");
-            if self.contains_or_insert(&fingerprint).await? {
+            let connection = self.connection.manager().await.map_err(redis_error)?;
+            if Self::contains_or_insert(connection, self.options, &fingerprint).await? {
                 Ok(Next::Skip)
             } else {
                 Ok(Next::Continue(item))
@@ -144,7 +166,7 @@ fn key(task_id: &str, node: &str) -> String {
 fn redis_error(error: redis::RedisError) -> harbor::middleware::Error {
     let detail = error.to_string();
     if detail.to_ascii_lowercase().contains("unknown command")
-        && detail.to_ascii_lowercase().contains("bf.insert")
+        && detail.to_ascii_lowercase().contains("bf.")
     {
         return message("Redis Bloom module is required for distributed Dedup");
     }
@@ -212,6 +234,20 @@ mod tests {
                 )
                 .await
                 .unwrap(),
+            Next::Continue(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn disabled_item_dedup_does_not_connect() {
+        let spec = Spec::new("dedup")
+            .hook("before_item")
+            .args(serde_json::json!({
+                "key": ["$item.title"], "ttl": 0
+            }));
+        let item = Box::new(harbor::item::Map::new(Default::default()));
+        assert!(matches!(
+            redis().before_item(item, &spec).await.unwrap(),
             Next::Continue(_)
         ));
     }

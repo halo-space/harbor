@@ -7,7 +7,12 @@ license.workspace = true
 description = "Rust crawler runtime with HTTP, Browser, Rules, and pluggable schedulers."
 repository = "https://github.com/halo-space/harbor"
 readme = "README.md"
-exclude = ["tests/debug_eastmoney_item.rs"]
+exclude = [
+    "tests/debug_eastmoney_item.rs",
+    "docs/architecture*.md",
+    "docs/架构设计文档.md",
+    "issue.md",
+]
 
 [lib]
 name = "halo"
@@ -20,7 +25,7 @@ resolver = "3"
 edition = "2024"
 license = "MIT"
 rust-version = "1.97.0"
-version = "0.1.18"
+version = "0.2.0"
 
 [workspace.dependencies]
 async-openai = { version = "0.41.1", default-features = false, features = ["chat-completion", "middleware", "rustls"] }

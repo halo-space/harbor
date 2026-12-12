@@ -383,6 +383,7 @@ impl Request {
     /// [`Request::follow`] creates an unbound Request. The Engine must attach its task and Trace
     /// identities before this scheduling boundary is validated.
     pub fn validate_initial(&self) -> Result<(), String> {
+        super::check_node(self.node_key())?;
         if self.id.is_empty() {
             return Err("new Request id must not be empty".to_string());
         }
@@ -429,7 +430,7 @@ impl Request {
             }
         }
         for spec in &self.middlewares {
-            middleware::check(spec)
+            middleware::check_request(spec)
                 .map_err(|error| format!("new Request has invalid middleware: {error}"))?;
         }
         Ok(())
@@ -635,6 +636,20 @@ mod tests {
     fn initial_validation_rejects_every_non_initial_execution_field() {
         type Mutate = fn(&mut Request);
         let cases: &[(&str, Mutate, &str)] = &[
+            (
+                "reserved node",
+                |request| request.set_node("items"),
+                "reserved name",
+            ),
+            (
+                "Item hook",
+                |request| {
+                    request
+                        .middlewares
+                        .push(middleware::Spec::new("download").hook("before_item"))
+                },
+                "invalid middleware",
+            ),
             (
                 "empty id",
                 |request| request.id.clear(),

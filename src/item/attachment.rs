@@ -12,8 +12,8 @@ use super::Item;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub const DEFAULT_TIMEOUT_MILLIS: u64 = 60_000;
-pub const DEFAULT_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+pub const TIMEOUT_MILLIS: u64 = 60_000;
+pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -77,11 +77,11 @@ impl Default for Store {
 }
 
 fn default_timeout_millis() -> u64 {
-    DEFAULT_TIMEOUT_MILLIS
+    TIMEOUT_MILLIS
 }
 
 fn default_max_body_bytes() -> u64 {
-    DEFAULT_MAX_BODY_BYTES
+    MAX_BODY_BYTES
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
@@ -465,8 +465,8 @@ mod tests {
             "enabled": true
         }))
         .unwrap();
-        assert_eq!(default.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
-        assert_eq!(default.timeout, DEFAULT_TIMEOUT_MILLIS);
+        assert_eq!(default.max_body_bytes, MAX_BODY_BYTES);
+        assert_eq!(default.timeout, TIMEOUT_MILLIS);
         assert!(default.validate().is_ok());
 
         let overridden: Config = serde_json::from_value(serde_json::json!({

@@ -23,13 +23,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.1.18" }
+halo = { package = "halo-harbor", version = "0.2.0" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.4.8" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.5.0" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.2.18" }
+worker = { package = "halo-harbor-worker", version = "0.3.0" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_modes([net::Mode::Http])?;
     let load = RedisLoad::new(redis_url, "harbor:task-config")?;
 
-    Engine::new(Config::default().with_download_modes([net::Mode::Http]))
+    Engine::new(Config::default())
         .with_scheduler(scheduler)
         .with_load(load)
         .run()
@@ -85,6 +85,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `harbor:task-config`。Worker
 消费配置后创建 Trace 和初始 Request，再通过注入的 Scheduler 领取 Request。Worker 本身不创建
 任务。每个在线进程使用唯一的 Worker ID，使用 Ctrl-C 或 SIGTERM 停止。
+
+使用内置 Memory 调度器时，通过 `Config::with_modes(...)` 选择下载模式。使用外部调度器时，
+只在调度器上配置 `.with_modes(...)`。动态加载的任务依次使用 DSL 的 `spider.topic`、
+Engine 的 `.with_topic(...)`、DSL 的 `spider.name` 作为存储主题，取第一个已配置的值。
+
+自定义 `Load::load()` 时，队列暂时为空就等待；返回 `Ok(None)` 表示数据源已结束，Worker
+不再读取配置，仍会继续领取 Request。返回 `Ok(Some(message))` 时消息已消费，校验或初始化
+失败不会自动回队列。收到停止信号后，Worker 停止读取新配置，等待已取得的配置完成初始化。
+
+Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进程已离线。如果它仍有
+`processing` 请求，新进程注册会被拒绝，即使新进程支持的下载模式不同。通过另一个已打开的
+调度器执行 `scheduler.recover_worker("worker-01").await?`，回收完成后再启动同 ID 的进程。
+不必等其他 Worker 执行完这些请求。心跳超时或租约到期都不会自动回收请求。
 
 Request 队列级重试使用 `max_retry_count`。它表示失败后最多重新入队的次数：`0` 表示失败一次
 后直接结束，`1` 表示最多重新入队一次，因此最多执行两次。DSL 在起始 Request 或边的
@@ -105,8 +118,8 @@ Harbor 不会替应用启动 Redis、MySQL、PostgreSQL、Chrome 或 WebDriver�
 - Redis Scheduler 需要一个 Redis 7+ 单实例主节点。当前多 key Lua 操作不支持 Redis Cluster。
   生产环境建议开启 AOF、使用 `noeviction`，并挂载 Redis 数据目录，否则持久化配置没有实际作用。
 - Redis 去重中间件需要 RedisBloom。Redis Stack 已内置 RedisBloom；普通的 `redis:7-alpine`
-  可以用于 Redis Scheduler 和 Redis Store，但在 Redis 去重中间件调用 `BF.INSERT` 或
-  `BF.EXISTS` 时会失败。
+  可以用于 Redis Scheduler 和 Redis Store，但不提供去重所需的 `BF.EXISTS`、`BF.INFO`
+  和 `BF.INSERT`。
 - MySQL Scheduler 需要 MySQL 9，PostgreSQL Scheduler 需要 PostgreSQL 17。启动 Scheduler
   前必须先安装对应表结构：
 
@@ -921,6 +934,17 @@ graph:
     ttl: 604800000
 ```
 
+上例使用内存去重，指纹保留 7 天。RedisBloom 不支持单条指纹过期，使用时将 `ttl` 改为
+`-1`（永久）。代码模式下对应 `.with_dedup(["$request.url"], None)`。两种实现都可用
+`ttl: 0` 或 `dont_filter: true` 跳过请求去重。
+
+对通过 `Tx::request` 提交的请求，`before_scheduler` 查询已有指纹，同一批中只保留首条
+通过全部中间件的相同请求。`Scheduler::push` 成功后才写入指纹；请求被跳过或入队失败时
+不写，后续仍可提交相同 URL。DSL 的初始请求由 `Scheduler::init` 创建，不经过这一步。
+
+多个 Worker 同时查到未命中时，可能重复入队。入队成功后写指纹失败只记录警告，不重新
+提交已经入队的请求。RedisBloom 仍有误判概率。Item 去重仍在 `before_item` 执行。
+
 ## 12. HTTP 和 Browser
 
 ### 12.1 HTTP
@@ -1006,7 +1030,7 @@ use halo::harbor::engine;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 实际 Redis Key 由 namespace 和 Payload.vals["topic"] 组合得到。
-    let store = Redis::with_namespace("redis://127.0.0.1:6379", "harbor")?;
+    let store = Redis::new("redis://127.0.0.1:6379")?.with_namespace("harbor")?;
 
     let mut engine = engine::Engine::new()
         .with_spider(ExampleSpider::new())

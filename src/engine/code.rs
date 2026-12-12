@@ -4,14 +4,14 @@ use crate::scheduler;
 
 #[doc(hidden)]
 pub struct Init {
-    seed: Option<(String, String, Option<crate::item::attachment::Config>)>,
+    trace: Option<(String, String, Option<crate::item::attachment::Config>)>,
 }
 
 impl Init {
     pub(crate) fn new(
-        seed: Option<(String, String, Option<crate::item::attachment::Config>)>,
+        trace: Option<(String, String, Option<crate::item::attachment::Config>)>,
     ) -> Self {
-        Self { seed }
+        Self { trace }
     }
 }
 
@@ -20,7 +20,7 @@ where
     S: scheduler::Scheduler + scheduler::Init + 'static,
 {
     async fn init(&self, scheduler: Arc<S>) -> Result<super::init::Output, crate::Error> {
-        let Some((task_id, trace_id, attachment)) = &self.seed else {
+        let Some((task_id, trace_id, attachment)) = &self.trace else {
             return Ok(super::init::Output::Consume);
         };
         let mut snapshot = crate::trace::Snapshot::code(task_id.clone());

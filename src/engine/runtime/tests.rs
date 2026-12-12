@@ -7,6 +7,62 @@ use tracing::instrument::WithSubscriber;
 
 use super::*;
 
+#[tokio::test]
+async fn engine_with_load_validates_before_init_and_resolves_topics() {
+    use crate::engine::load::tests::{Queue, message};
+    use crate::scheduler::Scheduler;
+
+    struct Books(crate::Tx);
+    impl crate::Spider for Books {
+        type Item = crate::item::Map;
+        fn name(&self) -> &str {
+            "books"
+        }
+        fn tx(&self) -> &crate::Tx {
+            &self.0
+        }
+    }
+
+    let mut missing_ai = message("ai");
+    missing_ai.snapshot.dsl = Some(
+        crate::config::Config::from_yaml(
+            r#"
+spider: {name: books, start: [{node: index, url: "https://example.com/books"}]}
+graph:
+  nodes:
+    index:
+      fields:
+        title:
+          extractors: [{kind: ai, expr: "extract title"}]
+  edges: []
+"#,
+        )
+        .unwrap(),
+    );
+    let mut explicit = message("explicit");
+    explicit.snapshot.dsl.as_mut().unwrap().spider.topic = Some("prices".into());
+    let mut runtime = engine::Engine::new()
+        .with_spider(Books)
+        .with_topic("library")
+        .with_load(Queue::new([missing_ai, message("fallback"), explicit]))
+        .build();
+    let (_stop, stopped) = oneshot::channel();
+    let scheduler = runtime.scheduler.clone();
+    let load = runtime.load.take().unwrap();
+    load(scheduler.clone(), stopped).await.unwrap();
+    assert_eq!(scheduler.trace_ids(), ["explicit", "fallback"]);
+    let requests = scheduler.next_requests(2).await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let expected = if request.trace_id == "explicit" {
+            "prices"
+        } else {
+            "library"
+        };
+        assert_eq!(request.vals["topic"], expected);
+    }
+}
+
 struct TestDownload {
     fetches: Arc<AtomicUsize>,
     closes: Arc<AtomicUsize>,
@@ -441,35 +497,6 @@ async fn signal_is_listened_for_before_open_starts() {
 }
 
 #[tokio::test]
-async fn loaded_rules_message_seeds_one_trace_and_its_initial_requests() {
-    let config = crate::config::Config::from_yaml(
-        r#"
-spider:
-  name: books
-  start:
-    - node: index
-      url: https://example.com/books
-graph:
-  nodes:
-    index: {}
-  edges: []
-"#,
-    )
-    .unwrap();
-    let message = crate::load::Message::new(
-        "task-1",
-        "trace-1",
-        crate::trace::Snapshot::rules("task-1", config),
-    );
-    let scheduler = Arc::new(scheduler::Memory::new());
-
-    init_task(Arc::clone(&scheduler), message).await.unwrap();
-
-    assert_eq!(scheduler.trace_ids(), vec!["trace-1"]);
-    assert_eq!(scheduler.queued_len(), 1);
-}
-
-#[tokio::test]
 async fn startup_signal_waits_for_open_to_finish() {
     let listening = Arc::new(AtomicBool::new(false));
     let signal_listening = Arc::clone(&listening);
@@ -636,12 +663,43 @@ async fn shutdown_error_waits_for_an_active_stage_before_returning() {
 }
 
 #[tokio::test]
-async fn signal_during_init_preserves_the_seed_without_starting_the_actor() {
+async fn loader_panic_stops_the_actor_and_closes_the_downloader() {
+    let closes = Arc::new(AtomicUsize::new(0));
+    let (_tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
+    let mut runtime = Runtime::new(Setup {
+        scheduler: scheduler::Memory::new(),
+        downloader: TestDownload {
+            fetches: Arc::new(AtomicUsize::new(0)),
+            closes: Arc::clone(&closes),
+        },
+        executor: TestExecutor,
+        store: TestStore,
+        events,
+        registry: middleware::Registry::new(),
+        middlewares: Vec::new(),
+        load: Some(Box::new(|_, _| {
+            tokio::spawn(async { panic!("load failed") })
+        })),
+    });
+    let mut shutdown: ShutdownSignal = Box::pin(std::future::pending());
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.start_with_shutdown(false, &mut shutdown),
+    )
+    .await
+    .expect("loader failure must stop the actor")
+    .unwrap_err();
+    assert!(error.to_string().contains("task loader failed"));
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn signal_during_init_preserves_initial_requests_without_starting_the_actor() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let fetches = Arc::new(AtomicUsize::new(0));
     let closes = Arc::new(AtomicUsize::new(0));
-    let (_tx, events) = crate::harbor::tx::channel(MAX_EVENTS);
+    let (_tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
     let mut runtime = Runtime::new(Setup {
         scheduler: scheduler::Memory::new(),
         downloader: TestDownload {
@@ -654,8 +712,6 @@ async fn signal_during_init_preserves_the_seed_without_starting_the_actor() {
         registry: middleware::Registry::new(),
         middlewares: Vec::new(),
         load: None,
-        load_validator: None,
-        task_initializer: None,
     })
     .with_init(BlockingInit {
         started: Arc::clone(&started),
@@ -721,7 +777,7 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
         successes: Arc::clone(&successes),
         closes: Arc::clone(&scheduler_closes),
     };
-    let (tx, events) = crate::harbor::tx::channel(MAX_EVENTS);
+    let (tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
     drop(tx);
     let mut runtime = Runtime::new(Setup {
         scheduler,
@@ -735,8 +791,6 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
         registry: middleware::Registry::new(),
         middlewares: Vec::new(),
         load: None,
-        load_validator: None,
-        task_initializer: None,
     });
     let (send_signal, received) = oneshot::channel::<()>();
     let mut shutdown: ShutdownSignal = Box::pin(async move {
@@ -767,7 +821,7 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
 #[tokio::test]
 async fn idle_uses_the_configured_idle_interval() {
     let interval = Duration::from_millis(80);
-    let (tx, events) = crate::harbor::tx::channel(MAX_EVENTS);
+    let (tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
     drop(tx);
     let mut runtime = Runtime::new(Setup {
         scheduler: IdleScheduler::new(),
@@ -781,8 +835,6 @@ async fn idle_uses_the_configured_idle_interval() {
         registry: middleware::Registry::new(),
         middlewares: Vec::new(),
         load: None,
-        load_validator: None,
-        task_initializer: None,
     })
     .with_idle_interval(interval);
 
@@ -802,7 +854,7 @@ async fn idle_uses_the_configured_idle_interval() {
 
 #[tokio::test]
 async fn close_returns_the_first_error_and_logs_later_failures() {
-    let (_tx, events) = crate::harbor::tx::channel(MAX_EVENTS);
+    let (_tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
     let runtime = Runtime::new(Setup {
         scheduler: FailingScheduler,
         downloader: FailingDownload,
@@ -812,8 +864,6 @@ async fn close_returns_the_first_error_and_logs_later_failures() {
         registry: middleware::Registry::new(),
         middlewares: Vec::new(),
         load: None,
-        load_validator: None,
-        task_initializer: None,
     });
     let recorded = Arc::new(Mutex::new(Vec::new()));
 
@@ -840,7 +890,7 @@ async fn close_returns_the_first_error_and_logs_later_failures() {
 
 #[tokio::test]
 async fn lifecycle_returns_the_first_error_and_logs_cleanup_failures() {
-    let (tx, events) = crate::harbor::tx::channel(MAX_EVENTS);
+    let (tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
     drop(tx);
     let registry = middleware::Registry::new();
     registry.register("failing-lifecycle", FailingLifecycle);
@@ -853,8 +903,6 @@ async fn lifecycle_returns_the_first_error_and_logs_cleanup_failures() {
         registry,
         middlewares: vec![middleware::Spec::new("failing-lifecycle")],
         load: None,
-        load_validator: None,
-        task_initializer: None,
     });
     let mut shutdown: ShutdownSignal = Box::pin(std::future::pending());
     let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -878,57 +926,4 @@ async fn lifecycle_returns_the_first_error_and_logs_cleanup_failures() {
         event.contains("Engine close failed after execution failed")
             && event.contains("downloader close failed")
     }));
-}
-
-#[tokio::test]
-async fn loaded_task_initialization_retries_transient_scheduler_errors() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let initializer: TaskInitializer<IdleScheduler> = {
-        let attempts = Arc::clone(&attempts);
-        Arc::new(move |_scheduler, _message| {
-            let attempts = Arc::clone(&attempts);
-            Box::pin(async move {
-                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-                if attempt < 4 {
-                    Err(crate::Error::Scheduler(scheduler::Error::Unavailable(
-                        "scheduler temporarily unavailable".to_string(),
-                    )))
-                } else {
-                    Ok(())
-                }
-            })
-        })
-    };
-    let message =
-        crate::load::Message::new("task-1", "trace-1", crate::trace::Snapshot::code("task-1"));
-
-    init_task_with_retry(Arc::new(IdleScheduler::new()), initializer, message)
-        .await
-        .unwrap();
-
-    assert_eq!(attempts.load(Ordering::SeqCst), 5);
-}
-
-#[tokio::test]
-async fn loaded_task_initialization_does_not_retry_configuration_errors() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let initializer: TaskInitializer<IdleScheduler> = {
-        let attempts = Arc::clone(&attempts);
-        Arc::new(move |_scheduler, _message| {
-            let attempts = Arc::clone(&attempts);
-            Box::pin(async move {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Err(crate::Error::message("invalid task configuration"))
-            })
-        })
-    };
-    let message =
-        crate::load::Message::new("task-1", "trace-1", crate::trace::Snapshot::code("task-1"));
-
-    let error = init_task_with_retry(Arc::new(IdleScheduler::new()), initializer, message)
-        .await
-        .unwrap_err();
-
-    assert!(error.to_string().contains("invalid task configuration"));
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }

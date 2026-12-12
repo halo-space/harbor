@@ -94,6 +94,20 @@ mod tests {
         assert_eq!(load.key(), "task-config");
     }
 
+    #[tokio::test]
+    async fn invalid_message_never_opens_a_connection() {
+        let load = Redis::new("redis://127.0.0.1:1/", "task-config").unwrap();
+        let message = Message::new("task", "trace", harbor::trace::Snapshot::code("task"));
+        assert!(
+            load.push(&message)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("DSL")
+        );
+        assert!(load.connection.get().is_none());
+    }
+
     #[test]
     fn empty_key_is_rejected() {
         assert!(Redis::new("redis://127.0.0.1/", " ").is_err());

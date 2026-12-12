@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::super::worker::{Config, milliseconds};
 use harbor::{net, scheduler};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -9,35 +10,6 @@ use tokio::task::JoinHandle;
 use super::error::redis as redis_error;
 use super::key::Keys;
 use super::script::Scripts;
-
-pub(super) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-pub(super) const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const DEFAULT_CLAIM_LIMIT: usize = 5;
-
-#[derive(Debug)]
-struct Config {
-    id: Option<String>,
-    host: Option<String>,
-    version: Option<String>,
-    modes: Vec<net::Mode>,
-    claim_limit: usize,
-    heartbeat_interval: Duration,
-    heartbeat_timeout: Duration,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            id: None,
-            host: None,
-            version: None,
-            modes: vec![net::Mode::Http],
-            claim_limit: DEFAULT_CLAIM_LIMIT,
-            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
-            heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT,
-        }
-    }
-}
 
 pub(super) struct Worker {
     config: Config,
@@ -144,27 +116,7 @@ impl Worker {
         &mut self,
         modes: impl IntoIterator<Item = net::Mode>,
     ) -> Result<(), scheduler::Error> {
-        let mut http = false;
-        let mut browser = false;
-        for mode in modes {
-            match mode {
-                net::Mode::Http => http = true,
-                net::Mode::Browser => browser = true,
-            }
-        }
-        if !http && !browser {
-            return Err(scheduler::Error::Message(
-                "worker modes must not be empty".to_string(),
-            ));
-        }
-        self.config.modes.clear();
-        if http {
-            self.config.modes.push(net::Mode::Http);
-        }
-        if browser {
-            self.config.modes.push(net::Mode::Browser);
-        }
-        Ok(())
+        self.config.set_modes(modes)
     }
 
     pub(super) fn set_heartbeat(
@@ -172,26 +124,11 @@ impl Worker {
         interval: Duration,
         timeout: Duration,
     ) -> Result<(), scheduler::Error> {
-        let interval_ms = milliseconds("heartbeat interval", interval)?;
-        let timeout_ms = milliseconds("heartbeat timeout", timeout)?;
-        if interval_ms >= timeout_ms {
-            return Err(scheduler::Error::Message(
-                "heartbeat interval must be shorter than heartbeat timeout".to_string(),
-            ));
-        }
-        self.config.heartbeat_interval = interval;
-        self.config.heartbeat_timeout = timeout;
-        Ok(())
+        self.config.set_heartbeat(interval, timeout)
     }
 
     pub(super) fn set_claim_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
-        if limit == 0 {
-            return Err(scheduler::Error::Message(
-                "worker claim limit must be positive".to_string(),
-            ));
-        }
-        self.config.claim_limit = limit;
-        Ok(())
+        self.config.set_claim_limit(limit)
     }
 
     pub(super) fn id(&self) -> Result<&str, scheduler::Error> {
@@ -203,6 +140,12 @@ impl Worker {
 
     pub(super) fn modes(&self) -> &[net::Mode] {
         &self.config.modes
+    }
+
+    pub(super) fn token(&self) -> Result<String, scheduler::Error> {
+        self.runtime().token.clone().ok_or_else(|| {
+            scheduler::Error::Message("Redis Worker registration token was not found".to_string())
+        })
     }
 
     pub(super) fn can_claim(&self) -> bool {
@@ -237,9 +180,8 @@ impl Worker {
             .map_err(|error| scheduler::Error::Message(error.to_string()))?;
         let timeout = milliseconds("heartbeat timeout", self.config.heartbeat_timeout)?;
         let open_key = self.open_key(concurrency)?;
-        let (code, message, token): (i64, String, String) = scripts
-            .register
-            .prepare_invoke()
+        let mut registration = scripts.register.prepare_invoke();
+        registration
             .key(keys.worker(&id))
             .arg(&id)
             .arg(host)
@@ -248,10 +190,21 @@ impl Worker {
             .arg(concurrency)
             .arg(self.config.claim_limit)
             .arg(timeout)
-            .arg(open_key)
+            .arg(open_key);
+        let (mut code, mut message, mut token): (i64, String, String) = registration
             .invoke_async(connection)
             .await
             .map_err(redis_error)?;
+        if code == 101 {
+            if super::request::has_processing(connection, keys, &id).await? {
+                return Err(super::super::worker::pending_recovery(&id));
+            }
+            (code, message, token) = registration
+                .arg(&token)
+                .invoke_async(connection)
+                .await
+                .map_err(redis_error)?;
+        }
         if code != 200 {
             return Err(scheduler::Error::Message(format!(
                 "Redis Worker registration failed with code {code}: {message}"
@@ -312,9 +265,7 @@ impl Worker {
         scripts: &Scripts,
     ) -> Result<(), scheduler::Error> {
         let id = self.id()?;
-        let token = self.runtime().token.clone().ok_or_else(|| {
-            scheduler::Error::Message("Redis Worker registration token was not found".to_string())
-        })?;
+        let token = self.token()?;
         let status: String = scripts
             .offline
             .prepare_invoke()
@@ -500,17 +451,6 @@ fn required(field: &str, value: String) -> Result<String, scheduler::Error> {
 
 fn missing(field: &str) -> scheduler::Error {
     scheduler::Error::Message(format!("Redis Scheduler requires {field}"))
-}
-
-fn milliseconds(field: &str, value: Duration) -> Result<i64, scheduler::Error> {
-    let value = i64::try_from(value.as_millis())
-        .map_err(|_| scheduler::Error::Message(format!("{field} exceeds Redis integer range")))?;
-    if value == 0 {
-        return Err(scheduler::Error::Message(format!(
-            "{field} must be at least one millisecond"
-        )));
-    }
-    Ok(value)
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 
 - `P1`：会造成数据错误、任务丢失、重复执行或安全风险，优先讨论和修复。
 - `P2`：不会立即破坏主流程，但会影响长期运行、扩展性或运维能力。
+- `P3`：命名、使用说明和可维护性。
 - 每项问题在边界确认后再修改实现。
 - 设计文档不作为本清单的替代品；本文件只记录待处理问题和验证要求。
 
@@ -130,7 +131,7 @@ DSL 生成 Browser Request 后，默认 Memory Scheduler 不会领取，Request 
 
 修复方向：
 
-默认 Worker 使用 HTTP；需要 Browser 时通过 `Config::with_download_modes([Mode::Http, Mode::Browser])` 显式开启。用户传入自定义 Scheduler 后，由自定义 Scheduler 自己管理能力范围。
+默认 Worker 使用 HTTP；需要 Browser 时通过 `Config::with_modes([Mode::Http, Mode::Browser])` 显式开启。用户传入自定义 Scheduler 后，由自定义 Scheduler 自己管理能力范围。
 
 验证：
 
@@ -268,7 +269,7 @@ Memory 提供显式 `Memory::cleanup(before)`，清理超过截止时间的终�
 
 ### 8. 动态 Load 配置缺少完整的消费前校验
 
-状态：已确认，已实现
+状态：已修复。第 26 项已将相同校验接入普通 Worker 动态入口。
 
 当前实现：
 
@@ -465,7 +466,8 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 
 问题：
 
-- `contrib::middleware::dedup::Redis` 使用 RedisBloom 的 `BF.INSERT`。
+- RedisBloom 对 Request 使用 `BF.EXISTS` 查询，入队成功后用 `BF.INSERT` 写入；
+  Item 仍使用 `BF.INSERT` 查询并写入。见第 39 项。
 - Bloom Filter 允许 false positive，未产生过的 Request 或 Item 可能被判断为已存在。
 - 这会直接跳过有效数据，属于“减少重复”和“保证不漏数据”之间的架构取舍。
 - 当前版本接受这种概率性误判，不把它作为实现缺陷处理。
@@ -759,6 +761,63 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - Redis 入队会先完成整批 Request 的校验、Snapshot 转换和序列化，再执行 Redis 写入脚本。
 - 任一 Request 无法生成合法存储记录时，整批在写入前失败，不会部分入队。
 - claim 阶段发现无法识别身份的损坏记录时，不进入业务重试，不新增死信或隔离状态，保留错误日志供人工清理。
+
+## 代码复查
+
+编号沿用本文件。已确认的处理不改变配置消费、Request 调度和 Item 存储的职责。
+
+本轮 19 项已全部处理。第 39 项修复后工作区测试通过，6 项按测试配置忽略；
+第 28 项修复后重新联调通过 Redis 66 项、MySQL 26 项、PostgreSQL 4 项。另启用 Chrome 158 验证
+9 项 Browser 用例，包括多跳导航、iframe、同名 Cookie 覆盖后恢复及会话超时重建。
+
+### P1
+
+- [x] 26. 配置入队与初始化：Memory、Redis 的 `Message::validate` 都必须拒绝没有 DSL
+  的配置消息。两个 Engine 构建入口复用 AI、Item 函数、Schema 和 topic 校验。无效配置
+  不进 Scheduler，合法配置仍可继续处理。关联 2、8、24；不限制代码模式的 Trace。
+- [x] 27. 停机：停止 Load 和领取 Request；让已返回的配置完成初始化后关闭资源。
+  验证空队列、中途停机、退避中停机和加载任务异常，不新增 Ack 或回队列。
+- [x] 28. 同 ID 重启必须先回收旧 Worker 持有的全部 processing 请求。关联 5。
+  Redis、MySQL、PostgreSQL 均已验证：旧 Worker 已离线或心跳过期但仍持有请求时，
+  拒绝新进程注册，不按下载模式缩小检查范围。心跳过期不触发回收；确认离线后，
+  由其他调度器显式执行 recover_worker，回收完成即可用相同 ID 注册。
+  保留在线进程的幂等注册；领取时核对注册凭据，旧进程不能借新进程的身份继续领取。
+- [x] 29. Browser 导航：只用主文档的状态和响应头，记录完整重定向链，逐跳检查
+  allowed_domains；显式 Cookie 不能导致两次访问。用真实 Chrome 验证。
+- [x] 30. Browser DOM：渲染后的 UTF-8 字符串不能按原网页的 GBK 等编码再次解码。
+  同时保留 HTTP 原始字节的编码识别。
+- [x] 31. Browser Session：创建会话和等待串行锁也要计入超时；旧会话失败不能
+  移除同 ID 新会话。覆盖同会话并发与失败重建。
+
+### P2
+
+- [x] 32. Redis Item 去重的 ttl=0 与 Request、Memory 不一致。禁用时应直接放行，
+  不访问 Redis；有限的正 TTL 仍按 RedisBloom 的现有约束拒绝。
+- [x] 33. 下载、解析错误回调失败掩盖原始错误，下载统计漏记。按 Item 的方式记录
+  回调错误，保留原错误，最终失败只计一次。
+- [x] 34. Request 接受 Item、Spider 专属 hook。配置和代码入队校验应一致。
+- [x] 35. 代码节点名 items 与 Item 统计冲突。与 DSL 共享保留名约束。
+- [x] 36. Load 初始化失败日志固定写 5 次。区分一次配置失败和多次临时错误。
+- [x] 37. 自定义 Load 的 None 语义不清。明确空队列等待、数据源结束和临时错误。
+- [x] 38. Redis 回收全量读取 processing 并串行读取所有快照。先按 Worker 筛选、
+  使用 ZSCAN 和最多 128 条的归属查询，回收前复核归属，沿用现有索引。
+- [x] 39. Request 入队前只查询已有指纹，同批去重只保留通过全部中间件的请求。
+  `Scheduler::push` 成功才写入 Memory 或 RedisBloom。入队失败、请求被跳过时不写指纹。
+  并发查询可能重复放行；写指纹失败只记录警告，不把已成功的入队改判失败，不删除 Bloom 位。
+  Item 去重不变。已验证连续两次入队失败后相同 URL 仍可入队，成功后跨 Worker 去重生效。
+  覆盖同批重复、后续中间件跳过、指纹写入失败和 Redis 键类型错误。
+
+### P3
+
+- [x] 40. 命名：IDLE_INTERVAL、TIMEOUT_MILLIS、MAX_BODY_BYTES、NAMESPACE；
+  统一 Worker 和 Scheduler 的 with_modes，Redis Store 的 with_namespace 改为链式。
+  Worker 自带模式仅影响 Memory，外部 Scheduler 自己声明能力。同步示例和手册。
+- [x] 41. 动态初始化重复组装，task_initializer 与 init_task 分工不清。合并公共路径；
+  增加通过构建入口的测试，不仅测试内部函数。
+- [x] 42. Browser 运行错误被标成 HTTP 配置错误。区分配置错误和驱动运行错误。
+- [x] 43. Browser 文件混合会话管理、导航、登录、Cookie 和响应。随 29 至 31 按职责拆分。
+- [x] 44. MySQL、PostgreSQL、Redis 共享 Worker 配置、模式及心跳校验。两套 SQL 共享注册标识生成，
+  保留各自方言、事务和锁。涉及回收策略的变更等 28 确认。
 
 ## 外部验收测试
 

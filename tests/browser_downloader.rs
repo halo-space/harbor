@@ -11,6 +11,14 @@ use halo::harbor::net::{Mode, Request, Response, Scroll};
 use halo::harbor::{Error, engine};
 use macros::harbor;
 
+fn browser() -> Browser {
+    let browser = Browser::new();
+    match std::env::var("WEBDRIVER_URL") {
+        Ok(url) => browser.with_webdriver_url(url),
+        Err(_) => browser,
+    }
+}
+
 fn local_page() -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -141,14 +149,14 @@ fn cookie_page() -> (String, thread::JoinHandle<()>) {
     (format!("http://{address}/cookie"), handle)
 }
 
-type ExplicitCookiePage = (
+type TestPages = (
     String,
     Arc<Mutex<Vec<String>>>,
     mpsc::Sender<()>,
     thread::JoinHandle<()>,
 );
 
-fn explicit_cookie_page() -> ExplicitCookiePage {
+fn test_pages() -> TestPages {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -157,7 +165,7 @@ fn explicit_cookie_page() -> ExplicitCookiePage {
     let (stop, stopped) = mpsc::channel();
     let handle = thread::spawn(move || {
         loop {
-            if stopped.try_recv().is_ok() {
+            if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 return;
             }
             let Ok((mut stream, _)) = listener.accept() else {
@@ -170,6 +178,31 @@ fn explicit_cookie_page() -> ExplicitCookiePage {
                 continue;
             }
             let request = String::from_utf8_lossy(&request[..size]).into_owned();
+            let path = request.split_whitespace().nth(1).unwrap_or_default();
+            let reply = match path {
+                "/session" => Some((
+                    "200 OK",
+                    "Set-Cookie: saved=original; Path=/; HttpOnly",
+                    "ready",
+                )),
+                "/start" => Some(("302 Found", "Location: /middle", "")),
+                "/middle" => Some(("302 Found", "Location: /main", "")),
+                "/main" => Some((
+                    "200 OK",
+                    "X-Document: main\r\nContent-Type: text/html; charset=gbk",
+                    "<h1>&#20013;&#25991;</h1><iframe src='/frame'></iframe>",
+                )),
+                "/frame" => Some(("404 Not Found", "X-Document: frame", "frame")),
+                _ => None,
+            };
+            if let Some((status, headers, body)) = reply {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
             let is_page = request.starts_with("GET /cookie");
             captured.lock().unwrap().push(request);
             let (status, body) = if is_page {
@@ -188,32 +221,10 @@ fn explicit_cookie_page() -> ExplicitCookiePage {
     (format!("http://{address}/cookie"), requests, stop, handle)
 }
 
-fn cross_origin_redirect_pages() -> (
-    String,
-    Arc<Mutex<String>>,
-    thread::JoinHandle<()>,
-    thread::JoinHandle<()>,
-) {
+fn cross_origin_redirect_pages() -> (String, TcpListener, thread::JoinHandle<()>) {
     let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target_address = target_listener.local_addr().unwrap();
-    let captured = Arc::new(Mutex::new(String::new()));
-    let captured_target = captured.clone();
-    let target = thread::spawn(move || {
-        let Ok((mut stream, _)) = target_listener.accept() else {
-            return;
-        };
-        let mut request = [0_u8; 4096];
-        let size = stream.read(&mut request).unwrap_or_default();
-        *captured_target.lock().unwrap() = String::from_utf8_lossy(&request[..size]).into_owned();
-        let body = "redirect-target";
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(response.as_bytes());
-    });
-
+    target_listener.set_nonblocking(true).unwrap();
     let source_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let source_address = source_listener.local_addr().unwrap();
     let target_url = format!("http://{target_address}/target");
@@ -230,9 +241,8 @@ fn cross_origin_redirect_pages() -> (
     });
     (
         format!("http://{source_address}/source"),
-        captured,
+        target_listener,
         source,
-        target,
     )
 }
 
@@ -279,12 +289,7 @@ async fn browser_returns_rendered_dom_when_enabled() {
     }
 
     let (url, server) = local_page();
-    let mut browser = Browser::new()
-        .with_idle_timeout(Duration::from_secs(30))
-        .unwrap();
-    if let Ok(url) = std::env::var("WEBDRIVER_URL") {
-        browser = browser.with_webdriver_url(url);
-    }
+    let browser = browser();
     browser.open().await.unwrap();
 
     let request = Request::follow(url.clone())
@@ -320,7 +325,7 @@ async fn browser_scrolls_until_the_page_stops_growing() {
     }
 
     let (url, server) = scroll_page();
-    let browser = Browser::new();
+    let browser = browser();
     browser.open().await.unwrap();
 
     let request = Request::follow(url)
@@ -346,7 +351,7 @@ async fn engine_routes_http_and_browser_requests_together() {
 
     let (http_url, browser_url, server) = hybrid_pages();
     let responses = Arc::new(Mutex::new(Vec::new()));
-    let browser = Browser::new()
+    let browser = browser()
         .with_idle_timeout(Duration::from_secs(30))
         .unwrap();
     let downloader = Downloader::new().with_browser(browser);
@@ -378,7 +383,7 @@ async fn browser_reuses_session_cookies_between_requests() {
     }
 
     let (url, server) = cookie_page();
-    let browser = Browser::new();
+    let browser = browser();
     browser.open().await.unwrap();
 
     let mut first = Request::follow(url.clone()).unwrap().mode(Mode::Browser);
@@ -403,8 +408,8 @@ async fn browser_request_cookie_does_not_persist_in_session() {
         return;
     }
 
-    let (url, requests, stop, server) = explicit_cookie_page();
-    let browser = Browser::new();
+    let (url, requests, stop, server) = test_pages();
+    let browser = browser();
     browser.open().await.unwrap();
 
     let first = Request::follow(url.clone())
@@ -429,12 +434,8 @@ async fn browser_request_cookie_does_not_persist_in_session() {
         .iter()
         .filter(|request| request.starts_with("GET /cookie"))
         .collect::<Vec<_>>();
-    assert!(page_requests.len() >= 2, "requests: {requests:?}");
-    assert!(
-        page_requests
-            .iter()
-            .any(|request| { request.contains("Cookie: request_only=one") })
-    );
+    assert_eq!(page_requests.len(), 2, "requests: {requests:?}");
+    assert!(page_requests[0].contains("Cookie: request_only=one"));
     let last = page_requests.last().unwrap();
     assert!(
         !last.contains("Cookie: request_only=one"),
@@ -443,13 +444,121 @@ async fn browser_request_cookie_does_not_persist_in_session() {
 }
 
 #[tokio::test]
+async fn explicit_cookie_temporarily_overrides_an_existing_session_cookie() {
+    if std::env::var_os("BROWSER_TESTS").is_none() {
+        return;
+    }
+    let (url, requests, stop, server) = test_pages();
+    let browser = browser();
+    browser.open().await.unwrap();
+    let start = Request::follow(url.replace("/cookie", "/session"))
+        .unwrap()
+        .mode(Mode::Browser);
+    browser.fetch(start).await.unwrap();
+    let page = || Request::follow(url.clone()).unwrap().mode(Mode::Browser);
+    browser
+        .fetch(page().cookie("saved", "temporary").unwrap())
+        .await
+        .unwrap();
+    browser.fetch(page()).await.unwrap();
+    browser.close().await.unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    let cookies: Vec<_> = requests
+        .iter()
+        .filter(|request| request.starts_with("GET /cookie"))
+        .filter_map(|request| {
+            request
+                .lines()
+                .find_map(|line| line.strip_prefix("Cookie: "))
+        })
+        .collect();
+    assert_eq!(cookies, ["saved=temporary", "saved=original"]);
+}
+
+#[tokio::test]
+async fn main_document_owns_the_redirects_headers_status_and_rendered_dom() {
+    if std::env::var_os("BROWSER_TESTS").is_none() {
+        return;
+    }
+    let (url, _, stop, server) = test_pages();
+    let origin = url.strip_suffix("/cookie").unwrap();
+    let browser = browser();
+    browser.open().await.unwrap();
+    let mut request = Request::follow(format!("{origin}/start"))
+        .unwrap()
+        .mode(Mode::Browser);
+    request.timeout = Some(15_000);
+    let response = browser.fetch(request).await.unwrap();
+    browser.close().await.unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        response.redirects,
+        [format!("{origin}/middle"), format!("{origin}/main")]
+    );
+    assert_eq!(response.status.0, 200);
+    assert_eq!(response.headers.get("x-document").unwrap(), "main");
+    assert_eq!(
+        response.css().unwrap().find("h1").unwrap().unwrap().text(),
+        "中文"
+    );
+}
+
+#[tokio::test]
+async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_replaced() {
+    if std::env::var_os("BROWSER_TESTS").is_none() {
+        return;
+    }
+    let (url, requests, stop, server) = test_pages();
+    let browser = browser().with_max_sessions(1).unwrap();
+    browser.open().await.unwrap();
+    let page = || Request::follow(url.clone()).unwrap().mode(Mode::Browser);
+    browser.fetch(page()).await.unwrap();
+    let mut active = page().wait_selector("#missing");
+    active.timeout = Some(1500);
+    let next = async {
+        while requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("GET /cookie"))
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut queued = page();
+        queued.timeout = Some(100);
+        browser.fetch(queued).await
+    };
+    let (first, second) = tokio::join!(
+        browser.fetch(active),
+        tokio::time::timeout(Duration::from_secs(1), next)
+    );
+    assert!(matches!(
+        first,
+        Err(halo::harbor::downloader::Error::Timeout)
+    ));
+    assert!(matches!(
+        second.unwrap(),
+        Err(halo::harbor::downloader::Error::Timeout)
+    ));
+    assert_eq!(browser.fetch(page()).await.unwrap().status.0, 200);
+    browser.close().await.unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn browser_does_not_forward_request_cookie_to_cross_origin_redirect() {
     if std::env::var_os("BROWSER_TESTS").is_none() {
         return;
     }
 
-    let (source_url, captured, source, target) = cross_origin_redirect_pages();
-    let browser = Browser::new();
+    let (source_url, target, source) = cross_origin_redirect_pages();
+    let browser = browser();
     browser.open().await.unwrap();
     let request = Request::follow(source_url)
         .unwrap()
@@ -463,9 +572,10 @@ async fn browser_does_not_forward_request_cookie_to_cross_origin_redirect() {
         halo::harbor::downloader::Error::InvalidConfig(message)
             if message.contains("cross-origin redirect")
     ));
-    let captured = captured.lock().unwrap().to_ascii_lowercase();
-    assert!(!captured.contains("cookie: session=secret"));
     browser.close().await.unwrap();
     source.join().unwrap();
-    target.join().unwrap();
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

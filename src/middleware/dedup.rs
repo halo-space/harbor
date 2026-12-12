@@ -1,7 +1,10 @@
+mod batch;
 mod config;
 mod fingerprint;
 mod memory;
 
+pub(crate) use batch::Batch;
+pub use batch::defer;
 pub use config::{Config, Ttl};
 pub use fingerprint::Fingerprint;
 pub use memory::Memory;

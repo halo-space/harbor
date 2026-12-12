@@ -6,7 +6,7 @@ use redis::AsyncCommands as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const DEFAULT_NAMESPACE: &str = "crawler";
+const NAMESPACE: &str = "crawler";
 
 /// Redis-backed Browser CookieStore for Workers that share login state.
 pub struct RedisCookieStore {
@@ -23,11 +23,14 @@ struct StoredCookies {
 
 impl RedisCookieStore {
     pub fn new(url: impl Into<String>) -> Result<Self, redis::RedisError> {
-        Self::with_namespace(url, DEFAULT_NAMESPACE)
+        Ok(Self {
+            client: redis::Client::open(url.into())?,
+            namespace: NAMESPACE.into(),
+        })
     }
 
     pub fn with_namespace(
-        url: impl Into<String>,
+        mut self,
         namespace: impl Into<String>,
     ) -> Result<Self, redis::RedisError> {
         let namespace = namespace.into();
@@ -41,10 +44,8 @@ impl RedisCookieStore {
                 "Redis CookieStore namespace must be non-empty and contain no whitespace",
             )));
         }
-        Ok(Self {
-            client: redis::Client::open(url.into())?,
-            namespace,
-        })
+        self.namespace = namespace;
+        Ok(self)
     }
 
     fn key(&self, login_key: &str, origin: &str) -> String {
@@ -158,7 +159,12 @@ mod tests {
     #[test]
     fn validates_namespace_and_ttl() {
         assert!(RedisCookieStore::new("redis://127.0.0.1/").is_ok());
-        assert!(RedisCookieStore::with_namespace("redis://127.0.0.1/", "bad namespace").is_err());
+        assert!(
+            RedisCookieStore::new("redis://127.0.0.1/")
+                .unwrap()
+                .with_namespace("bad namespace")
+                .is_err()
+        );
         assert!(ttl_seconds(Duration::from_millis(1)).unwrap() == 1);
         assert!(ttl_seconds(Duration::ZERO).is_err());
     }
