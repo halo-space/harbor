@@ -751,22 +751,17 @@ mod tests {
     #[tokio::test]
     async fn applies_request_timeout() {
         let (listener, base_url) = listener();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = read_request(&mut stream);
-            thread::sleep(Duration::from_millis(100));
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        });
+        // Let TCP connect, but never send a response or block the runtime joining a server thread.
+        listener.set_nonblocking(true).unwrap();
         let mut request = net::Request::follow(base_url).unwrap();
-        request.timeout = Some(10);
+        request.timeout = Some(500);
 
-        let error = Http::new().fetch(request).await.unwrap_err();
-        let _ = TcpStream::connect(address);
-        server.join().unwrap();
-
+        let error = tokio::time::timeout(Duration::from_secs(5), Http::new().fetch(request))
+            .await
+            .expect("fetch did not enforce the Request timeout")
+            .unwrap_err();
         assert!(matches!(error, downloader::Error::Timeout));
+        listener.accept().expect("client never connected");
     }
 
     #[tokio::test]
