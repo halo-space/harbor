@@ -32,4 +32,5 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rustls = { workspace = true }
 uuid = { workspace = true }
