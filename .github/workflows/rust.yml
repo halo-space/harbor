@@ -47,8 +47,15 @@ jobs:
       run: cargo fmt --all -- --check
     - name: Check workspace
       run: cargo check --workspace --all-targets
+    - name: Build tests
+      timeout-minutes: 15
+      run: cargo test --locked --workspace --all-targets --features runtime-tracing --no-run
     - name: Run tests
-      run: cargo test --workspace --all-targets --features runtime-tracing
+      timeout-minutes: 5
+      shell: bash
+      run: |
+        cargo test --locked --workspace --all-targets --features runtime-tracing 2>&1 |
+          sed -u -E '/^test .* has been running for over [0-9]+ seconds/s/^/::warning title=Slow test::/'
     - name: Run Clippy
       run: cargo clippy --workspace --all-targets --features runtime-tracing -- -D warnings
     - name: Build documentation
