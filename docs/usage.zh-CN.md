@@ -540,6 +540,16 @@ fields:
         expr: "$.data.total"
 ```
 
+以[东财行情接口](https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6)为例，`secids` 指定六只证券，
+`pn=1&pz=6` 取第一页的六条记录，`fields=f12,f14` 只请求代码和名称。
+用 `$.data.diff[*]` 提取每条记录，或用 `$.data.diff[*].f12` 只提取代码。
+
+在仓库根目录运行在线测试，查看实际返回的代码和名称：
+
+```bash
+cargo test --test json_selector -- --ignored --nocapture
+```
+
 ### 6.4 多个 extractor 兜底
 
 ```yaml

@@ -372,7 +372,9 @@ graph:
         let rules = r#"
 spider:
   name: market
-  start: [{node: index, url: https://push2.eastmoney.com/api/qt/ulist.np/get}]
+  start:
+    - node: index
+      url: "https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6"
 graph:
   nodes:
     index:

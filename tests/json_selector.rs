@@ -4,7 +4,11 @@ use halo::harbor::downloader::{Download, http::Http};
 use halo::harbor::{net, selector};
 use serde_json::Value;
 
-const EASTMONEY_URL: &str = "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705,1";
+const EASTMONEY_URL: &str = concat!(
+    "https://push2.eastmoney.com/api/qt/ulist/get?fltt=2",
+    "&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705",
+    "&fields=f12,f14&np=1&pn=1&pz=6",
+);
 
 #[tokio::test]
 #[ignore = "requires the public EastMoney service"]
@@ -41,5 +45,14 @@ async fn eastmoney_json_selector_smoke() {
         .filter_map(Value::as_str)
         .collect::<HashSet<_>>();
     let expected = HashSet::from(["601398", "600036", "600030", "601318", "300059", "600705"]);
-    assert!(expected.is_subset(&codes));
+    assert_eq!(codes, expected);
+    assert_eq!(rows.len(), expected.len());
+    println!(
+        "EastMoney HTTP {}: {} quotes",
+        response.status.0,
+        rows.len()
+    );
+    for row in rows {
+        println!("{} {}", row["f12"], row["f14"]);
+    }
 }

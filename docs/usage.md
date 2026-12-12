@@ -343,15 +343,15 @@ let document: serde_json::Value = response.json()?;
 let stock_codes = halo::harbor::selector::json::select(&document, "$.data.diff[*].f12")?;
 ```
 
-Rules mode uses the same selector directly. This is a complete configuration for the EastMoney test
-endpoint:
+Rules mode uses the same selector. This EastMoney example requests six securities on one page
+(`pn=1&pz=6`) and selects only the code (`f12`) and name (`f14`) of each security:
 
 ```yaml
 spider:
   name: eastmoney
   start:
     - node: index
-      url: "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705,1"
+      url: "https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6"
 
 graph:
   nodes:
