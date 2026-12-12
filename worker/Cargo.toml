@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "Generic worker runtime for Harbor crawler applications."
 repository = "https://github.com/halo-space/harbor"
+readme = "../README.md"
 
 [lib]
 name = "worker"
