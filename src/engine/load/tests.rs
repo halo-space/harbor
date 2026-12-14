@@ -1,20 +1,22 @@
-use super::*;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use async_trait::async_trait;
+
+use super::*;
+
 pub(crate) struct Queue(Mutex<VecDeque<Message>>);
+
 impl Queue {
     pub(crate) fn new(values: impl IntoIterator<Item = Message>) -> Self {
         Self(Mutex::new(values.into_iter().collect()))
     }
 }
+
+#[async_trait]
 impl Load for Queue {
-    fn load<'a>(
-        &'a self,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<Option<Message>, crate::load::Error>> + Send + 'a>,
-    > {
-        Box::pin(async move { Ok(self.0.lock().unwrap().pop_front()) })
+    async fn load(&self) -> Result<Option<Message>, crate::load::Error> {
+        Ok(self.0.lock().unwrap().pop_front())
     }
 }
 
@@ -82,13 +84,11 @@ async fn init_reports_real_attempts() {
 #[tokio::test]
 async fn shutdown_cancels_an_empty_queue_wait() {
     struct Waiting;
+
+    #[async_trait]
     impl Load for Waiting {
-        fn load<'a>(
-            &'a self,
-        ) -> std::pin::Pin<
-            Box<dyn Future<Output = Result<Option<Message>, crate::load::Error>> + Send + 'a>,
-        > {
-            Box::pin(std::future::pending())
+        async fn load(&self) -> Result<Option<Message>, crate::load::Error> {
+            std::future::pending().await
         }
     }
     let (stop, stopped) = oneshot::channel();

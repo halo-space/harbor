@@ -452,6 +452,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
     use indexmap::IndexMap;
     use serde_json::Value;
 
@@ -473,41 +474,39 @@ mod tests {
         size: i64,
     }
 
+    #[async_trait]
     impl crate::item::attachment::AttachmentDownloader for AttachmentProbe {
-        fn download<'a>(
-            &'a self,
-            _item: &'a mut dyn Item,
-            _config: &'a crate::item::attachment::Config,
-        ) -> crate::item::attachment::BoxFuture<'a, Result<(), crate::item::Error>> {
-            Box::pin(async move {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
+        async fn download(
+            &self,
+            _item: &mut dyn Item,
+            _config: &crate::item::attachment::Config,
+        ) -> Result<(), crate::item::Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
+    #[async_trait]
     impl crate::item::attachment::AttachmentDownloader for AttachmentConfigProbe {
-        fn download<'a>(
-            &'a self,
-            item: &'a mut dyn Item,
-            config: &'a crate::item::attachment::Config,
-        ) -> crate::item::attachment::BoxFuture<'a, Result<(), crate::item::Error>> {
-            Box::pin(async move {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.configs
-                    .lock()
-                    .unwrap()
-                    .push((config.timeout, config.max_body_bytes));
-                let mut values = item.values()?;
-                if let Some(Value::Array(media)) = values.get_mut("cover") {
-                    for value in media {
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert("size".to_string(), Value::from(self.size));
-                        }
+        async fn download(
+            &self,
+            item: &mut dyn Item,
+            config: &crate::item::attachment::Config,
+        ) -> Result<(), crate::item::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.configs
+                .lock()
+                .unwrap()
+                .push((config.timeout, config.max_body_bytes));
+            let mut values = item.values()?;
+            if let Some(Value::Array(media)) = values.get_mut("cover") {
+                for value in media {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("size".to_string(), Value::from(self.size));
                     }
                 }
-                item.replace_values(values)
-            })
+            }
+            item.replace_values(values)
         }
     }
 
@@ -563,75 +562,70 @@ mod tests {
         }
     }
 
+    #[async_trait]
     impl Middleware for Recorder {
-        fn before_scheduler<'a>(
-            &'a self,
+        async fn before_scheduler(
+            &self,
             mut request: Request,
-            spec: &'a Spec,
-        ) -> crate::middleware::BoxFuture<'a, Next<Request>> {
-            Box::pin(async move {
-                let name = spec
-                    .args
-                    .get("label")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(self.name);
-                self.calls.lock().unwrap().push(name.to_string());
-                request.headers.try_set(self.name, "called").unwrap();
-                Ok(Next::Continue(request))
-            })
+            spec: &Spec,
+        ) -> Result<Next<Request>, Error> {
+            let name = spec
+                .args
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(self.name);
+            self.calls.lock().unwrap().push(name.to_string());
+            request.headers.try_set(self.name, "called").unwrap();
+            Ok(Next::Continue(request))
         }
 
-        fn error_download<'a>(
-            &'a self,
-            _request: &'a Request,
-            error: &'a str,
-            _spec: &'a Spec,
-        ) -> crate::middleware::BoxFuture<'a, ()> {
-            Box::pin(async move {
-                self.calls.lock().unwrap().push(error.to_string());
-                Ok(())
-            })
+        async fn error_download(
+            &self,
+            _request: &Request,
+            error: &str,
+            _spec: &Spec,
+        ) -> Result<(), Error> {
+            self.calls.lock().unwrap().push(error.to_string());
+            Ok(())
         }
     }
 
+    #[async_trait]
     impl Middleware for ChangeRequest {
         fn order(&self, _hook: &str) -> i32 {
             200
         }
 
-        fn before_download<'a>(
-            &'a self,
+        async fn before_download(
+            &self,
             mut request: Request,
-            _spec: &'a Spec,
-        ) -> crate::middleware::BoxFuture<'a, Next<Request>> {
-            Box::pin(async move {
-                match self.0 {
-                    RequestField::Id => request.id = "other-request".to_string(),
-                    RequestField::TaskId => request.task_id = "other-task".to_string(),
-                    RequestField::TraceId => request.trace_id = "other-trace".to_string(),
-                    RequestField::Node => request = request.node("other-node"),
-                    RequestField::Mode => request.mode = crate::net::Mode::Browser,
-                }
-                Ok(Next::Continue(request))
-            })
+            _spec: &Spec,
+        ) -> Result<Next<Request>, Error> {
+            match self.0 {
+                RequestField::Id => request.id = "other-request".to_string(),
+                RequestField::TaskId => request.task_id = "other-task".to_string(),
+                RequestField::TraceId => request.trace_id = "other-trace".to_string(),
+                RequestField::Node => request = request.node("other-node"),
+                RequestField::Mode => request.mode = crate::net::Mode::Browser,
+            }
+            Ok(Next::Continue(request))
         }
     }
 
+    #[async_trait]
     impl Middleware for ChangeTransport {
         fn order(&self, _hook: &str) -> i32 {
             200
         }
 
-        fn before_download<'a>(
-            &'a self,
+        async fn before_download(
+            &self,
             mut request: Request,
-            _spec: &'a Spec,
-        ) -> crate::middleware::BoxFuture<'a, Next<Request>> {
-            Box::pin(async move {
-                request.url = "https://cdn.example.com/article".to_string();
-                request.headers.try_set("x-route", "cdn").unwrap();
-                Ok(Next::Continue(request))
-            })
+            _spec: &Spec,
+        ) -> Result<Next<Request>, Error> {
+            request.url = "https://cdn.example.com/article".to_string();
+            request.headers.try_set("x-route", "cdn").unwrap();
+            Ok(Next::Continue(request))
         }
     }
 

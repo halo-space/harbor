@@ -1,8 +1,9 @@
+use async_trait::async_trait;
 use base64::Engine as _;
 
 use harbor::Item;
 use harbor::middleware::dedup::{Config, Ttl};
-use harbor::middleware::{BoxFuture, Middleware, Next, Spec};
+use harbor::middleware::{Error, Middleware, Next, Spec};
 use harbor::net::Request;
 
 use super::connection::Connection;
@@ -23,7 +24,7 @@ pub struct Redis {
 
 impl Options {
     /// Creates Bloom options with a positive capacity and an error rate in `0.0..1.0`.
-    pub fn new(capacity: usize, error_rate: f64) -> Result<Self, harbor::middleware::Error> {
+    pub fn new(capacity: usize, error_rate: f64) -> Result<Self, Error> {
         if capacity == 0 {
             return Err(invalid("capacity must be greater than zero"));
         }
@@ -41,10 +42,7 @@ impl Options {
 
 impl Redis {
     /// Creates a distributed Dedup. The connection is established on its first operation.
-    pub fn new(
-        url: impl Into<String>,
-        options: Options,
-    ) -> Result<Self, harbor::middleware::Error> {
+    pub fn new(url: impl Into<String>, options: Options) -> Result<Self, Error> {
         Ok(Self {
             connection: Connection::new(url)
                 .map_err(|error| invalid(format!("Redis URL is invalid: {error}")))?,
@@ -57,7 +55,7 @@ impl Redis {
         mut connection: redis::aio::ConnectionManager,
         options: Options,
         fingerprint: &harbor::middleware::dedup::Fingerprint,
-    ) -> Result<bool, harbor::middleware::Error> {
+    ) -> Result<bool, Error> {
         let inserted = redis::cmd("BF.INSERT")
             .arg(key(fingerprint.task_id(), fingerprint.node()))
             .arg("ERROR")
@@ -79,82 +77,79 @@ impl Redis {
     }
 }
 
+#[async_trait]
 impl Middleware for Redis {
     fn order(&self, hook: &str) -> i32 {
         if hook == "before_item" { 100 } else { 400 }
     }
 
-    fn before_scheduler<'a>(
-        &'a self,
+    async fn before_scheduler(
+        &self,
         request: Request,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            if request.dont_filter {
-                return Ok(Next::Continue(request));
+        spec: &Spec,
+    ) -> Result<Next<Request>, Error> {
+        if request.dont_filter {
+            return Ok(Next::Continue(request));
+        }
+        let config = Config::from_spec(spec)?;
+        match config.ttl() {
+            Ttl::Disabled => return Ok(Next::Continue(request)),
+            Ttl::Finite(_) => {
+                return Err(invalid(
+                    "Redis Bloom does not support finite fingerprint ttl; use -1 for permanent",
+                ));
             }
-            let config = Config::from_spec(spec)?;
-            match config.ttl() {
-                Ttl::Disabled => return Ok(Next::Continue(request)),
-                Ttl::Finite(_) => {
-                    return Err(invalid(
-                        "Redis Bloom does not support finite fingerprint ttl; use -1 for permanent",
-                    ));
-                }
-                Ttl::Permanent => {}
-            }
-            let fingerprint = config
-                .fingerprint(&request)?
-                .expect("permanent Dedup configuration always produces a fingerprint");
-            let mut connection = self.connection.manager().await.map_err(redis_error)?;
-            let exists = self
-                .contains
-                .key(key(fingerprint.task_id(), fingerprint.node()))
-                .arg(fingerprint.value())
-                .invoke_async::<bool>(&mut connection)
-                .await
-                .map_err(redis_error)?;
-            let options = self.options;
-            if exists
-                || !harbor::middleware::dedup::defer(fingerprint.clone(), async move {
-                    Self::contains_or_insert(connection, options, &fingerprint)
-                        .await
-                        .map(|_| ())
-                })
-            {
-                Ok(Next::Skip)
-            } else {
-                Ok(Next::Continue(request))
-            }
-        })
+            Ttl::Permanent => {}
+        }
+        let fingerprint = config
+            .fingerprint(&request)?
+            .expect("permanent Dedup configuration always produces a fingerprint");
+        let mut connection = self.connection.manager().await.map_err(redis_error)?;
+        let exists = self
+            .contains
+            .key(key(fingerprint.task_id(), fingerprint.node()))
+            .arg(fingerprint.value())
+            .invoke_async::<bool>(&mut connection)
+            .await
+            .map_err(redis_error)?;
+        let options = self.options;
+        if exists
+            || !harbor::middleware::dedup::defer(fingerprint.clone(), async move {
+                Self::contains_or_insert(connection, options, &fingerprint)
+                    .await
+                    .map(|_| ())
+            })
+        {
+            Ok(Next::Skip)
+        } else {
+            Ok(Next::Continue(request))
+        }
     }
 
-    fn before_item<'a>(
-        &'a self,
+    async fn before_item(
+        &self,
         item: Box<dyn Item>,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Box<dyn Item>>> {
-        Box::pin(async move {
-            let config = Config::from_spec(spec)?;
-            match config.ttl() {
-                Ttl::Disabled => return Ok(Next::Continue(item)),
-                Ttl::Finite(_) => {
-                    return Err(invalid(
-                        "Redis Bloom does not support finite Item Dedup ttl; use -1 for permanent",
-                    ));
-                }
-                Ttl::Permanent => {}
+        spec: &Spec,
+    ) -> Result<Next<Box<dyn Item>>, Error> {
+        let config = Config::from_spec(spec)?;
+        match config.ttl() {
+            Ttl::Disabled => return Ok(Next::Continue(item)),
+            Ttl::Finite(_) => {
+                return Err(invalid(
+                    "Redis Bloom does not support finite Item Dedup ttl; use -1 for permanent",
+                ));
             }
-            let fingerprint = config
-                .fingerprint_item(item.as_ref())?
-                .expect("permanent Dedup configuration always produces an Item fingerprint");
-            let connection = self.connection.manager().await.map_err(redis_error)?;
-            if Self::contains_or_insert(connection, self.options, &fingerprint).await? {
-                Ok(Next::Skip)
-            } else {
-                Ok(Next::Continue(item))
-            }
-        })
+            Ttl::Permanent => {}
+        }
+        let fingerprint = config
+            .fingerprint_item(item.as_ref())?
+            .expect("permanent Dedup configuration always produces an Item fingerprint");
+        let connection = self.connection.manager().await.map_err(redis_error)?;
+        if Self::contains_or_insert(connection, self.options, &fingerprint).await? {
+            Ok(Next::Skip)
+        } else {
+            Ok(Next::Continue(item))
+        }
     }
 }
 
@@ -163,7 +158,7 @@ fn key(task_id: &str, node: &str) -> String {
     format!("dedup:{}:{}", encoder.encode(task_id), encoder.encode(node))
 }
 
-fn redis_error(error: redis::RedisError) -> harbor::middleware::Error {
+fn redis_error(error: redis::RedisError) -> Error {
     let detail = error.to_string();
     if detail.to_ascii_lowercase().contains("unknown command")
         && detail.to_ascii_lowercase().contains("bf.")
@@ -173,15 +168,15 @@ fn redis_error(error: redis::RedisError) -> harbor::middleware::Error {
     message(format!("Redis Dedup operation failed: {detail}"))
 }
 
-fn invalid(message: impl Into<String>) -> harbor::middleware::Error {
-    harbor::middleware::Error::InvalidConfig {
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidConfig {
         name: "dedup".to_string(),
         message: message.into(),
     }
 }
 
-fn message(message: impl Into<String>) -> harbor::middleware::Error {
-    harbor::middleware::Error::Message(message.into())
+fn message(message: impl Into<String>) -> Error {
+    Error::Message(message.into())
 }
 
 #[cfg(test)]
@@ -268,7 +263,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            harbor::middleware::Error::InvalidConfig { name, message }
+            Error::InvalidConfig { name, message }
                 if name == "dedup" && message.contains("does not support finite")
         ));
     }

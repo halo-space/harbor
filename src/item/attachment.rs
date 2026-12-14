@@ -1,16 +1,13 @@
-use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::Value;
 use url::{Host, Url};
 
 use super::Item;
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub const TIMEOUT_MILLIS: u64 = 60_000;
 pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
@@ -109,103 +106,95 @@ fn default_store_path() -> String {
 /// Implementations must stage their changes and leave the Item logically
 /// unchanged when returning `Err`; the framework does not snapshot or roll back
 /// Item values.
+#[async_trait]
 pub trait AttachmentDownloader: Send + Sync {
-    fn download<'a>(
-        &'a self,
-        item: &'a mut dyn Item,
-        config: &'a Config,
-    ) -> BoxFuture<'a, Result<(), super::Error>>;
+    async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), super::Error>;
 }
 
 #[derive(Default)]
 pub struct Local;
 
+#[async_trait]
 impl AttachmentDownloader for Local {
-    fn download<'a>(
-        &'a self,
-        item: &'a mut dyn Item,
-        config: &'a Config,
-    ) -> BoxFuture<'a, Result<(), super::Error>> {
-        Box::pin(async move {
-            if config.store.kind != "local" {
-                return Err(super::Error::Message(format!(
-                    "unsupported attachment store: {}",
-                    config.store.kind
-                )));
-            }
+    async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), super::Error> {
+        if config.store.kind != "local" {
+            return Err(super::Error::Message(format!(
+                "unsupported attachment store: {}",
+                config.store.kind
+            )));
+        }
 
-            let mut values = item.values()?;
-            let fields = item
-                .state()
-                .download_fields()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            if fields.is_empty() {
-                return Ok(());
-            }
+        let mut values = item.values()?;
+        let fields = item
+            .state()
+            .download_fields()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        if fields.is_empty() {
+            return Ok(());
+        }
 
-            if config.timeout == 0 {
-                return Err(super::Error::Message(
-                    "attachment timeout must be positive".to_string(),
-                ));
-            }
-            if config.max_body_bytes == 0 {
-                return Err(super::Error::Message(
-                    "attachment max_body_bytes must be positive".to_string(),
-                ));
-            }
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(config.timeout))
-                .build()
-                .map_err(|error| super::Error::Message(error.to_string()))?;
-            let root = PathBuf::from(&config.store.path);
-            tokio::fs::create_dir_all(&root).await?;
-            for field in fields {
-                let Some(Value::Array(media)) = values.get_mut(&field) else {
+        if config.timeout == 0 {
+            return Err(super::Error::Message(
+                "attachment timeout must be positive".to_string(),
+            ));
+        }
+        if config.max_body_bytes == 0 {
+            return Err(super::Error::Message(
+                "attachment max_body_bytes must be positive".to_string(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(config.timeout))
+            .build()
+            .map_err(|error| super::Error::Message(error.to_string()))?;
+        let root = PathBuf::from(&config.store.path);
+        tokio::fs::create_dir_all(&root).await?;
+        for field in fields {
+            let Some(Value::Array(media)) = values.get_mut(&field) else {
+                continue;
+            };
+            for (index, value) in media.iter_mut().enumerate() {
+                let Some(object) = value.as_object_mut() else {
                     continue;
                 };
-                for (index, value) in media.iter_mut().enumerate() {
-                    let Some(object) = value.as_object_mut() else {
-                        continue;
-                    };
-                    let Some(source) = object
-                        .get("url")
-                        .or_else(|| object.get("src"))
-                        .and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    let body = tokio::time::timeout(
-                        Duration::from_millis(config.timeout),
-                        read_body(&client, source, config.max_body_bytes),
-                    )
-                    .await
-                    .map_err(|_| {
-                        super::Error::Message("attachment download timed out".to_string())
-                    })??;
-                    let extension = object
-                        .get("ext")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .map(safe_extension)
-                        .unwrap_or_else(|| "bin".to_string());
-                    let path = root.join(format!(
-                        "{}-{}-{index}.{extension}",
-                        crate::utils::path::segment(item.id()),
-                        crate::utils::path::segment(&field),
-                    ));
-                    tokio::fs::write(&path, &body).await?;
-                    object.insert(
-                        "url".to_string(),
-                        Value::String(path.to_string_lossy().into_owned()),
-                    );
-                    object.insert("size".to_string(), Value::from(body.len() as i64));
-                }
+                let Some(source) = object
+                    .get("url")
+                    .or_else(|| object.get("src"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let body = tokio::time::timeout(
+                    Duration::from_millis(config.timeout),
+                    read_body(&client, source, config.max_body_bytes),
+                )
+                .await
+                .map_err(|_| {
+                    super::Error::Message("attachment download timed out".to_string())
+                })??;
+                let extension = object
+                    .get("ext")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(safe_extension)
+                    .unwrap_or_else(|| "bin".to_string());
+                let path = root.join(format!(
+                    "{}-{}-{index}.{extension}",
+                    crate::utils::path::segment(item.id()),
+                    crate::utils::path::segment(&field),
+                ));
+                tokio::fs::write(&path, &body).await?;
+                object.insert(
+                    "url".to_string(),
+                    Value::String(path.to_string_lossy().into_owned()),
+                );
+                object.insert("size".to_string(), Value::from(body.len() as i64));
             }
-            item.replace_values(values)
-        })
+        }
+        item.replace_values(values)
     }
 }
 

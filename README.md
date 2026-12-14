@@ -8,6 +8,8 @@ contract supports local execution and durable Redis, MySQL 9, or PostgreSQL sche
 ## Highlights
 
 - Code mode and YAML Rules mode share the same Spider, Request, Response, Item, Middleware, and Engine.
+- Implement `Middleware`, `Load`, and `AttachmentDownloader` with `async fn` using
+  [`halo::harbor::async_trait`](docs/usage.md#request-execution).
 - Memory, Redis, MySQL, and PostgreSQL Scheduler implementations use one scheduling contract.
 - HTTP downloading includes retries, bounded bodies, redirects, cookies, proxy/TLS settings, and
   deterministic response decoding.
@@ -78,9 +80,9 @@ For an external application, the core runtime and contrib implementations are se
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.2.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.5.0" }
-worker = { package = "halo-harbor-worker", version = "0.3.0" }
+halo = { package = "halo-harbor", version = "0.3.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
+worker = { package = "halo-harbor-worker", version = "0.4.0" }
 ```
 
 Use the core and contrib APIs through their respective crate roots:
@@ -142,5 +144,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 Browser tests require `WEBDRIVER_URL`; X API account tests require `X_USERNAME` and `X_BEARER_TOKEN`. A failure in an external acceptance test only reports an issue with that real service or environment; it does not indicate a failure in the default deterministic test suite.
 
-Published versions are `halo-harbor 0.2.0`, `halo-harbor-contrib 0.5.0`,
-`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.3.0`. The project uses the MIT license.
+Published versions are `halo-harbor 0.3.0`, `halo-harbor-contrib 0.6.0`,
+`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.4.0`. The project uses the MIT license.

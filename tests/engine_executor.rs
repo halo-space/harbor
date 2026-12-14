@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
+use halo::harbor::async_trait;
 use halo::harbor::item::{Item, Store};
-use halo::harbor::middleware::{BoxFuture, Middleware, Next, Spec};
+use halo::harbor::middleware::{self, Middleware, Next, Spec};
 use halo::harbor::scheduler::{Init, Scheduler};
 use halo::harbor::{downloader, engine, net, payload};
 use serde_json::Value;
@@ -310,116 +311,101 @@ struct FailingErrorItemMiddleware {
 
 struct RejectSeedAdmission;
 
+#[async_trait]
 impl Middleware for RejectSeedAdmission {
-    fn before_scheduler<'a>(
-        &'a self,
+    async fn before_scheduler(
+        &self,
         _request: net::Request,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<net::Request>> {
-        Box::pin(async {
-            Err(halo::harbor::middleware::Error::Message(
-                "Rules seed admission must not run".to_string(),
-            ))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<net::Request>, middleware::Error> {
+        Err(middleware::Error::Message(
+            "Rules seed admission must not run".to_string(),
+        ))
     }
 }
 
+#[async_trait]
 impl Middleware for LifecycleMiddleware {
-    fn before_scheduler<'a>(
-        &'a self,
+    async fn before_scheduler(
+        &self,
         request: net::Request,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<net::Request>> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("before_scheduler");
-            Ok(Next::Continue(request))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<net::Request>, middleware::Error> {
+        self.calls.lock().unwrap().push("before_scheduler");
+        Ok(Next::Continue(request))
     }
 
-    fn before_download<'a>(
-        &'a self,
+    async fn before_download(
+        &self,
         request: net::Request,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<net::Request>> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("before_download");
-            Ok(Next::Continue(request))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<net::Request>, middleware::Error> {
+        self.calls.lock().unwrap().push("before_download");
+        Ok(Next::Continue(request))
     }
 
-    fn after_download<'a>(
-        &'a self,
+    async fn after_download(
+        &self,
         response: net::Response,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<net::Response>> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("after_download");
-            Ok(Next::Continue(response))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<net::Response>, middleware::Error> {
+        self.calls.lock().unwrap().push("after_download");
+        Ok(Next::Continue(response))
     }
 
-    fn before_parse<'a>(
-        &'a self,
+    async fn before_parse(
+        &self,
         response: net::Response,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<net::Response>> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("before_parse");
-            Ok(Next::Continue(response))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<net::Response>, middleware::Error> {
+        self.calls.lock().unwrap().push("before_parse");
+        Ok(Next::Continue(response))
     }
 
-    fn before_item<'a>(
-        &'a self,
+    async fn before_item(
+        &self,
         item: Box<dyn Item>,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Box<dyn Item>>> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("before_item");
-            Ok(Next::Continue(item))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<Box<dyn Item>>, middleware::Error> {
+        self.calls.lock().unwrap().push("before_item");
+        Ok(Next::Continue(item))
     }
 
-    fn error_parse<'a>(
-        &'a self,
-        _response: &'a net::Response,
-        _error: &'a str,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("error_parse");
-            Ok(())
-        })
+    async fn error_parse(
+        &self,
+        _response: &net::Response,
+        _error: &str,
+        _spec: &Spec,
+    ) -> Result<(), middleware::Error> {
+        self.calls.lock().unwrap().push("error_parse");
+        Ok(())
     }
 
-    fn error_item<'a>(
-        &'a self,
-        _item: &'a dyn Item,
-        _error: &'a str,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("error_item");
-            Ok(())
-        })
+    async fn error_item(
+        &self,
+        _item: &dyn Item,
+        _error: &str,
+        _spec: &Spec,
+    ) -> Result<(), middleware::Error> {
+        self.calls.lock().unwrap().push("error_item");
+        Ok(())
     }
 }
 
+#[async_trait]
 impl Middleware for FailingErrorItemMiddleware {
-    fn error_item<'a>(
-        &'a self,
-        _item: &'a dyn Item,
-        _error: &'a str,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(halo::harbor::middleware::Error::Message(
-                    "error item callback".to_string(),
-                ));
-            }
-            Ok(())
-        })
+    async fn error_item(
+        &self,
+        _item: &dyn Item,
+        _error: &str,
+        _spec: &Spec,
+    ) -> Result<(), middleware::Error> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(middleware::Error::Message(
+                "error item callback".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1208,52 +1194,50 @@ struct FailingAttachmentDownloader {
     attempts: Arc<AtomicUsize>,
 }
 
+#[async_trait]
 impl halo::harbor::item::attachment::AttachmentDownloader for FailingAttachmentDownloader {
-    fn download<'a>(
-        &'a self,
-        _item: &'a mut dyn Item,
-        _config: &'a halo::harbor::item::attachment::Config,
-    ) -> halo::harbor::item::attachment::BoxFuture<'a, Result<(), halo::harbor::item::Error>> {
-        Box::pin(async move {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            Err(halo::harbor::item::Error::Message(
-                "attachment fixture failure".to_string(),
-            ))
-        })
+    async fn download(
+        &self,
+        _item: &mut dyn Item,
+        _config: &halo::harbor::item::attachment::Config,
+    ) -> Result<(), halo::harbor::item::Error> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(halo::harbor::item::Error::Message(
+            "attachment fixture failure".to_string(),
+        ))
     }
 }
 
 struct SuccessfulAttachmentDownloader;
 
+#[async_trait]
 impl halo::harbor::item::attachment::AttachmentDownloader for SuccessfulAttachmentDownloader {
-    fn download<'a>(
-        &'a self,
-        item: &'a mut dyn Item,
-        config: &'a halo::harbor::item::attachment::Config,
-    ) -> halo::harbor::item::attachment::BoxFuture<'a, Result<(), halo::harbor::item::Error>> {
-        Box::pin(async move {
-            let path = PathBuf::from(&config.store.path).join("attachment.bin");
-            tokio::fs::create_dir_all(&config.store.path).await?;
-            tokio::fs::write(&path, b"attachment-bytes").await?;
+    async fn download(
+        &self,
+        item: &mut dyn Item,
+        config: &halo::harbor::item::attachment::Config,
+    ) -> Result<(), halo::harbor::item::Error> {
+        let path = PathBuf::from(&config.store.path).join("attachment.bin");
+        tokio::fs::create_dir_all(&config.store.path).await?;
+        tokio::fs::write(&path, b"attachment-bytes").await?;
 
-            let mut values = item.values()?;
-            for field in item.state().download_fields().iter() {
-                let Some(Value::Array(media)) = values.get_mut(field) else {
+        let mut values = item.values()?;
+        for field in item.state().download_fields().iter() {
+            let Some(Value::Array(media)) = values.get_mut(field) else {
+                continue;
+            };
+            for value in media {
+                let Some(object) = value.as_object_mut() else {
                     continue;
                 };
-                for value in media {
-                    let Some(object) = value.as_object_mut() else {
-                        continue;
-                    };
-                    object.insert(
-                        "url".to_string(),
-                        Value::String(path.to_string_lossy().into_owned()),
-                    );
-                    object.insert("size".to_string(), Value::from(16));
-                }
+                object.insert(
+                    "url".to_string(),
+                    Value::String(path.to_string_lossy().into_owned()),
+                );
+                object.insert("size".to_string(), Value::from(16));
             }
-            item.replace_values(values)
-        })
+        }
+        item.replace_values(values)
     }
 }
 

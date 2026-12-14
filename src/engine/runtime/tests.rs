@@ -2,6 +2,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use tokio::sync::{Notify, oneshot};
 use tracing::instrument::WithSubscriber;
 
@@ -348,21 +349,18 @@ impl scheduler::Scheduler for FailingScheduler {
 
 struct FailingLifecycle;
 
+#[async_trait]
 impl middleware::Middleware for FailingLifecycle {
-    fn before_spider<'a>(&'a self, _spec: &'a middleware::Spec) -> middleware::BoxFuture<'a, ()> {
-        Box::pin(async {
-            Err(middleware::Error::Message(
-                "before_spider failed".to_string(),
-            ))
-        })
+    async fn before_spider(&self, _spec: &middleware::Spec) -> Result<(), middleware::Error> {
+        Err(middleware::Error::Message(
+            "before_spider failed".to_string(),
+        ))
     }
 
-    fn after_spider<'a>(&'a self, _spec: &'a middleware::Spec) -> middleware::BoxFuture<'a, ()> {
-        Box::pin(async {
-            Err(middleware::Error::Message(
-                "after_spider failed".to_string(),
-            ))
-        })
+    async fn after_spider(&self, _spec: &middleware::Spec) -> Result<(), middleware::Error> {
+        Err(middleware::Error::Message(
+            "after_spider failed".to_string(),
+        ))
     }
 }
 

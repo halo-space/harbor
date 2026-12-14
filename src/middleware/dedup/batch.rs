@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 
+use futures_util::future::BoxFuture;
 use indexmap::IndexMap;
 
 use super::Fingerprint;
-use crate::middleware::{BoxFuture, Error, registry::Output};
+use crate::middleware::{Error, registry::Output};
 use crate::net::Request;
 
-type Writes = IndexMap<Fingerprint, BoxFuture<'static, ()>>;
+type Writes = IndexMap<Fingerprint, BoxFuture<'static, Result<(), Error>>>;
 
 tokio::task_local! {
     static WRITES: RefCell<Writes>;

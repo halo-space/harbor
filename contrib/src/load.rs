@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use harbor::load::{Error, Load, Message};
 use tokio::sync::{Mutex, mpsc};
 
@@ -35,13 +36,10 @@ impl Memory {
     }
 }
 
+#[async_trait]
 impl Load for Memory {
-    fn load<'a>(
-        &'a self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Option<Message>, Error>> + Send + 'a>,
-    > {
-        Box::pin(async move { Ok(self.receiver.lock().await.recv().await) })
+    async fn load(&self) -> Result<Option<Message>, Error> {
+        Ok(self.receiver.lock().await.recv().await)
     }
 }
 

@@ -3,8 +3,10 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use async_trait::async_trait;
+
 use crate::item::Item;
-use crate::middleware::{BoxFuture, Middleware, Next, Spec};
+use crate::middleware::{Error, Middleware, Next, Spec};
 use crate::net::Request;
 
 use super::{Config, Fingerprint, Ttl, invalid};
@@ -20,70 +22,63 @@ struct State {
     expirations: BinaryHeap<Reverse<(Instant, Fingerprint)>>,
 }
 
+#[async_trait]
 impl Middleware for Memory {
     fn order(&self, hook: &str) -> i32 {
         if hook == "before_item" { 100 } else { 400 }
     }
 
-    fn before_scheduler<'a>(
-        &'a self,
+    async fn before_scheduler(
+        &self,
         request: Request,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            if request.dont_filter {
-                return Ok(Next::Continue(request));
+        spec: &Spec,
+    ) -> Result<Next<Request>, Error> {
+        if request.dont_filter {
+            return Ok(Next::Continue(request));
+        }
+        let config = Config::from_spec(spec)?;
+        let Some(fingerprint) = config.fingerprint(&request)? else {
+            return Ok(Next::Continue(request));
+        };
+        let ttl = config.ttl();
+        let now = Instant::now();
+        expires(now, ttl)?;
+        {
+            let mut state = self.state();
+            state.remove_expired(now);
+            if state.values.contains_key(&fingerprint) {
+                return Ok(Next::Skip);
             }
-            let config = Config::from_spec(spec)?;
-            let Some(fingerprint) = config.fingerprint(&request)? else {
-                return Ok(Next::Continue(request));
-            };
-            let ttl = config.ttl();
-            let now = Instant::now();
-            expires(now, ttl)?;
-            {
-                let mut state = self.state();
-                state.remove_expired(now);
-                if state.values.contains_key(&fingerprint) {
-                    return Ok(Next::Skip);
-                }
-            }
-            let memory = self.clone();
-            if super::defer(fingerprint.clone(), async move {
-                memory.contains_or_insert(fingerprint, ttl).map(|_| ())
-            }) {
-                Ok(Next::Continue(request))
-            } else {
-                Ok(Next::Skip)
-            }
-        })
+        }
+        let memory = self.clone();
+        if super::defer(fingerprint.clone(), async move {
+            memory.contains_or_insert(fingerprint, ttl).map(|_| ())
+        }) {
+            Ok(Next::Continue(request))
+        } else {
+            Ok(Next::Skip)
+        }
     }
 
-    fn before_item<'a>(
-        &'a self,
+    async fn before_item(
+        &self,
         item: Box<dyn Item>,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Box<dyn Item>>> {
-        Box::pin(async move {
-            let config = Config::from_spec(spec)?;
-            let Some(fingerprint) = config.fingerprint_item(item.as_ref())? else {
-                return Ok(Next::Continue(item));
-            };
-            if self.contains_or_insert(fingerprint, config.ttl())? {
-                Ok(Next::Skip)
-            } else {
-                Ok(Next::Continue(item))
-            }
-        })
+        spec: &Spec,
+    ) -> Result<Next<Box<dyn Item>>, Error> {
+        let config = Config::from_spec(spec)?;
+        let Some(fingerprint) = config.fingerprint_item(item.as_ref())? else {
+            return Ok(Next::Continue(item));
+        };
+        if self.contains_or_insert(fingerprint, config.ttl())? {
+            Ok(Next::Skip)
+        } else {
+            Ok(Next::Continue(item))
+        }
     }
 }
 
 impl Memory {
-    fn contains_or_insert(
-        &self,
-        fingerprint: Fingerprint,
-        ttl: Ttl,
-    ) -> Result<bool, crate::middleware::Error> {
+    fn contains_or_insert(&self, fingerprint: Fingerprint, ttl: Ttl) -> Result<bool, Error> {
         let now = Instant::now();
         if ttl == Ttl::Disabled {
             return Ok(false);
@@ -108,7 +103,7 @@ impl Memory {
     }
 }
 
-fn expires(now: Instant, ttl: Ttl) -> Result<Option<Instant>, crate::middleware::Error> {
+fn expires(now: Instant, ttl: Ttl) -> Result<Option<Instant>, Error> {
     match ttl {
         Ttl::Finite(duration) => now
             .checked_add(duration)

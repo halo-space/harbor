@@ -1163,9 +1163,10 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-openai",
+ "async-trait",
  "bytes",
  "cookie_store",
  "encoding_rs",
@@ -1205,8 +1206,9 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-contrib"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "croner",
@@ -1240,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "halo-harbor",
  "tokio",

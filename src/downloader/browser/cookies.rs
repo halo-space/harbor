@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -24,22 +22,21 @@ struct StoredCookies {
     cookies: Vec<Cookie>,
 }
 
-pub type CookieLoadFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<Vec<Cookie>>, downloader::Error>> + Send + 'a>>;
-pub type CookieSaveFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(), downloader::Error>> + Send + 'a>>;
-
 pub trait CookieStore: Send + Sync + 'static {
-    fn load<'a>(&'a self, login_key: &'a str, origin: &'a str) -> CookieLoadFuture<'a>;
+    fn load(
+        &self,
+        login_key: &str,
+        origin: &str,
+    ) -> impl Future<Output = Result<Option<Vec<Cookie>>, downloader::Error>> + Send;
 
-    fn save<'a>(
-        &'a self,
-        login_key: &'a str,
-        origin: &'a str,
+    fn save(
+        &self,
+        login_key: &str,
+        origin: &str,
         cookies: Vec<Cookie>,
         ttl: Duration,
         refresh_after: Duration,
-    ) -> CookieSaveFuture<'a>;
+    ) -> impl Future<Output = Result<(), downloader::Error>> + Send;
 }
 
 #[derive(Default)]
@@ -86,38 +83,38 @@ impl MemoryCookieStore {
 }
 
 impl CookieStore for MemoryCookieStore {
-    fn load<'a>(&'a self, login_key: &'a str, origin: &'a str) -> CookieLoadFuture<'a> {
-        Box::pin(async move {
-            Ok(self
-                .load_key(&CookieKey {
-                    login_key: login_key.to_string(),
-                    origin: origin.to_string(),
-                })
-                .await)
-        })
+    async fn load(
+        &self,
+        login_key: &str,
+        origin: &str,
+    ) -> Result<Option<Vec<Cookie>>, downloader::Error> {
+        Ok(self
+            .load_key(&CookieKey {
+                login_key: login_key.to_string(),
+                origin: origin.to_string(),
+            })
+            .await)
     }
 
-    fn save<'a>(
-        &'a self,
-        login_key: &'a str,
-        origin: &'a str,
+    async fn save(
+        &self,
+        login_key: &str,
+        origin: &str,
         cookies: Vec<Cookie>,
         ttl: Duration,
         refresh_after: Duration,
-    ) -> CookieSaveFuture<'a> {
-        Box::pin(async move {
-            self.save_key(
-                CookieKey {
-                    login_key: login_key.to_string(),
-                    origin: origin.to_string(),
-                },
-                cookies,
-                ttl,
-                refresh_after,
-            )
-            .await;
-            Ok(())
-        })
+    ) -> Result<(), downloader::Error> {
+        self.save_key(
+            CookieKey {
+                login_key: login_key.to_string(),
+                origin: origin.to_string(),
+            },
+            cookies,
+            ttl,
+            refresh_after,
+        )
+        .await;
+        Ok(())
     }
 }
 

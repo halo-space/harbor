@@ -1,6 +1,4 @@
-use std::future::Future;
-use std::pin::Pin;
-
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::trace;
@@ -54,10 +52,34 @@ impl Message {
 /// Wait while the queue is empty. Return `Ok(None)` only when the source is exhausted;
 /// the Worker stops loading but continues processing scheduled requests. Return `Err` for
 /// temporary failures. A pending read may be cancelled on shutdown.
+///
+/// ```
+/// use halo::harbor::async_trait;
+/// use halo::harbor::load::{Error, Load, Message};
+/// use tokio::sync::{Mutex, mpsc};
+///
+/// struct Queue(Mutex<mpsc::Receiver<Message>>);
+///
+/// #[async_trait]
+/// impl Load for Queue {
+///     async fn load(&self) -> Result<Option<Message>, Error> {
+///         // Wait for a message or for all senders to close.
+///         Ok(self.0.lock().await.recv().await)
+///     }
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Error> {
+/// let (sender, receiver) = mpsc::channel(16);
+/// let source: Box<dyn Load> = Box::new(Queue(Mutex::new(receiver)));
+/// drop(sender);
+/// assert!(source.load().await?.is_none());
+/// # Ok(())
+/// # }
+/// ```
+#[async_trait]
 pub trait Load: Send + Sync {
-    fn load<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Message>, Error>> + Send + 'a>>;
+    async fn load(&self) -> Result<Option<Message>, Error>;
 }
 
 #[derive(Debug, thiserror::Error)]

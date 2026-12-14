@@ -15,15 +15,21 @@ For an external application, use the published crate roots directly:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.2.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.5.0" }
-worker = { package = "halo-harbor-worker", version = "0.3.0" }
+halo = { package = "halo-harbor", version = "0.3.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
+worker = { package = "halo-harbor-worker", version = "0.4.0" }
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
+# The custom Load example uses Tokio channels.
+tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
 ```
 
 Use `halo::harbor::...` for core APIs, `halo_harbor_contrib::...` for contrib implementations,
 and `worker::...` for the Worker wrapper. The crates are independent; contrib and Worker are not
 re-exported from `halo`.
+
+Import `halo::harbor::async_trait` from Harbor 0.3 or later. For `Middleware`, `AttachmentDownloader`, and `Load`, annotate the impl with
+`#[async_trait]`. No separate dependency on `async-trait` is required. Keep the returned
+futures `Send`; do not use `?Send`.
 
 ## Quick Start
 
@@ -93,6 +99,29 @@ In a custom `Load::load()`, wait when the queue is temporarily empty. Returning 
 configuration reads, but the Worker keeps claiming Requests. Returning `Ok(Some(message))` consumes
 the message; validation or initialization failures do not reinsert it. On shutdown, the Worker stops
 reading new configurations and waits for any configuration already returned to finish initialization.
+
+If the application already uses a Tokio channel, replace the Redis Load above with:
+
+```rust
+use halo::harbor::async_trait;
+use halo::harbor::load::{Error, Load, Message};
+use tokio::sync::{Mutex, mpsc};
+
+struct Queue(Mutex<mpsc::Receiver<Message>>);
+
+#[async_trait]
+impl Load for Queue {
+    async fn load(&self) -> Result<Option<Message>, Error> {
+        // An empty channel waits. Only a closed, drained channel returns None.
+        Ok(self.0.lock().await.recv().await)
+    }
+}
+
+// Keep the sender to submit validated messages.
+let (sender, receiver) = mpsc::channel(16);
+let engine = worker::Engine::new(worker::Config::default())
+    .with_load(Queue(Mutex::new(receiver)));
+```
 
 Before restarting a Redis, MySQL or PostgreSQL Worker with the same ID, confirm that the old
 Worker is offline. Registration is blocked while it still owns processing Requests, even if the new
@@ -527,6 +556,54 @@ with Redis commands such as `BRPOP`. Request scheduling remains the Scheduler's 
 
 ## Request Execution
 
+To customize request middleware, implement only the hooks you need. The optional `order`
+method stays synchronous. This example sets the preferred language before download:
+
+```rust
+use halo::harbor::{Request, async_trait};
+use halo::harbor::middleware::{Error, Middleware, Next, Spec};
+
+struct Language;
+
+#[async_trait]
+impl Middleware for Language {
+    async fn before_download(
+        &self,
+        request: Request,
+        _spec: &Spec,
+    ) -> Result<Next<Request>, Error> {
+        // Only requests that select this hook get the header.
+        let request = request.header("Accept-Language", "zh-CN")
+            .map_err(|err| Error::Message(err.to_string()))?;
+        Ok(Next::Continue(request))
+    }
+}
+
+// Register the implementation before starting the Worker.
+let engine = worker::Engine::new(worker::Config::default())
+    .with_middleware("language", Language);
+```
+
+Register the implementation on the Worker that consumes these rules. Select the same
+name and hook on each request that needs the header:
+
+```yaml
+spider:
+  name: books
+  start:
+    - node: index
+      url: "https://example.com/books"
+      middlewares:
+        - hook: before_download
+          name: language
+graph:
+  nodes:
+    index: {}
+  edges: []
+```
+
+`Next::Continue(request)` passes the request on. `Next::Skip` skips the current request.
+
 `Scheduler::push` treats the same Request ID and initial Snapshot as an idempotent replay, atomically
 adds missing Requests, and rejects the whole collection when any existing Snapshot conflicts.
 For a directly awaited `Tx.request` call inside a Request execution, framework-created child IDs are
@@ -660,7 +737,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", path = "..", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "0.3.0", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide
@@ -880,6 +957,22 @@ Cookies are reused in Worker memory by `login_key + origin`; inject
 Login failures use the existing `error_download.retry`. Browser is headless by default; manual QR or challenge
 flows require a visible remote WebDriver or `Browser::with_headless(false)`.
 
+```rust
+use halo::harbor::downloader::browser::Browser;
+use halo::harbor::net::Mode;
+use halo_harbor_contrib::browser::RedisCookieStore;
+
+// This browser-only Worker shares cookies by login key and origin.
+let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
+let browser = Browser::new().with_cookie_store(store);
+let config = worker::Config::default().with_modes([Mode::Browser]);
+let engine = worker::Engine::new(config).with_downloader(browser);
+```
+
+For a custom `CookieStore`, implement `async fn load` and `async fn save` directly, without
+`#[async_trait]`. The async methods of `Scheduler`, `Init`, `Download`, `Store`, and `Spider`
+also use native Rust syntax.
+
 Browser Requests may also configure generic page scrolling:
 
 ```yaml
@@ -909,6 +1002,14 @@ the media fields that should be downloaded during `before_item.download`. The Sp
 `spider.attachment` configuration selects the local default or a registered custom
 `AttachmentDownloader`; its default per-file timeout is 60 seconds and body limit is 64 MiB.
 Exhausted attachment retries are logged and do not fail the current Request.
+
+Enable both `spider.attachment.enabled` and the field's `download` flag. For custom storage,
+import `AttachmentDownloader` and `Config` from `halo::harbor::item::attachment`. Annotate
+the impl with `#[async_trait]`, implement
+`async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), item::Error>`,
+and register it with `.with_attachment_downloader(downloader)`. Honor `timeout` (milliseconds)
+and `max_body_bytes` (bytes), write the actual `size` on success, and leave the Item unchanged
+on failure so it can be retried.
 
 Backend and API integrations can validate a complete rules document with `Config::validate()` or
 validate one middleware declaration with `middleware::check(&spec)` before saving it.

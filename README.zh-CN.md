@@ -8,6 +8,8 @@
 ## 核心能力
 
 - 代码模式与 Rules 模式共用 Spider、Request、Response、Item、Middleware 和 Engine。
+- 自定义 `Middleware`、`Load`、`AttachmentDownloader` 时，从 `halo::harbor` 导入
+  [`async_trait`](docs/usage.zh-CN.md#11-middleware)，直接实现所需的 `async fn`。
 - Memory、Redis、MySQL、PostgreSQL Scheduler 使用同一套调度合同。
 - HTTP 下载支持重试、响应体上限、重定向、Cookie、Proxy/TLS 和确定性字符集解码。
 - Browser Downloader 使用 `thirtyfour` 驱动 Chrome/Chromium，支持渲染 DOM、Session Cookie 复用和 CSS 等待。
@@ -71,9 +73,9 @@ engine.start().await?;
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.2.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.5.0" }
-worker = { package = "halo-harbor-worker", version = "0.3.0" }
+halo = { package = "halo-harbor", version = "0.3.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
+worker = { package = "halo-harbor-worker", version = "0.4.0" }
 ```
 
 分别从两个 crate 根使用核心和 contrib API：
@@ -135,5 +137,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 其中 Browser 测试需要 `WEBDRIVER_URL`，X 账号接口测试需要 `X_USERNAME` 和 `X_BEARER_TOKEN`。外部测试失败只表示对应真实服务或运行环境未通过验收，不代表默认确定性测试失败。
 
-当前已发布版本为：`halo-harbor 0.2.0`、`halo-harbor-contrib 0.5.0`、
-`halo-harbor-macros 0.1.11`、`halo-harbor-worker 0.3.0`。项目使用 MIT License。
+当前已发布版本为：`halo-harbor 0.3.0`、`halo-harbor-contrib 0.6.0`、
+`halo-harbor-macros 0.1.11`、`halo-harbor-worker 0.4.0`。项目使用 MIT License。

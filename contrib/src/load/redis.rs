@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use tokio::sync::OnceCell;
 
 use harbor::load::{Error, Load, Message};
@@ -55,28 +56,23 @@ impl Redis {
     }
 }
 
+#[async_trait]
 impl Load for Redis {
-    fn load<'a>(
-        &'a self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Option<Message>, Error>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let mut connection = self.manager().await?;
-            loop {
-                let encoded: Option<String> = redis::cmd("LPOP")
-                    .arg(&self.key)
-                    .query_async(&mut connection)
-                    .await
-                    .map_err(redis_error)?;
-                if let Some(encoded) = encoded {
-                    return serde_json::from_str(&encoded).map(Some).map_err(|error| {
-                        Error::Message(format!("Redis Load decode failed: {error}"))
-                    });
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    async fn load(&self) -> Result<Option<Message>, Error> {
+        let mut connection = self.manager().await?;
+        loop {
+            let encoded: Option<String> = redis::cmd("LPOP")
+                .arg(&self.key)
+                .query_async(&mut connection)
+                .await
+                .map_err(redis_error)?;
+            if let Some(encoded) = encoded {
+                return serde_json::from_str(&encoded)
+                    .map(Some)
+                    .map_err(|error| Error::Message(format!("Redis Load decode failed: {error}")));
             }
-        })
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
 }
 

@@ -23,19 +23,19 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.2.0" }
+halo = { package = "halo-harbor", version = "0.3.0" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.5.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.3.0" }
+worker = { package = "halo-harbor-worker", version = "0.4.0" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "0.1.11" }
 
-# Tokio 用于运行异步 Spider。
-tokio = { version = "1", features = ["macros", "rt", "fs", "signal"] }
+# 自定义 Load 的通道示例还用到了 sync。
+tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
 
 # Item 和 Rules 配置使用 Serde。
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +46,10 @@ serde-saphyr = "3.0.0-rc.1"
 `worker::Engine`。核心 Engine 使用 `start().await`，Worker 使用 `run().await`；没有任务时持续
 等待，有任务时继续执行，通过 Ctrl-C 或 SIGTERM 停止。Scheduler、Downloader、Spider、Middleware
 和 Store 都从应用侧注入，Worker 不通过环境变量选择调度后端。
+
+从 Harbor 0.3 起，使用 `use halo::harbor::async_trait;` 导入宏。
+实现 `Middleware`、`AttachmentDownloader` 或 `Load` 时，在 `impl` 上添加 `#[async_trait]`，
+无需单独依赖 `async-trait`。异步方法必须返回可跨线程执行的 Future，请勿使用 `?Send`。
 
 ### Worker 服务示例
 
@@ -93,6 +97,29 @@ Engine 的 `.with_topic(...)`、DSL 的 `spider.name` 作为存储主题，取�
 自定义 `Load::load()` 时，队列暂时为空就等待；返回 `Ok(None)` 表示数据源已结束，Worker
 不再读取配置，仍会继续领取 Request。返回 `Ok(Some(message))` 时消息已消费，校验或初始化
 失败不会自动回队列。收到停止信号后，Worker 停止读取新配置，等待已取得的配置完成初始化。
+
+例如，应用已有 Tokio 通道时，可用下面的实现替换上例中的 Redis Load：
+
+```rust
+use halo::harbor::async_trait;
+use halo::harbor::load::{Error, Load, Message};
+use tokio::sync::{Mutex, mpsc};
+
+struct Queue(Mutex<mpsc::Receiver<Message>>);
+
+#[async_trait]
+impl Load for Queue {
+    async fn load(&self) -> Result<Option<Message>, Error> {
+        // 空队列继续等待；所有发送端关闭且消息读完后，recv 才返回 None。
+        Ok(self.0.lock().await.recv().await)
+    }
+}
+
+// 应用保留发送端，用它发送校验通过的 Message。
+let (sender, receiver) = mpsc::channel(16);
+let engine = worker::Engine::new(worker::Config::default())
+    .with_load(Queue(Mutex::new(receiver)));
+```
 
 Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进程已离线。如果它仍有
 `processing` 请求，新进程注册会被拒绝，即使新进程支持的下载模式不同。通过另一个已打开的
@@ -862,9 +889,62 @@ item:
 }
 ```
 
-第一版只保存媒体信息，不下载文件。需要下载时，在 `spider.attachment` 开启配置；`src` 始终保留原始地址。
+默认只保存媒体信息。下载时同时设置 `spider.attachment.enabled: true` 和字段的
+`download: true`，下载成功可更新 `url`，`src` 始终保留原始地址。
+
+自定义下载器时，从 `halo::harbor::item::attachment` 导入 `AttachmentDownloader` 和
+`Config`，在 `#[async_trait]` 标注的实现中编写
+`async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), item::Error>`，
+通过 `.with_attachment_downloader(downloader)` 注册。遵守传入的 `timeout`（毫秒）和
+`max_body_bytes`（字节），成功后写入实际 `size`，失败时保持 Item 不变以便重试。
 
 ## 11. Middleware
+
+自定义中间件只需实现用到的钩子。`order` 仍为同步方法。下面的实现给请求加上语言偏好：
+
+```rust
+use halo::harbor::{Request, async_trait};
+use halo::harbor::middleware::{Error, Middleware, Next, Spec};
+
+struct Language;
+
+#[async_trait]
+impl Middleware for Language {
+    async fn before_download(
+        &self,
+        request: Request,
+        _spec: &Spec,
+    ) -> Result<Next<Request>, Error> {
+        // 只修改挂载了此钩子的请求。
+        let request = request.header("Accept-Language", "zh-CN")
+            .map_err(|err| Error::Message(err.to_string()))?;
+        Ok(Next::Continue(request))
+    }
+}
+
+// 在 Worker 启动前注册实现。
+let engine = worker::Engine::new(worker::Config::default())
+    .with_middleware("language", Language);
+```
+
+注册后，在需要的请求上使用相同的名称和钩子。把这份配置交给上述 Worker 的 `Load`：
+
+```yaml
+spider:
+  name: books
+  start:
+    - node: index
+      url: "https://example.com/books"
+      middlewares:
+        - hook: before_download
+          name: language
+graph:
+  nodes:
+    index: {}
+  edges: []
+```
+
+`Next::Continue(request)` 将请求交给后续处理，`Next::Skip` 跳过当前请求。
 
 Middleware 配置在具体对象上：
 
@@ -1004,6 +1084,23 @@ spider:
 连续不增长后停止所需的次数。未配置 `scroll` 时只导航一次。`scroll` 只能与
 `download_mode: browser` 一起使用；HTTP 配置了 `scroll` 会直接校验失败。Browser 第一版仍不支持
 在 Rules 中配置点击、表单操作或多 Tab 流程。
+
+登录 Cookie 默认保存在内存。多个 Worker 需要共享登录状态时，可为 Browser 注入 Redis：
+
+```rust
+use halo::harbor::downloader::browser::Browser;
+use halo::harbor::net::Mode;
+use halo_harbor_contrib::browser::RedisCookieStore;
+
+// 此 Worker 只领取浏览器请求，按登录标识和站点复用 Cookie。
+let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
+let browser = Browser::new().with_cookie_store(store);
+let config = worker::Config::default().with_modes([Mode::Browser]);
+let engine = worker::Engine::new(config).with_downloader(browser);
+```
+
+自定义 `CookieStore` 时直接实现 `async fn load` 和 `async fn save`，不加
+`#[async_trait]`。同样，`Scheduler`、`Init`、`Download`、`Store`、`Spider` 的异步方法使用原生写法。
 
 ## 13. Item 输出目录
 

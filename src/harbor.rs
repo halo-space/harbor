@@ -11,6 +11,7 @@ pub use crate::{Item, Memory, Request, Response, Scheduler, State};
 pub use crate::{
     ai, config, downloader, engine, error, graph, item, load, middleware, net, payload,
 };
+pub use async_trait::async_trait;
 pub use runtime_config::Config as SpiderConfig;
 pub use runtime_contract::Spider;
 pub use tx::Tx;

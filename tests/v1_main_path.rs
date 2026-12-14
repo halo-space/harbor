@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use halo::harbor::async_trait;
 use halo::harbor::item::{Item, Store};
-use halo::harbor::middleware::{BoxFuture, Middleware, Spec};
+use halo::harbor::middleware::{self, Middleware, Spec};
 use halo::harbor::scheduler::{Init, Scheduler};
 use halo::harbor::{downloader, engine, net, payload};
 use serde_json::Value;
@@ -541,24 +542,19 @@ struct SpiderLifecycle {
     fail_before: bool,
 }
 
+#[async_trait]
 impl Middleware for SpiderLifecycle {
-    fn before_spider<'a>(&'a self, _spec: &'a Spec) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("before_spider");
-            if self.fail_before {
-                return Err(halo::harbor::middleware::Error::Message(
-                    "before spider".to_string(),
-                ));
-            }
-            Ok(())
-        })
+    async fn before_spider(&self, _spec: &Spec) -> Result<(), middleware::Error> {
+        self.calls.lock().unwrap().push("before_spider");
+        if self.fail_before {
+            return Err(middleware::Error::Message("before spider".to_string()));
+        }
+        Ok(())
     }
 
-    fn after_spider<'a>(&'a self, _spec: &'a Spec) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            self.calls.lock().unwrap().push("after_spider");
-            Ok(())
-        })
+    async fn after_spider(&self, _spec: &Spec) -> Result<(), middleware::Error> {
+        self.calls.lock().unwrap().push("after_spider");
+        Ok(())
     }
 }
 

@@ -21,7 +21,7 @@ mod cookies;
 mod login;
 mod navigation;
 
-pub use cookies::{CookieLoadFuture, CookieSaveFuture, CookieStore, MemoryCookieStore};
+pub use cookies::{CookieStore, MemoryCookieStore};
 
 struct Session {
     driver: Mutex<Option<WebDriver>>,

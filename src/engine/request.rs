@@ -233,6 +233,8 @@ fn require_snapshot(request: &net::Request) -> Result<(), crate::Error> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use async_trait::async_trait;
+
     use super::*;
 
     struct DisallowedDownload {
@@ -295,22 +297,21 @@ mod tests {
 
     struct ReplaceRequest;
 
+    #[async_trait]
     impl middleware::Middleware for ReplaceRequest {
-        fn before_download<'a>(
-            &'a self,
+        async fn before_download(
+            &self,
             request: net::Request,
-            _spec: &'a middleware::Spec,
-        ) -> middleware::BoxFuture<'a, middleware::Next<net::Request>> {
-            Box::pin(async move {
-                let node = request.node_key().to_string();
-                let mut replacement = net::Request::follow(request.url.clone())
-                    .unwrap()
-                    .with_id(request.id)
-                    .node(node);
-                replacement.task_id = request.task_id;
-                replacement.trace_id = request.trace_id;
-                Ok(middleware::Next::Continue(replacement))
-            })
+            _spec: &middleware::Spec,
+        ) -> Result<middleware::Next<net::Request>, middleware::Error> {
+            let node = request.node_key().to_string();
+            let mut replacement = net::Request::follow(request.url.clone())
+                .unwrap()
+                .with_id(request.id)
+                .node(node);
+            replacement.task_id = request.task_id;
+            replacement.trace_id = request.trace_id;
+            Ok(middleware::Next::Continue(replacement))
         }
     }
 

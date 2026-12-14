@@ -52,9 +52,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
 
-    use crate::middleware::{BoxFuture, Middleware, Next, Spec};
+    use crate::middleware::{Middleware, Next, Spec};
     use crate::scheduler::{Init, Scheduler};
 
     async fn queue() -> Arc<crate::scheduler::Memory> {
@@ -113,13 +115,14 @@ mod tests {
 
     struct Skip;
 
+    #[async_trait]
     impl Middleware for Skip {
-        fn before_scheduler<'a>(
-            &'a self,
+        async fn before_scheduler(
+            &self,
             _: net::Request,
-            _: &'a Spec,
-        ) -> BoxFuture<'a, Next<net::Request>> {
-            Box::pin(async { Ok(Next::Skip) })
+            _: &Spec,
+        ) -> Result<Next<net::Request>, middleware::Error> {
+            Ok(Next::Skip)
         }
     }
 
@@ -145,20 +148,19 @@ mod tests {
 
     struct BrokenWrite;
 
+    #[async_trait]
     impl Middleware for BrokenWrite {
-        fn before_scheduler<'a>(
-            &'a self,
+        async fn before_scheduler(
+            &self,
             request: net::Request,
-            spec: &'a Spec,
-        ) -> BoxFuture<'a, Next<net::Request>> {
-            Box::pin(async move {
-                let config = middleware::dedup::Config::from_spec(spec)?;
-                let key = config.fingerprint(&request)?.unwrap();
-                middleware::dedup::defer(key, async {
-                    Err(middleware::Error::Message("write failed".into()))
-                });
-                Ok(Next::Continue(request))
-            })
+            spec: &Spec,
+        ) -> Result<Next<net::Request>, middleware::Error> {
+            let config = middleware::dedup::Config::from_spec(spec)?;
+            let key = config.fingerprint(&request)?.unwrap();
+            middleware::dedup::defer(key, async {
+                Err(middleware::Error::Message("write failed".into()))
+            });
+            Ok(Next::Continue(request))
         }
     }
 

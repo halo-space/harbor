@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harbor::downloader::Error;
-use harbor::downloader::browser::{Cookie, CookieLoadFuture, CookieSaveFuture, CookieStore};
+use harbor::downloader::browser::{Cookie, CookieStore};
 use redis::AsyncCommands as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,57 +62,53 @@ impl RedisCookieStore {
 }
 
 impl CookieStore for RedisCookieStore {
-    fn load<'a>(&'a self, login_key: &'a str, origin: &'a str) -> CookieLoadFuture<'a> {
-        Box::pin(async move {
-            let mut connection = redis::aio::ConnectionManager::new(self.client.clone())
-                .await
-                .map_err(redis_error)?;
-            let encoded: Option<String> = connection
-                .get(self.key(login_key, origin))
-                .await
-                .map_err(redis_error)?;
-            let Some(encoded) = encoded else {
-                return Ok(None);
-            };
-            let stored = serde_json::from_str::<StoredCookies>(&encoded).map_err(|error| {
-                Error::InvalidConfig(format!("Redis CookieStore data is invalid: {error}"))
-            })?;
-            let now = now_millis();
-            if now.saturating_sub(stored.saved_at_ms) >= stored.refresh_after_ms {
-                return Ok(None);
-            }
-            Ok(Some(stored.cookies))
-        })
+    async fn load(&self, login_key: &str, origin: &str) -> Result<Option<Vec<Cookie>>, Error> {
+        let mut connection = redis::aio::ConnectionManager::new(self.client.clone())
+            .await
+            .map_err(redis_error)?;
+        let encoded: Option<String> = connection
+            .get(self.key(login_key, origin))
+            .await
+            .map_err(redis_error)?;
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let stored = serde_json::from_str::<StoredCookies>(&encoded).map_err(|error| {
+            Error::InvalidConfig(format!("Redis CookieStore data is invalid: {error}"))
+        })?;
+        let now = now_millis();
+        if now.saturating_sub(stored.saved_at_ms) >= stored.refresh_after_ms {
+            return Ok(None);
+        }
+        Ok(Some(stored.cookies))
     }
 
-    fn save<'a>(
-        &'a self,
-        login_key: &'a str,
-        origin: &'a str,
+    async fn save(
+        &self,
+        login_key: &str,
+        origin: &str,
         cookies: Vec<Cookie>,
         ttl: Duration,
         refresh_after: Duration,
-    ) -> CookieSaveFuture<'a> {
-        Box::pin(async move {
-            let encoded = serde_json::to_string(&StoredCookies {
-                cookies,
-                saved_at_ms: now_millis(),
-                refresh_after_ms: refresh_after.as_millis().try_into().map_err(|_| {
-                    Error::InvalidConfig("Redis CookieStore refresh_after is too large".to_string())
-                })?,
-            })
-            .map_err(|error| {
-                Error::InvalidConfig(format!("Redis CookieStore encode failed: {error}"))
-            })?;
-            let ttl_seconds = ttl_seconds(ttl)?;
-            let mut connection = redis::aio::ConnectionManager::new(self.client.clone())
-                .await
-                .map_err(redis_error)?;
-            connection
-                .set_ex::<_, _, ()>(self.key(login_key, origin), encoded, ttl_seconds)
-                .await
-                .map_err(redis_error)
+    ) -> Result<(), Error> {
+        let encoded = serde_json::to_string(&StoredCookies {
+            cookies,
+            saved_at_ms: now_millis(),
+            refresh_after_ms: refresh_after.as_millis().try_into().map_err(|_| {
+                Error::InvalidConfig("Redis CookieStore refresh_after is too large".to_string())
+            })?,
         })
+        .map_err(|error| {
+            Error::InvalidConfig(format!("Redis CookieStore encode failed: {error}"))
+        })?;
+        let ttl_seconds = ttl_seconds(ttl)?;
+        let mut connection = redis::aio::ConnectionManager::new(self.client.clone())
+            .await
+            .map_err(redis_error)?;
+        connection
+            .set_ex::<_, _, ()>(self.key(login_key, origin), encoded, ttl_seconds)
+            .await
+            .map_err(redis_error)
     }
 }
 

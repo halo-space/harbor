@@ -64,7 +64,10 @@ fn record_skip(stats: &stats::Delta, node: &str, middleware: &str) {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::{Context, middleware, net};
+    use crate::middleware::{Middleware, Next, Spec};
 
     async fn apply(
         requests: Vec<net::Request>,
@@ -79,7 +82,6 @@ mod tests {
         )
         .await
     }
-    use crate::middleware::{BoxFuture, Middleware, Next, Spec};
 
     struct ChangeIdentity {
         id: Option<&'static str>,
@@ -87,28 +89,27 @@ mod tests {
         trace_id: Option<&'static str>,
     }
 
+    #[async_trait]
     impl Middleware for ChangeIdentity {
         fn order(&self, _hook: &str) -> i32 {
             200
         }
 
-        fn before_scheduler<'a>(
-            &'a self,
+        async fn before_scheduler(
+            &self,
             mut request: net::Request,
-            _spec: &'a Spec,
-        ) -> BoxFuture<'a, Next<net::Request>> {
-            Box::pin(async move {
-                if let Some(id) = self.id {
-                    request.id = id.to_string();
-                }
-                if let Some(task_id) = self.task_id {
-                    request.task_id = task_id.to_string();
-                }
-                if let Some(trace_id) = self.trace_id {
-                    request.trace_id = trace_id.to_string();
-                }
-                Ok(Next::Continue(request))
-            })
+            _spec: &Spec,
+        ) -> Result<Next<net::Request>, middleware::Error> {
+            if let Some(id) = self.id {
+                request.id = id.to_string();
+            }
+            if let Some(task_id) = self.task_id {
+                request.task_id = task_id.to_string();
+            }
+            if let Some(trace_id) = self.trace_id {
+                request.trace_id = trace_id.to_string();
+            }
+            Ok(Next::Continue(request))
         }
     }
 

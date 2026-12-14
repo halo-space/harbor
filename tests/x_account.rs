@@ -1,6 +1,7 @@
+use halo::harbor::async_trait;
 use halo::harbor::config::Config;
 use halo::harbor::item::{Jsonl, Map};
-use halo::harbor::middleware::{BoxFuture, Middleware, Next, Spec};
+use halo::harbor::middleware::{self, Middleware, Next, Spec};
 use halo::harbor::net::{Request, Response};
 use halo::harbor::{Error, Memory, Spider, Tx, engine};
 
@@ -116,19 +117,18 @@ struct XAuth {
     token: String,
 }
 
+#[async_trait]
 impl Middleware for XAuth {
-    fn before_download<'a>(
-        &'a self,
+    async fn before_download(
+        &self,
         mut request: Request,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            request
-                .headers
-                .try_set("Authorization", &format!("Bearer {}", self.token))
-                .map_err(|error| halo::harbor::middleware::Error::Message(error.to_string()))?;
-            Ok(Next::Continue(request))
-        })
+        _spec: &Spec,
+    ) -> Result<Next<Request>, middleware::Error> {
+        request
+            .headers
+            .try_set("Authorization", &format!("Bearer {}", self.token))
+            .map_err(|error| middleware::Error::Message(error.to_string()))?;
+        Ok(Next::Continue(request))
     }
 }
 

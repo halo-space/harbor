@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::middleware::{BoxFuture, Middleware, Next, Spec};
+use async_trait::async_trait;
+
+use crate::middleware::{Error, Middleware, Next, Spec};
 use crate::net::{Protocol, Request, Response};
 
 pub struct Validate {
@@ -19,113 +21,103 @@ impl Validate {
     }
 }
 
+#[async_trait]
 impl Middleware for Validate {
     fn order(&self, hook: &str) -> i32 {
         if hook == "before_item" { 200 } else { 100 }
     }
 
-    fn before_scheduler<'a>(
-        &'a self,
+    async fn before_scheduler(
+        &self,
         request: Request,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            if request_url_is_valid(&request) {
-                Ok(Next::Continue(request))
-            } else {
-                Ok(Next::Skip)
-            }
-        })
-    }
-
-    fn before_download<'a>(
-        &'a self,
-        request: Request,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            if !request_url_is_valid(&request) {
-                return Err(crate::middleware::Error::Message(format!(
-                    "request {} at node {} is not executable",
-                    request.id,
-                    request.node_key()
-                )));
-            }
-            if request.protocol != Protocol::Http {
-                return Err(crate::middleware::Error::Message(format!(
-                    "request protocol is not enabled: {:?}",
-                    request.protocol
-                )));
-            }
-
+        _spec: &Spec,
+    ) -> Result<Next<Request>, Error> {
+        if request_url_is_valid(&request) {
             Ok(Next::Continue(request))
-        })
+        } else {
+            Ok(Next::Skip)
+        }
     }
 
-    fn after_download<'a>(
-        &'a self,
-        response: Response,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Response>> {
-        Box::pin(async move {
-            if !http_url_is_valid(&response.url)
-                || http::StatusCode::from_u16(response.status.0).is_err()
-            {
-                return Err(crate::middleware::Error::Message(
-                    "downloader returned an invalid response".to_string(),
-                ));
-            }
+    async fn before_download(
+        &self,
+        request: Request,
+        _spec: &Spec,
+    ) -> Result<Next<Request>, Error> {
+        if !request_url_is_valid(&request) {
+            return Err(Error::Message(format!(
+                "request {} at node {} is not executable",
+                request.id,
+                request.node_key()
+            )));
+        }
+        if request.protocol != Protocol::Http {
+            return Err(Error::Message(format!(
+                "request protocol is not enabled: {:?}",
+                request.protocol
+            )));
+        }
 
+        Ok(Next::Continue(request))
+    }
+
+    async fn after_download(
+        &self,
+        response: Response,
+        _spec: &Spec,
+    ) -> Result<Next<Response>, Error> {
+        if !http_url_is_valid(&response.url)
+            || http::StatusCode::from_u16(response.status.0).is_err()
+        {
+            return Err(Error::Message(
+                "downloader returned an invalid response".to_string(),
+            ));
+        }
+
+        Ok(Next::Continue(response))
+    }
+
+    async fn before_parse(
+        &self,
+        response: Response,
+        _spec: &Spec,
+    ) -> Result<Next<Response>, Error> {
+        if (200..400).contains(&response.status.0) {
             Ok(Next::Continue(response))
-        })
+        } else {
+            Ok(Next::Skip)
+        }
     }
 
-    fn before_parse<'a>(
-        &'a self,
-        response: Response,
-        _spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Response>> {
-        Box::pin(async move {
-            if (200..400).contains(&response.status.0) {
-                Ok(Next::Continue(response))
-            } else {
-                Ok(Next::Skip)
-            }
-        })
-    }
-
-    fn before_item<'a>(
-        &'a self,
+    async fn before_item(
+        &self,
         item: Box<dyn crate::item::Item>,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Box<dyn crate::item::Item>>> {
-        Box::pin(async move {
-            let value = serde_json::to_value(item.as_ref()).map_err(|error| {
-                crate::middleware::Error::Message(format!("item cannot be serialized: {error}"))
-            })?;
+        spec: &Spec,
+    ) -> Result<Next<Box<dyn crate::item::Item>>, Error> {
+        let value = serde_json::to_value(item.as_ref())
+            .map_err(|error| Error::Message(format!("item cannot be serialized: {error}")))?;
 
-            if let Some(key) = item.state().schema() {
-                match self
-                    .schemas
-                    .validate(key, &value)
-                    .await
-                    .map_err(|error| crate::middleware::Error::Message(error.to_string()))?
-                {
-                    crate::item::schema::Output::Valid => {}
-                    crate::item::schema::Output::Invalid(_) => {
-                        return Ok(Next::Skip);
-                    }
+        if let Some(key) = item.state().schema() {
+            match self
+                .schemas
+                .validate(key, &value)
+                .await
+                .map_err(|error| Error::Message(error.to_string()))?
+            {
+                crate::item::schema::Output::Valid => {}
+                crate::item::schema::Output::Invalid(_) => {
+                    return Ok(Next::Skip);
                 }
-            } else if required_field_is_missing(&value, &spec.args) {
-                return Ok(Next::Skip);
             }
+        } else if required_field_is_missing(&value, &spec.args) {
+            return Ok(Next::Skip);
+        }
 
-            Ok(Next::Continue(item))
-        })
+        Ok(Next::Continue(item))
     }
 }
 
-pub(super) fn check(spec: &Spec) -> Result<(), crate::middleware::Error> {
+pub(super) fn check(spec: &Spec) -> Result<(), Error> {
     if spec.hook.as_deref().is_some_and(|hook| {
         !matches!(
             hook,
@@ -168,8 +160,8 @@ pub(super) fn check(spec: &Spec) -> Result<(), crate::middleware::Error> {
     Ok(())
 }
 
-fn invalid_config(message: &str) -> crate::middleware::Error {
-    crate::middleware::Error::InvalidConfig {
+fn invalid_config(message: &str) -> Error {
+    Error::InvalidConfig {
         name: "validate".to_string(),
         message: message.to_string(),
     }

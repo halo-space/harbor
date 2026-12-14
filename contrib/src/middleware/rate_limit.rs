@@ -1,7 +1,8 @@
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine as _;
-use harbor::middleware::{BoxFuture, Middleware, Next, Spec};
+use harbor::middleware::{Error, Middleware, Next, Spec};
 use harbor::net::Request;
 
 use super::connection::Connection;
@@ -17,17 +18,13 @@ pub struct Redis {
 
 impl Redis {
     /// Creates a shared RateLimit. The connection is established on its first operation.
-    pub fn new(url: impl Into<String>) -> Result<Self, harbor::middleware::Error> {
+    pub fn new(url: impl Into<String>) -> Result<Self, Error> {
         let connection = Connection::new(url).map_err(redis_error)?;
         let script = redis::Script::new(include_str!("rate_limit/reserve.lua"));
         Ok(Self { connection, script })
     }
 
-    async fn reserve(
-        &self,
-        group: &str,
-        interval: Duration,
-    ) -> Result<Duration, harbor::middleware::Error> {
+    async fn reserve(&self, group: &str, interval: Duration) -> Result<Duration, Error> {
         let interval = interval_micros(interval)?;
         let mut connection = self.connection.manager().await.map_err(redis_error)?;
         let (status, delay) = self
@@ -54,30 +51,25 @@ impl Redis {
     }
 }
 
+#[async_trait]
 impl Middleware for Redis {
     fn order(&self, _hook: &str) -> i32 {
         200
     }
 
-    fn before_download<'a>(
-        &'a self,
-        request: Request,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            let config = harbor::middleware::rate_limit::Config::from_spec(spec)?;
-            let delay = self
-                .reserve(&config.group(&request)?, config.interval())
-                .await?;
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            Ok(Next::Continue(request))
-        })
+    async fn before_download(&self, request: Request, spec: &Spec) -> Result<Next<Request>, Error> {
+        let config = harbor::middleware::rate_limit::Config::from_spec(spec)?;
+        let delay = self
+            .reserve(&config.group(&request)?, config.interval())
+            .await?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(Next::Continue(request))
     }
 }
 
-fn interval_micros(interval: Duration) -> Result<u64, harbor::middleware::Error> {
+fn interval_micros(interval: Duration) -> Result<u64, Error> {
     let nanos = interval.as_nanos();
     if nanos < 1_000 {
         return Err(invalid("qps exceeds the Redis timer precision"));
@@ -94,19 +86,19 @@ fn key(group: &str) -> String {
     format!("rate_limit:{group}")
 }
 
-fn redis_error(error: redis::RedisError) -> harbor::middleware::Error {
+fn redis_error(error: redis::RedisError) -> Error {
     message(format!("Redis RateLimit operation failed: {error}"))
 }
 
-fn invalid(message: impl Into<String>) -> harbor::middleware::Error {
-    harbor::middleware::Error::InvalidConfig {
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidConfig {
         name: "rate_limit".to_string(),
         message: message.into(),
     }
 }
 
-fn message(message: impl Into<String>) -> harbor::middleware::Error {
-    harbor::middleware::Error::Message(message.into())
+fn message(message: impl Into<String>) -> Error {
+    Error::Message(message.into())
 }
 
 #[cfg(test)]
@@ -117,7 +109,7 @@ mod tests {
     fn rejects_sub_microsecond_intervals_and_rounds_larger_values_up() {
         assert!(matches!(
             interval_micros(Duration::from_nanos(999)),
-            Err(harbor::middleware::Error::InvalidConfig { name, message })
+            Err(Error::InvalidConfig { name, message })
                 if name == "rate_limit" && message.contains("timer precision")
         ));
         assert_eq!(interval_micros(Duration::from_nanos(1_000)).unwrap(), 1);

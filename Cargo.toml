@@ -25,10 +25,11 @@ resolver = "3"
 edition = "2024"
 license = "MIT"
 rust-version = "1.97.0"
-version = "0.2.0"
+version = "0.3.0"
 
 [workspace.dependencies]
 async-openai = { version = "0.41.1", default-features = false, features = ["chat-completion", "middleware", "rustls"] }
+async-trait = "0.1"
 base64 = "0.22"
 bytes = { version = "1", features = ["serde"] }
 croner = { version = "4.0.3", default-features = false, features = ["jiff"] }
@@ -79,6 +80,7 @@ runtime-tracing = ["dep:fastrace", "fastrace/enable"]
 
 [dependencies]
 async-openai = { workspace = true }
+async-trait = { workspace = true }
 bytes = { workspace = true }
 jiff = { workspace = true }
 cookie_store = { workspace = true }

@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::middleware::{BoxFuture, Middleware, Next, Spec};
+use crate::middleware::{Error, Middleware, Next, Spec};
 use crate::net::Request;
 
 use super::{Config, invalid};
@@ -33,38 +34,29 @@ impl Default for Memory {
     }
 }
 
+#[async_trait]
 impl Middleware for Memory {
     fn order(&self, _hook: &str) -> i32 {
         200
     }
 
-    fn before_download<'a>(
-        &'a self,
-        request: Request,
-        spec: &'a Spec,
-    ) -> BoxFuture<'a, Next<Request>> {
-        Box::pin(async move {
-            let config = Config::from_spec(spec)?;
-            let slot = self.group(&config.group(&request)?, config.interval())?;
-            let mut next = slot.next.lock().await;
-            let now = Instant::now();
-            if *next > now {
-                tokio::time::sleep(*next - now).await;
-            }
-            *next = Instant::now()
-                .checked_add(slot.interval)
-                .ok_or_else(|| invalid("qps exceeds the runtime clock range"))?;
-            Ok(Next::Continue(request))
-        })
+    async fn before_download(&self, request: Request, spec: &Spec) -> Result<Next<Request>, Error> {
+        let config = Config::from_spec(spec)?;
+        let slot = self.group(&config.group(&request)?, config.interval())?;
+        let mut next = slot.next.lock().await;
+        let now = Instant::now();
+        if *next > now {
+            tokio::time::sleep(*next - now).await;
+        }
+        *next = Instant::now()
+            .checked_add(slot.interval)
+            .ok_or_else(|| invalid("qps exceeds the runtime clock range"))?;
+        Ok(Next::Continue(request))
     }
 }
 
 impl Memory {
-    fn group(
-        &self,
-        group: &str,
-        interval: Duration,
-    ) -> Result<Arc<Slot>, crate::middleware::Error> {
+    fn group(&self, group: &str, interval: Duration) -> Result<Arc<Slot>, Error> {
         let now = Instant::now();
         let mut state = self.state();
         state.cleanup(now);
