@@ -198,9 +198,10 @@ DSL 生成 Browser Request 后，默认 Memory Scheduler 不会领取，Request 
 - 只有外部健康检查先把 Worker 标记为 offline，之后才能调用 `recover_worker(worker_id)`。
 - 回收条件是 `state = processing` 且 `leased_by = worker_id`，不检查 lease_time。
 - 回收会清空 `leased_by`、重置 `lease_time` 并重新入队；下一次 claim 递增 version。
-- 无论是否完成 ack，离线 Worker 回收都不消耗 Request 的 retry_count；回收后统一重置为 0，
-  因为这是执行环境故障，不是 Request 业务重试。已 ack 的 Request 仍记录 failed_workers，
-  用于排除原 Worker；未 ack 的 Request 不新增失败 Worker记录。
+- 无论是否完成 ack，离线 Worker 回收都不消耗 Request 的 requeue_count；回收后统一重置为 0，
+  因为这是执行环境故障，不是 Request 业务重试。已 ack 的 Request 排除原 Worker，
+  未 ack 的不新增失败记录。MySQL 和 PostgreSQL 在原 namespace 内回收，依据
+  `completions.state = 3` 还原 `Request.failed_workers`，不单独维护排除表。
 - 旧 Worker 的 Ack 仍须通过 `leased_by + version` 校验，回收后的旧 Ack 必须失败。
 - Worker offline 状态检测与 Request 回收是两个独立动作。
 - Memory 是进程内存储，不维护可供外部恢复的 Worker 状态；进程退出后由进程状态丢失语义处理，不提供租约超时回收。
@@ -818,6 +819,48 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - [x] 43. Browser 文件混合会话管理、导航、登录、Cookie 和响应。随 29 至 31 按职责拆分。
 - [x] 44. MySQL、PostgreSQL、Redis 共享 Worker 配置、模式及心跳校验。两套 SQL 共享注册标识生成，
   保留各自方言、事务和锁。涉及回收策略的变更等 28 确认。
+
+## 使用者视角复查
+
+本轮 10 项均已完成。
+
+### P1
+
+- [x] 45. 混合队列：默认 Rules Worker 领取 Code Trace 的 index 后没有解析就记为 done。
+  已阻止静默成功，保留自定义 Spider 的 index。真实 Redis 混合队列复测：
+  重新入队上限为 0 时，误领后在解析阶段失败，state=3、index.done=0。
+  按解析能力分别配置 Load 队列和 Scheduler namespace。MySQL、PostgreSQL 只在 requests、
+  queues 上区分 namespace，Worker、Trace、Request ID 仍全库唯一。失败排除直接查 completions，
+  已验证跨队列领取、结算、重试、离线回收以及旧库迁移。
+- [x] 46. Item 去重：同一 code 的空标题先被拒，修正后仍被过滤。复用 39 的批内去重，
+  校验跳过、Store 失败不占指纹，成功提交后再记录；Memory 与 RedisBloom 一致。
+- [x] 47. Worker 上限：同 ID 从 2 改成 5 重启，首次心跳前后 Redis 是 5→2，
+  MySQL 和 PostgreSQL 是 2→5。首次注册取配置，已有记录优先，注册与心跳的生效值应相同。
+  修复后实测 Redis Stack 7.4、MySQL 9.7.1 和 PostgreSQL 17 均为 2→2。
+
+### P2
+
+- [x] 48. Rules 的 item.each 在列表末页仅有一条匹配时要求数组。空结果跳过，单条一次，
+  多条逐条处理，不改变普通字段的类型，不要求 default: []。
+- [x] 49. Worker 示例与能力：默认只注册 item，示例的 fn: save 需要自定义 Spider。
+  Worker 已支持 with_ai。用 submit 向 Redis 提交两次，常驻 Worker 实际抓到两条
+  Example Domain 并写入 JSONL；未注册的 save 在校验日志中带 task_id、trace_id 和 phase。
+- [x] 50. with_rules 和 with_load 同时配置会静默忽略静态规则。两个调用顺序都应在启动时
+  明确报错，不能先消费队列。
+- [x] 51. 混合 Downloader 只能接收内存 Cookie Store 的 Browser。验证注入 Redis Cookie Store
+  后仍可按模式分发 HTTP 和 Browser，不改变 Download 接口。
+
+### P3
+
+- [x] 52. Request 链式配置统一为 `with_*`，补充 `with_timeout(ms)`，过程宏支持
+  `with_node(Self::detail)`。中间件 `with_retry` 只控制阶段重试；`with_requeue_limit`
+  控制失败后重新入队的上限。DSL 只配置 `requeue_limit`，实际次数由调度器维护。
+  Request、Snapshot、Memory、Redis、MySQL、PostgreSQL 统一使用 `requeue_count` 和
+  `requeue_limit`。修复 Redis 恢复失败少一次入队的问题，验证旧版快照在两种 SQL
+  后端迁移后可正常领取。
+- [x] 53. Rules 复用 Engine 的配置、执行器和运行时装配。Worker 继续通过同一个 Engine 注入能力。
+- [x] 54. 使用手册：Redis Store 用 RPUSH，FIFO 消费应为 BLPOP；补充持久调度的任务来源、
+  Worker 示例的运行依赖以及各自职责。
 
 ## 外部验收测试
 

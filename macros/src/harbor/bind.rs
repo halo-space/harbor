@@ -226,7 +226,7 @@ struct Rewrite<'a> {
 impl VisitMut for Rewrite<'_> {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         if let Expr::MethodCall(call) = expr
-            && call.method == "node"
+            && call.method == "with_node"
             && call.args.len() == 1
             && let Some(argument) = call.args.first()
             && let Some(name) = self_path(argument)

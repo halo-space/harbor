@@ -144,10 +144,11 @@ async fn replaying_one_registration_uses_the_same_token_without_extra_worker_fie
         .arg(5)
         .arg(30_000)
         .arg("open-attempt-1")
-        .invoke_async::<(i64, String, String)>(&mut connection)
+        .invoke_async::<(i64, String, String, usize)>(&mut connection)
         .await
         .unwrap();
     assert_eq!(first.0, 200);
+    assert_eq!(first.3, 5);
     let created_time = redis::cmd("HGET")
         .arg(&worker_key)
         .arg("created_time")
@@ -175,11 +176,12 @@ async fn replaying_one_registration_uses_the_same_token_without_extra_worker_fie
         .arg(5)
         .arg(30_000)
         .arg("open-attempt-1")
-        .invoke_async::<(i64, String, String)>(&mut connection)
+        .invoke_async::<(i64, String, String, usize)>(&mut connection)
         .await
         .unwrap();
     assert_eq!(replay.0, 200);
     assert_eq!(replay.2, first.2);
+    assert_eq!(replay.3, first.3);
     let worker = redis::cmd("HGETALL")
         .arg(&worker_key)
         .query_async::<HashMap<String, String>>(&mut connection)
@@ -201,7 +203,7 @@ async fn replaying_one_registration_uses_the_same_token_without_extra_worker_fie
         .arg(5)
         .arg(30_000)
         .arg("open-attempt-2")
-        .invoke_async::<(i64, String, String)>(&mut connection)
+        .invoke_async::<(i64, String, String, usize)>(&mut connection)
         .await
         .unwrap();
     assert_eq!(conflict.0, 100);

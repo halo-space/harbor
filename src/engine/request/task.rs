@@ -562,6 +562,6 @@ mod tests {
 
         let reclaimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
         assert_eq!(reclaimed.id, request_id);
-        assert_eq!(reclaimed.retry_count, 0);
+        assert_eq!(reclaimed.requeue_count, 0);
     }
 }

@@ -275,10 +275,10 @@ mod tests {
     fn capability_filter_preserves_incompatible_snapshots_and_order() {
         let mut queue = Queue::default();
         let mut browser_first =
-            request("https://example.com/browser-first").mode(net::Mode::Browser);
+            request("https://example.com/browser-first").with_mode(net::Mode::Browser);
         browser_first.priority = 10;
         let mut browser_second =
-            request("https://example.com/browser-second").mode(net::Mode::Browser);
+            request("https://example.com/browser-second").with_mode(net::Mode::Browser);
         browser_second.priority = 10;
         let mut http = request("https://example.com/http");
         http.priority = 1;
@@ -303,8 +303,8 @@ mod tests {
     fn claim_returns_multiple_eligible_requests_behind_incompatible_work() {
         let mut queue = Queue::default();
         for index in 0..4 {
-            let mut browser =
-                request(format!("https://example.com/browser/{index}")).mode(net::Mode::Browser);
+            let mut browser = request(format!("https://example.com/browser/{index}"))
+                .with_mode(net::Mode::Browser);
             browser.priority = 10;
             queue.push(snapshot(browser).unwrap(), 1);
         }
@@ -337,9 +337,10 @@ mod tests {
         let mut http_first = request("https://example.com/http-first");
         http_first.priority = 10;
         let mut browser_second =
-            request("https://example.com/browser-second").mode(net::Mode::Browser);
+            request("https://example.com/browser-second").with_mode(net::Mode::Browser);
         browser_second.priority = 10;
-        let mut browser_high = request("https://example.com/browser-high").mode(net::Mode::Browser);
+        let mut browser_high =
+            request("https://example.com/browser-high").with_mode(net::Mode::Browser);
         browser_high.priority = 20;
         for request in [http_first, browser_second, browser_high] {
             queue.push(snapshot(request).unwrap(), 1);
@@ -363,7 +364,7 @@ mod tests {
     #[test]
     fn delayed_incompatible_request_remains_unchanged() {
         let mut queue = Queue::default();
-        let mut browser = request("https://example.com/browser").mode(net::Mode::Browser);
+        let mut browser = request("https://example.com/browser").with_mode(net::Mode::Browser);
         browser.next_time = 20;
         queue.push(snapshot(browser).unwrap(), 10);
 

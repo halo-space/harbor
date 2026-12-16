@@ -35,7 +35,7 @@ cargo run -p examples --bin rules
 
 示例中还包含一个真实基金数据流程：`examples/rules-eastmoney-funds-daily.yaml` 抓取带分页的
 基金排行以及每日详情，`examples/rules-eastmoney-funds-history.yaml` 用于首次执行的历史净值抓取。
-每天一次或只执行一次由外部 Scheduler/Cron 服务创建 Task，Rules DSL 只描述 Request 图。
+每天一次或只执行一次由业务任务生产者或 Cron 服务创建 Task，Rules DSL 只描述 Request 图。
 
 Worker 示例位于 [examples/src/bin/worker.rs](examples/src/bin/worker.rs)。它使用 Redis Scheduler
 和 Redis Load，启动后常驻等待任务配置：
@@ -44,6 +44,9 @@ Worker 示例位于 [examples/src/bin/worker.rs](examples/src/bin/worker.rs)。�
 HARBOR_REDIS_URL=redis://127.0.0.1:6379 \
 HARBOR_WORKER_ID=worker-01 \
 cargo run -p examples --bin worker
+
+# 另开终端，向同一 Redis 实例提交一次任务配置。
+HARBOR_REDIS_URL=redis://127.0.0.1:6379 cargo run -p examples --bin submit
 ```
 
 Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `harbor:task-config`。Worker
@@ -73,9 +76,9 @@ engine.start().await?;
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.3.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
-worker = { package = "halo-harbor-worker", version = "0.4.0" }
+halo = { package = "halo-harbor", version = "0.4.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
+worker = { package = "halo-harbor-worker", version = "0.5.0" }
 ```
 
 分别从两个 crate 根使用核心和 contrib API：
@@ -137,5 +140,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 其中 Browser 测试需要 `WEBDRIVER_URL`，X 账号接口测试需要 `X_USERNAME` 和 `X_BEARER_TOKEN`。外部测试失败只表示对应真实服务或运行环境未通过验收，不代表默认确定性测试失败。
 
-当前已发布版本为：`halo-harbor 0.3.0`、`halo-harbor-contrib 0.6.0`、
-`halo-harbor-macros 0.1.11`、`halo-harbor-worker 0.4.0`。项目使用 MIT License。
+当前已发布版本为：`halo-harbor 0.4.0`、`halo-harbor-contrib 0.7.0`、
+`halo-harbor-macros 0.2.0`、`halo-harbor-worker 0.5.0`。项目使用 MIT License。

@@ -401,12 +401,12 @@ impl DedupSpider {
         let first = response
             .follow("/detail")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-            .node(Self::detail)
+            .with_node(Self::detail)
             .with_dedup(["$request.url"], Some(60_000));
         let second = response
             .follow("/detail")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-            .node(Self::detail)
+            .with_node(Self::detail)
             .with_dedup(["$request.url"], Some(60_000));
         self.tx.request(vec![first, second]).await
     }
@@ -472,7 +472,7 @@ impl ParseRetrySpider {
         let request = response
             .follow("/detail")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-            .node(Self::detail);
+            .with_node(Self::detail);
         self.tx.request(vec![request]).await?;
         if attempt < 3 {
             return Err(halo::harbor::Error::Message("temporary parse".to_string()));
@@ -486,20 +486,20 @@ impl ParseRetrySpider {
 }
 
 #[macros::harbor]
-struct QueueRetrySpider {
+struct RequeueSpider {
     attempts: Arc<AtomicUsize>,
 }
 
 #[macros::harbor]
-impl QueueRetrySpider {
+impl RequeueSpider {
     fn name(&self) -> &str {
-        "queue_retry"
+        "requeue"
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let mut request = net::Request::follow("https://example.com")
-            .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
-        request.max_retry_count = 2;
+        let request = net::Request::follow("https://example.com")
+            .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
+            .with_requeue_limit(2);
         self.tx.request(vec![request]).await
     }
 
@@ -508,7 +508,7 @@ impl QueueRetrySpider {
         let request = response
             .follow("/detail")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-            .node(Self::detail);
+            .with_node(Self::detail);
         self.tx.request(vec![request]).await?;
         Err(halo::harbor::Error::Message("parse failed".to_string()))
     }
@@ -855,13 +855,13 @@ async fn parse_retry_reinvokes_handler_until_it_succeeds() {
 }
 
 #[tokio::test]
-async fn queue_retry_replays_the_same_child_request() {
+async fn requeue_replays_the_same_child_request() {
     let records = Arc::new(Mutex::new(Vec::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
     let mut engine = engine::Engine::new()
         .with_scheduler(RecordingScheduler::new(records))
         .with_downloader(StatusDownload { status: 200 })
-        .with_spider(QueueRetrySpider::new(attempts.clone()))
+        .with_spider(RequeueSpider::new(attempts.clone()))
         .build();
 
     engine.idle().await.unwrap();

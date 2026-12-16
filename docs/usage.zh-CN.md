@@ -23,19 +23,22 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.3.0" }
+halo = { package = "halo-harbor", version = "0.4.0" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.4.0" }
+worker = { package = "halo-harbor-worker", version = "0.5.0" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
-macros = { package = "halo-harbor-macros", version = "0.1.11" }
+macros = { package = "halo-harbor-macros", version = "0.2.0" }
 
 # 自定义 Load 的通道示例还用到了 sync。
 tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
+
+# Worker 示例在应用入口输出配置校验和初始化错误。
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 # Item 和 Rules 配置使用 Serde。
 serde = { version = "1", features = ["derive"] }
@@ -67,6 +70,8 @@ use worker::{Config, Engine};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 应用已有日志订阅器时不要重复初始化。
+    tracing_subscriber::fmt().init();
     let redis_url = env::var("HARBOR_REDIS_URL")
         .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
     let scheduler = Redis::new(redis_url.clone())?
@@ -89,6 +94,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `harbor:task-config`。Worker
 消费配置后创建 Trace 和初始 Request，再通过注入的 Scheduler 领取 Request。Worker 本身不创建
 任务。每个在线进程使用唯一的 Worker ID，使用 Ctrl-C 或 SIGTERM 停止。
+
+在工作区根目录运行，两个终端使用相同的 Redis 地址（默认 `redis://127.0.0.1:6379`）：
+
+```bash
+# 终端一：启动常驻 Worker。
+cargo run -p examples --bin worker
+
+# 终端二：每次提交产生一个新的 trace_id。
+cargo run -p examples --bin submit
+```
+
+[生产端](../examples/src/bin/submit.rs) 读取 [rules-worker.yaml](../examples/rules-worker.yaml)。
+成功后查看 `./data/items/output/example_page/*.jsonl`。初始化失败时按日志里的
+`task_id`、`trace_id` 和 `phase` 排查；修正后重新提交配置。
+
+默认 Rules Worker 省略 Item edge 的 `fn` 即调用 `item`。`fn: save` 需要通过
+`.with_spider(...)` 注入注册了 `save` 的 Spider，见 [报纸示例](../examples/src/bin/rules.rs)。
+AI 提取器使用 `worker::Engine::new(config).with_ai(openai)` 注入提供方。
+不同解析能力的 Worker 请使用独立的配置队列和 Request 队列，下载模式只区分 HTTP 和 Browser。
+静态 `.with_rules(rules)` 与动态 `.with_load(load)` 二选一，不能同时配置。
 
 使用内置 Memory 调度器时，通过 `Config::with_modes(...)` 选择下载模式。使用外部调度器时，
 只在调度器上配置 `.with_modes(...)`。动态加载的任务依次使用 DSL 的 `spider.topic`、
@@ -121,15 +146,23 @@ let engine = worker::Engine::new(worker::Config::default())
     .with_load(Queue(Mutex::new(receiver)));
 ```
 
+持久 Scheduler 首次注册使用调度器的 `.with_claim_limit(...)`（默认 5）。同 ID 重启时
+立即使用存储中的 `claim_limit`，运行中按心跳同步，实际领取还受空闲并发数限制。
+
 Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进程已离线。如果它仍有
-`processing` 请求，新进程注册会被拒绝，即使新进程支持的下载模式不同。通过另一个已打开的
+`processing` 请求，新进程注册会被拒绝，即使新进程支持的下载模式不同。通过同一 `namespace` 中另一个已打开的
 调度器执行 `scheduler.recover_worker("worker-01").await?`，回收完成后再启动同 ID 的进程。
 不必等其他 Worker 执行完这些请求。心跳超时或租约到期都不会自动回收请求。
 
-Request 队列级重试使用 `max_retry_count`。它表示失败后最多重新入队的次数：`0` 表示失败一次
-后直接结束，`1` 表示最多重新入队一次，因此最多执行两次。DSL 在起始 Request 或边的
-`request` 下配置同名字段；代码模式使用 `Request::with_max_retry_count(...)`。它和
-Middleware 的 `with_retry(...)` 是两套独立机制。
+同一条 Request 有两个独立的配置：
+
+- `with_retry(3, [1_000, 3_000])`：当前 Worker 上的阶段失败后最多再试 3 次，成功即停止。
+  退避时间单位为毫秒，数组用完后沿用最后一个值。不增加 `requeue_count`。
+- `with_requeue_limit(2)`：当前 Request 失败结算后，最多重新入队 2 次，已失败的 Worker
+  不能再领取它。上限为 `0..=128`，默认 0。首次领取不算重新入队。
+
+DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`。
+`requeue_count` 是调度器维护的实际次数，不是 DSL 配置项。
 
 ## 部署注意事项
 
@@ -157,8 +190,7 @@ Harbor 不会替应用启动 Redis、MySQL、PostgreSQL、Chrome 或 WebDriver�
   psql "$CRAWLER_POSTGRES_URL" -f contrib/sql/postgres/schema.sql
   ```
 
-  `open()` 只校验表结构，不会自动创建或迁移业务表。升级时应在部署流程中执行表结构变更，
-  先备份数据库，并为不同环境使用独立数据库或 namespace。
+  `open()` 只校验表结构，不自动建表。待领取或执行中的请求需要保留对应的 `completions` 记录。
 
 ### Docker 示例
 
@@ -301,8 +333,15 @@ use halo::harbor::net::Request;
 // 在当前页面解析详情链接。
 let detail_url = "https://example.com/detail/1";
 
-// Request::follow 要求绝对 URL。
-let request = Request::follow(detail_url)?;
+// Request::follow 要求绝对 URL。detail 是当前 Spider 已注册的处理函数。
+let request = Request::follow(detail_url)?
+    .with_node("detail")
+    .with_header("Accept", "text/html")?
+    .with_timeout(10_000) // 单次下载超时，单位毫秒。
+    .with_max_body_bytes(1024 * 1024)
+    .with_vals("source", "news")
+    .with_retry(3, [1_000, 3_000]) // 在当前 Worker 内重试。
+    .with_requeue_limit(2); // 失败结算后，最多再入队两次。
 
 // 批量提交下一跳 Request。
 self.tx.request(vec![request]).await?;
@@ -454,6 +493,8 @@ spider:
       download_mode: http
       timeout: 30000
       max_body_bytes: 8388608
+      # 失败后最多重新入队两次，不含首次执行。
+      requeue_limit: 2
       headers:
         Accept: application/json
         Content-Type: application/json
@@ -676,6 +717,7 @@ graph:
     - from: detail
       # item 表示生成最终 Item。
       kind: item
+      # 本例使用已注册的 save；默认 Rules Worker 删除此行。
       fn: save
       vals:
         title:
@@ -916,7 +958,7 @@ impl Middleware for Language {
         _spec: &Spec,
     ) -> Result<Next<Request>, Error> {
         // 只修改挂载了此钩子的请求。
-        let request = request.header("Accept-Language", "zh-CN")
+        let request = request.with_header("Accept-Language", "zh-CN")
             .map_err(|err| Error::Message(err.to_string()))?;
         Ok(Next::Continue(request))
     }
@@ -1032,8 +1074,11 @@ graph:
 通过全部中间件的相同请求。`Scheduler::push` 成功后才写入指纹；请求被跳过或入队失败时
 不写，后续仍可提交相同 URL。DSL 的初始请求由 `Scheduler::init` 创建，不经过这一步。
 
-多个 Worker 同时查到未命中时，可能重复入队。入队成功后写指纹失败只记录警告，不重新
-提交已经入队的请求。RedisBloom 仍有误判概率。Item 去重仍在 `before_item` 执行。
+Item 在 `before_item` 查询指纹，同批只保留首条通过所有中间件的记录。
+`Store::submit` 成功后才写入指纹。校验跳过、提交失败时不记指纹，修正后仍可提交。
+
+并发批次可能同时通过去重。入队或存储成功后写指纹失败只记录警告，不重复提交。
+RedisBloom 仍有误判概率。
 
 ## 12. HTTP 和 Browser
 
@@ -1092,11 +1137,12 @@ use halo::harbor::downloader::browser::Browser;
 use halo::harbor::net::Mode;
 use halo_harbor_contrib::browser::RedisCookieStore;
 
-// 此 Worker 只领取浏览器请求，按登录标识和站点复用 Cookie。
+// 允许两种下载模式，只有 Browser 按登录标识和站点复用 Cookie。
 let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
 let browser = Browser::new().with_cookie_store(store);
-let config = worker::Config::default().with_modes([Mode::Browser]);
-let engine = worker::Engine::new(config).with_downloader(browser);
+let downloader = halo::harbor::downloader::Downloader::new().with_browser(browser);
+let config = worker::Config::default().with_modes([Mode::Http, Mode::Browser]);
+let engine = worker::Engine::new(config).with_downloader(downloader);
 ```
 
 自定义 `CookieStore` 时直接实现 `async fn load` 和 `async fn save`，不加
@@ -1149,8 +1195,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Redis Store 会根据 `Payload.vals["topic"]` 写入 `<namespace>:<topic>`，业务消费者通过 Redis 的 `BRPOP`
-等命令读取；Request 调度仍由 Scheduler 负责。`spider.topic`、Engine 的 `.with_topic(...)` 和代码模式
+Redis Store 会根据 `Payload.vals["topic"]` 写入 `<namespace>:<topic>`，生产端使用 `RPUSH`，
+业务端使用 `BLPOP` 按先进先出顺序读取；Request 调度仍由 Scheduler 负责。`spider.topic`、Engine 的 `.with_topic(...)` 和代码模式
 的 `Spider::name()` 按优先级决定最终 topic。
 
 ## 14. 选择 Scheduler
@@ -1164,13 +1210,15 @@ let engine = halo::harbor::engine::Engine::new()
     .build();
 ```
 
-Redis 和 MySQL Scheduler 通过替换 Scheduler 装配；Spider、Rules 和 Item 配置不需要改变。
+Redis、MySQL 和 PostgreSQL Scheduler 在代码模式下只消费已初始化的 Request，不会自动
+调用 `start_urls`。下面的消费者在队列为空时会等待。使用 Rules 任务时，参照上面的
+Worker 服务示例注入 `Load`，或通过静态 `.with_rules(rules)` 初始化任务。
 
 ```rust
 use halo_harbor_contrib::scheduler::redis::Redis;
 use halo::harbor::{engine, net};
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 创建 Redis Scheduler。
     let scheduler = Redis::new("redis://127.0.0.1:6379")?
@@ -1191,11 +1239,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+MySQL 和 PostgreSQL 可以在同一数据库内按解析能力分队列。以下两种调度器二选一：
+
+```rust
+use halo_harbor_contrib::scheduler::{mysql::MySql, postgres::Postgres};
+
+// 同一组任务的生产和消费使用相同的 namespace，每个进程使用独立的 Worker ID。
+let mysql = MySql::new(mysql_url)?
+    .with_namespace("rules")?
+    .with_worker_id("rules-01")?;
+let postgres = Postgres::new(postgres_url)?
+    .with_namespace("rules")?
+    .with_worker_id("rules-02")?;
+```
+
+- `namespace` 默认值为 `crawler`，不能全为空白、包含控制字符或超过 128 字节。
+  首次启动前设置，可用 `scheduler.namespace()` 查看。
+- 例如 Rules 组用配置队列 `harbor:tasks:rules` 和请求队列 `rules`，自定义解析组用
+  `harbor:tasks:news` 和 `news`。配置队列由 `Load` 单独指定，Item 的 `topic` 不变。
+- SQL 只有 `requests` 和 `queues` 按队列区分。Worker、Trace、Request 的 ID 各自在全库唯一。
+  重试、释放和离线回收保留原队列。换队列不能绕过同 ID Worker 上线前的回收检查。
+- SQL 根据 `completions.state = 3` 排除已经失败过的 Worker。未确认就离线不会增加失败记录；
+  已确认后离线回收，会记录本次失败并交给其他 Worker。
+
 ## 15. 常见配置问题
 
 - `spider.start[*].node` 必须存在于 `graph.nodes`。
 - Request edge 必须配置 `request.node` 和 `request.url`。
-- Item edge 不能配置 `request`。
+- Item edge 不能配置 `request`。使用 `each: $fields.rows` 时，空结果跳过、单条执行一次、数组逐条执行。
+  例如 CSS 提取的元素可用 `$item.text` 读取当前行文本，不必为单条结果指定 `default: []`。
 - 媒体字段必须在 `item.schema.fields` 中声明为 `type: array`。
 - `headers.Cookie` 不允许配置，Cookie 使用 `cookies`。
 - `when` 使用结构化条件，不使用字符串表达式。

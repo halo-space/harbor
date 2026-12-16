@@ -65,7 +65,7 @@ async fn lease_expiry_does_not_reclaim_an_online_request() {
     .unwrap();
     let scheduler = memory_with_lease(policy);
     let mut request = request("https://example.com");
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

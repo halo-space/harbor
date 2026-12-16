@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 
 use harbor::Item;
-use harbor::middleware::dedup::{Config, Ttl};
+use harbor::middleware::dedup::{Config, Fingerprint, Ttl};
 use harbor::middleware::{Error, Middleware, Next, Spec};
 use harbor::net::Request;
 
@@ -51,11 +51,11 @@ impl Redis {
         })
     }
 
-    async fn contains_or_insert(
+    async fn insert(
         mut connection: redis::aio::ConnectionManager,
         options: Options,
-        fingerprint: &harbor::middleware::dedup::Fingerprint,
-    ) -> Result<bool, Error> {
+        fingerprint: &Fingerprint,
+    ) -> Result<(), Error> {
         let inserted = redis::cmd("BF.INSERT")
             .arg(key(fingerprint.task_id(), fingerprint.node()))
             .arg("ERROR")
@@ -68,7 +68,7 @@ impl Redis {
             .await
             .map_err(redis_error)?;
         match inserted.as_slice() {
-            [inserted] => Ok(!inserted),
+            [_] => Ok(()),
             values => Err(message(format!(
                 "Redis Bloom returned {} results for one fingerprint",
                 values.len()
@@ -92,18 +92,36 @@ impl Middleware for Redis {
             return Ok(Next::Continue(request));
         }
         let config = Config::from_spec(spec)?;
-        match config.ttl() {
-            Ttl::Disabled => return Ok(Next::Continue(request)),
-            Ttl::Finite(_) => {
-                return Err(invalid(
-                    "Redis Bloom does not support finite fingerprint ttl; use -1 for permanent",
-                ));
-            }
-            Ttl::Permanent => {}
+        let fingerprint = config.fingerprint(&request)?;
+        self.check(request, fingerprint, config.ttl()).await
+    }
+
+    async fn before_item(
+        &self,
+        item: Box<dyn Item>,
+        spec: &Spec,
+    ) -> Result<Next<Box<dyn Item>>, Error> {
+        let config = Config::from_spec(spec)?;
+        let fingerprint = config.fingerprint_item(item.as_ref())?;
+        self.check(item, fingerprint, config.ttl()).await
+    }
+}
+
+impl Redis {
+    async fn check<T>(
+        &self,
+        value: T,
+        fingerprint: Option<Fingerprint>,
+        ttl: Ttl,
+    ) -> Result<Next<T>, Error> {
+        let Some(fingerprint) = fingerprint else {
+            return Ok(Next::Continue(value));
+        };
+        if matches!(ttl, Ttl::Finite(_)) {
+            return Err(invalid(
+                "Redis Bloom does not support finite fingerprint ttl; use -1 for permanent",
+            ));
         }
-        let fingerprint = config
-            .fingerprint(&request)?
-            .expect("permanent Dedup configuration always produces a fingerprint");
         let mut connection = self.connection.manager().await.map_err(redis_error)?;
         let exists = self
             .contains
@@ -115,40 +133,12 @@ impl Middleware for Redis {
         let options = self.options;
         if exists
             || !harbor::middleware::dedup::defer(fingerprint.clone(), async move {
-                Self::contains_or_insert(connection, options, &fingerprint)
-                    .await
-                    .map(|_| ())
+                Self::insert(connection, options, &fingerprint).await
             })
         {
             Ok(Next::Skip)
         } else {
-            Ok(Next::Continue(request))
-        }
-    }
-
-    async fn before_item(
-        &self,
-        item: Box<dyn Item>,
-        spec: &Spec,
-    ) -> Result<Next<Box<dyn Item>>, Error> {
-        let config = Config::from_spec(spec)?;
-        match config.ttl() {
-            Ttl::Disabled => return Ok(Next::Continue(item)),
-            Ttl::Finite(_) => {
-                return Err(invalid(
-                    "Redis Bloom does not support finite Item Dedup ttl; use -1 for permanent",
-                ));
-            }
-            Ttl::Permanent => {}
-        }
-        let fingerprint = config
-            .fingerprint_item(item.as_ref())?
-            .expect("permanent Dedup configuration always produces an Item fingerprint");
-        let connection = self.connection.manager().await.map_err(redis_error)?;
-        if Self::contains_or_insert(connection, self.options, &fingerprint).await? {
-            Ok(Next::Skip)
-        } else {
-            Ok(Next::Continue(item))
+            Ok(Next::Continue(value))
         }
     }
 }

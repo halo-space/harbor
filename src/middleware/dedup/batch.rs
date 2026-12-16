@@ -5,7 +5,6 @@ use indexmap::IndexMap;
 
 use super::Fingerprint;
 use crate::middleware::{Error, registry::Output};
-use crate::net::Request;
 
 type Writes = IndexMap<Fingerprint, BoxFuture<'static, Result<(), Error>>>;
 
@@ -13,7 +12,7 @@ tokio::task_local! {
     static WRITES: RefCell<Writes>;
 }
 
-/// Stage a fingerprint for the current Scheduler push. A direct middleware call
+/// Stage a fingerprint for the current Scheduler push or Item submission. A direct middleware call
 /// outside the Engine is read-only. Returns false for a duplicate in this batch.
 pub fn defer(
     fingerprint: Fingerprint,
@@ -37,16 +36,16 @@ pub fn defer(
 pub(crate) struct Batch(Writes);
 
 impl Batch {
-    pub(crate) async fn check(
+    pub(crate) async fn check<T>(
         &mut self,
-        run: impl Future<Output = Result<Output<Request>, Error>>,
-    ) -> Result<Output<Request>, Error> {
+        run: impl Future<Output = Result<Output<T>, Error>>,
+    ) -> Result<Output<T>, Error> {
         let start = self.0.len();
         WRITES
             .scope(RefCell::new(std::mem::take(&mut self.0)), async {
                 let result = run.await;
                 self.0 = WRITES.with(RefCell::take);
-                // A later middleware may skip this Request after one or more Dedup rules.
+                // A later middleware may skip this value after one or more Dedup rules.
                 if !matches!(result, Ok(Output::Continue(_))) {
                     self.0.truncate(start);
                 }
@@ -59,7 +58,7 @@ impl Batch {
         for (fingerprint, write) in self.0 {
             if let Err(error) = write.await {
                 tracing::warn!(task_id = fingerprint.task_id(), node = fingerprint.node(), %error,
-                    "request queued but dedup fingerprint write failed");
+                    "batch accepted but dedup fingerprint write failed");
             }
         }
     }

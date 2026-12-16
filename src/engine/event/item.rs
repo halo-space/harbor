@@ -16,6 +16,7 @@ where
         stats.total("items", items.len());
     }
 
+    let mut dedup = middleware::dedup::Batch::default();
     let ready = crate::trace::operation(
         "middleware.before_item",
         None,
@@ -33,8 +34,8 @@ where
                         },
                     );
                 }
-                let item = match registry
-                    .before_item(item, context.and_then(Context::attachment))
+                let item = match dedup
+                    .check(registry.before_item(item, context.and_then(Context::attachment)))
                     .await
                     .map_err(crate::Error::Middleware)?
                 {
@@ -108,6 +109,7 @@ where
         }
     }
 
+    dedup.commit().await;
     if let Some(stats) = context.and_then(Context::stats) {
         stats.done("items", payload.items.len());
     }
@@ -142,4 +144,66 @@ fn retry_policy(
         }
     }
     Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{Item, Store};
+    use crate::middleware::Spec;
+    use serde_json::json;
+
+    fn article(title: &str) -> Box<dyn Item> {
+        let mut article = item::Map::new(item::Values::from([
+            ("code".into(), json!(42)),
+            ("title".into(), json!(title)),
+        ]));
+        *article.id_mut() = uuid::Uuid::now_v7().to_string();
+        article.middlewares_mut().extend([
+            Spec::new("dedup")
+                .hook("before_item")
+                .args(json!({"key": ["$item.code"]})),
+            Spec::new("validate")
+                .hook("before_item")
+                .args(json!({"required": ["title"]})),
+        ]);
+        Box::new(article)
+    }
+
+    #[tokio::test]
+    async fn item_dedup_only_commits_stored_items() {
+        let dir = std::env::temp_dir().join(format!("harbor-{}", uuid::Uuid::now_v7()));
+        let store = Arc::new(item::Jsonl::with_dir(&dir));
+        let registry = Arc::new(middleware::Registry::new());
+        let context = Context::trace("task", "trace");
+        let submit = |items| handle(items, Some(&context), store.clone(), registry.clone());
+        // A closed Store rejects the whole batch without committing its fingerprints.
+        let error = submit(vec![article("rejected")]).await.unwrap_err();
+        assert!(error.to_string().contains("not open"), "{error}");
+        store.open().await.unwrap();
+        submit(vec![
+            article(""),
+            article("corrected"),
+            article("duplicate"),
+        ])
+        .await
+        .unwrap();
+        submit(vec![article("later")]).await.unwrap();
+        store.close().await.unwrap();
+        let output = dir
+            .join("data/items/output")
+            .join(crate::utils::path::segment("task"));
+        let mut rows = Vec::new();
+        for path in std::fs::read_dir(output).unwrap() {
+            let contents = std::fs::read_to_string(path.unwrap().path()).unwrap();
+            rows.extend(
+                contents
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()),
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["data"]["title"], "corrected");
+    }
 }

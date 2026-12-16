@@ -6,27 +6,24 @@ use super::{
     settlement::succeed,
 };
 
-pub(super) async fn request_retry_limit_is_enforced<S>(scheduler: S)
+pub(super) async fn request_requeue_limit_is_enforced<S>(scheduler: S)
 where
     S: Scheduler + harbor::scheduler::Init,
 {
     open_run(&scheduler).await;
 
     let mut accepted = request("retry-limit", "https://example.com/retry-limit");
-    accepted.max_retry_count = harbor::net::request::MAX_RETRY_COUNT;
+    accepted.requeue_limit = harbor::net::request::MAX_REQUEUES;
     scheduler
         .push(payload::Payload::new().requests(vec![accepted]))
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    assert_eq!(
-        claimed.max_retry_count,
-        harbor::net::request::MAX_RETRY_COUNT
-    );
+    assert_eq!(claimed.requeue_limit, harbor::net::request::MAX_REQUEUES);
     succeed(&scheduler, &claimed).await;
 
     let mut rejected = request("retry-overflow", "https://example.com/retry-overflow");
-    rejected.max_retry_count = harbor::net::request::MAX_RETRY_COUNT + 1;
+    rejected.requeue_limit = harbor::net::request::MAX_REQUEUES + 1;
     assert!(
         scheduler
             .push(payload::Payload::new().requests(vec![rejected]))

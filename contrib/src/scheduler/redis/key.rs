@@ -1,7 +1,5 @@
 use base64::Engine as _;
 
-const MAX_NAMESPACE_LEN: usize = 128;
-
 #[derive(Clone, Debug)]
 pub(super) struct Keys {
     namespace: String,
@@ -9,23 +7,9 @@ pub(super) struct Keys {
 
 impl Keys {
     pub(super) fn new(namespace: impl Into<String>) -> Result<Self, harbor::scheduler::Error> {
-        let namespace = namespace.into();
-        if namespace.trim().is_empty() {
-            return Err(harbor::scheduler::Error::Message(
-                "Redis namespace must not be empty".to_string(),
-            ));
-        }
-        if namespace.len() > MAX_NAMESPACE_LEN {
-            return Err(harbor::scheduler::Error::Message(format!(
-                "Redis namespace must not exceed {MAX_NAMESPACE_LEN} bytes"
-            )));
-        }
-        if namespace.chars().any(char::is_control) {
-            return Err(harbor::scheduler::Error::Message(
-                "Redis namespace must not contain control characters".to_string(),
-            ));
-        }
-        Ok(Self { namespace })
+        Ok(Self {
+            namespace: crate::scheduler::namespace(namespace)?,
+        })
     }
 
     pub(super) fn namespace(&self) -> &str {
@@ -95,6 +79,6 @@ mod tests {
     fn namespace_validation_rejects_ambiguous_values() {
         assert!(Keys::new(" ").is_err());
         assert!(Keys::new("x\n").is_err());
-        assert!(Keys::new("x".repeat(MAX_NAMESPACE_LEN + 1)).is_err());
+        assert!(Keys::new("x".repeat(crate::scheduler::MAX_NAMESPACE_LEN + 1)).is_err());
     }
 }

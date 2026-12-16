@@ -101,7 +101,8 @@ impl MySql {
         }
 
         for request in &requests {
-            Self::insert_initial_request(&mut transaction, request).await?;
+            self.insert_initial_request(&mut transaction, request)
+                .await?;
         }
         transaction.commit().await.map_err(sql_error)
     }

@@ -4,7 +4,7 @@
 
 `Harbor` is a Rust crawler runtime. Its default single-process topology uses the in-memory
 Scheduler, HTTP downloader, middleware hooks, async Spider handlers, CSS healing, explicit AI
-selectors, and local JSONL item output. `halo-harbor-contrib` provides Redis/MySQL Schedulers and distributed
+selectors, and local JSONL item output. `halo-harbor-contrib` provides Redis, MySQL and PostgreSQL Schedulers and distributed
 middleware while preserving the same Engine contract. The runtime includes Task and Trace initialization,
 capability-aware Scheduler claims, and deterministic response charset decoding.
 
@@ -15,10 +15,12 @@ For an external application, use the published crate roots directly:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.3.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
-worker = { package = "halo-harbor-worker", version = "0.4.0" }
-macros = { package = "halo-harbor-macros", version = "0.1.11" }
+halo = { package = "halo-harbor", version = "0.4.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
+worker = { package = "halo-harbor-worker", version = "0.5.0" }
+macros = { package = "halo-harbor-macros", version = "0.2.0" }
+# Log Worker validation and initialization errors in the application.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 # The custom Load example uses Tokio channels.
 tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
 ```
@@ -34,7 +36,7 @@ futures `Send`; do not use `?Send`.
 ## Quick Start
 
 The complete code-mode example is in [examples/src/bin/basic.rs](../examples/src/bin/basic.rs). It
-defines a Spider with the `#[spider]` macro, extracts an Item, and runs an Engine:
+defines a Spider with the `#[macros::harbor]` macro, extracts an Item, and runs an Engine:
 
 ```bash
 cargo run -p examples --bin basic
@@ -67,6 +69,8 @@ use worker::{Config, Engine};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Skip this if the application already installed a subscriber.
+    tracing_subscriber::fmt().init();
     let redis_url = env::var("HARBOR_REDIS_URL")
         .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
     let scheduler = Redis::new(redis_url.clone())?
@@ -90,6 +94,26 @@ The Cron or task producer writes validated `load::Message` values to the
 `harbor:task-config` Redis list. The Worker consumes a configuration, creates its Trace and initial
 Requests, and then claims Requests through the injected Scheduler. It does not create tasks itself.
 Use a unique Worker ID for every online process. Stop it with Ctrl-C or SIGTERM.
+
+Run these commands in separate terminals from the workspace root using the same Redis instance:
+
+```bash
+# Terminal 1: leave the Worker running.
+cargo run -p examples --bin worker
+
+# Terminal 2: submit one configuration with a fresh trace ID.
+cargo run -p examples --bin submit
+```
+
+The [producer](../examples/src/bin/submit.rs) loads [rules-worker.yaml](../examples/rules-worker.yaml).
+Check `./data/items/output/example_page/*.jsonl`. On initialization failure, inspect the logged
+`task_id`, `trace_id` and `phase`, correct the configuration and submit again.
+
+Omit `fn` on an Item edge to use the built-in `item` handler. For `fn: save`, inject a Spider
+that registers `save` using `.with_spider(...)`, as in the [newspaper example](../examples/src/bin/rules.rs).
+For AI extractors use `worker::Engine::new(config).with_ai(openai)`. Use separate configuration and
+Request queues for Workers with different parsing capabilities. Download modes only select HTTP or
+Browser. Choose either static `.with_rules(rules)` or dynamic `.with_load(load)`, never both.
 
 Use `Config::with_modes(...)` for the built-in Memory scheduler. For an injected scheduler, set
 `.with_modes(...)` on the scheduler itself. Loaded tasks use the first configured Store topic in
@@ -144,6 +168,27 @@ initial Requests, and passes both directly to atomic `Scheduler::init`. Initiali
 executes Worker Middleware, `before_scheduler`, or Dedup. Requests emitted later through `Tx` still
 use the normal admission path before `Scheduler::push`.
 
+Configure a Request with `with_*` methods. The `detail` handler must be registered on the Spider:
+
+```rust
+use halo::harbor::Request;
+
+let request = Request::follow("https://example.com/detail/1")?
+    .with_node("detail")
+    .with_header("Accept", "text/html")?
+    .with_timeout(10_000) // Download timeout in milliseconds.
+    .with_max_body_bytes(1024 * 1024)
+    .with_vals("source", "news")
+    .with_retry(3, [1_000, 3_000]) // Retry a failed stage on this Worker.
+    .with_requeue_limit(2); // At most two requeues after failure.
+self.tx.request(vec![request]).await?;
+```
+
+Stage retries stop on success and do not increase `requeue_count`. Backoff is in milliseconds;
+the last value repeats. Only the Scheduler maintains `requeue_count`. In the DSL, configure
+`requeue_limit` on `spider.start[*]` or `graph.edges[*].request` (default 0, maximum 128).
+The initial execution does not count as a requeue.
+
 ## Deployment Notes
 
 Harbor does not start Redis, MySQL, PostgreSQL, Chrome, or WebDriver for the application. Prepare the
@@ -171,9 +216,8 @@ launcher variables, but Harbor does not select a backend from environment variab
   psql "$CRAWLER_POSTGRES_URL" -f contrib/sql/postgres/schema.sql
   ```
 
-  `open()` validates the schema but does not create or migrate operator-owned tables. Apply schema
-  changes during deployment, back up the database before upgrades, and give each environment its
-  own database or namespace.
+  `open()` validates the schema but does not create tables. Retain `completions` records for
+  pending and processing Requests.
 
 ### Docker examples
 
@@ -224,7 +268,12 @@ state; cookies and browser processes are not recovered from a Scheduler after a 
 ## Redis Scheduler
 
 `halo_harbor_contrib::scheduler::redis::Redis` is a complete implementation of the core `Scheduler` and `Init`
-contracts. It is assembled exactly like Memory; Engine has no Redis-specific path:
+contracts. In code mode, Redis, MySQL and PostgreSQL consume existing Requests instead of calling
+`start_urls` at startup. This consumer waits on an empty queue. To initialize Rules tasks,
+use the Worker example with `Load` or provide static `.with_rules(rules)`.
+
+On first registration the scheduler uses `.with_claim_limit(...)` (5 if unset). On restart the same ID
+immediately uses the stored limit. Heartbeats refresh it, and free concurrency bounds each claim.
 
 ```rust
 use halo_harbor_contrib::scheduler::redis::Redis;
@@ -275,13 +324,13 @@ or selecting work have their dangling indexes removed. A valid processing Hash r
 or misplaced mode projection without consuming a retry; an invalid Hash or queue record is removed
 from active indexes and moved to terminal failure with a completion record. Neither blocks later valid
 Requests. Before returning a claim, the Worker recalculates the immutable Request Snapshot hash;
-a mismatch follows the same recovery path and is never executed. A verified Snapshot retry limit
+a mismatch follows the same recovery path and is never executed. A verified Snapshot requeue limit
 cannot be overridden by the mutable Hash, and a failed recovery cannot withhold valid Requests from
 the same claim. A corrupt shared index type instead fails the claim explicitly before state mutation.
-A Request Snapshot accepts `max_retry_count` within `0..=128`; it is the maximum number of times a
+A Request Snapshot accepts `requeue_limit` within `0..=128`; it is the maximum number of times a
 failed Request may be re-enqueued. `0` means one execution with no re-enqueue, while `1` means one
-re-enqueue and at most two executions. The immutable Snapshot value controls recovery and the mutable Hash cannot expand it. The current key layout does not migrate an older Redis
-namespace; deployment starts with a new namespace.
+re-enqueue and at most two executions. The immutable Snapshot value controls recovery;
+the mutable Hash cannot increase the limit.
 
 Failed-Worker eligibility is projected into a mode-scoped `pending_exclusions` ZSET. Ready selection
 checks at most 128 excluded members per call and may return a temporary empty claim while it advances
@@ -299,17 +348,29 @@ design. For durable use, enable AOF (`appendonly yes`) and set `maxmemory-policy
 `appendfsync` is an operator choice between stronger durability and write throughput/latency (for
 example, `always` versus `everysec`).
 
-## MySQL Scheduler
+## MySQL and PostgreSQL Schedulers
 
-`halo_harbor_contrib::scheduler::mysql::MySql` targets MySQL 9 and completely implements the same `Scheduler`
-and `Init` contracts as Memory and Redis. Isolation comes directly from the database selected by the
-DSN; there is no additional namespace:
+Both SQL backends support `.with_namespace("rules")?` before opening. The namespace defaults to
+`crawler`, must not be blank or contain control characters, and is limited to 128 bytes.
+Use `scheduler.namespace()` to inspect it. For example, pair the Load key `harbor:tasks:rules`
+with namespace `rules` and use `harbor:tasks:news` with `news` for a custom parser.
+Load keys and Item topics are configured separately.
+
+Only `requests` and `queues` carry the SQL namespace. Worker, Trace and Request IDs remain unique
+across the database. Release, retry and offline recovery preserve the original queue. Run
+`recover_worker` from that namespace before reusing a Worker ID, even when moving queues.
+Failed completions (`state = 3`) exclude previous Workers. Recovery records a failure only for
+acknowledged work, not for unacknowledged claims.
+
+Use `halo_harbor_contrib::scheduler::postgres::Postgres::new(postgres_url)?` for PostgreSQL 17
+or the following constructor for MySQL 9:
 
 ```rust
 use halo_harbor_contrib::scheduler::mysql::MySql;
 use halo::harbor::{engine, net};
 
 let scheduler = MySql::new("mysql://crawler:secret@127.0.0.1:3306/crawler")?
+    .with_namespace("rules")?
     .with_worker_id("worker-01")?
     .with_worker_host("crawler-node-01")?
     .with_worker_version("1.0.0")?
@@ -324,7 +385,7 @@ engine.start().await?;
 ```
 
 Operators explicitly install [contrib/sql/mysql/schema.sql](../contrib/sql/mysql/schema.sql).
-`MySql::open()` never executes DDL. It creates the pool, validates the seven required tables, all
+`MySql::open()` never executes DDL. It creates the pool, validates the six required tables, all
 operational column types and nullability, NO PAD `utf8mb4_0900_bin` identity/contract text, `InnoDB`,
 and full-column atomicity-critical unique keys, then registers the Worker and starts its heartbeat.
 Connections use `READ COMMITTED`. Claim scans priority/FIFO candidates with a keyset cursor and locks
@@ -402,6 +463,7 @@ graph:
   edges:
     - from: index
       kind: item
+      # Requires a registered save handler. Omit this line for the built-in Rules Worker.
       fn: save
       vals:
         quotes: {from: $fields.quotes}
@@ -469,6 +531,10 @@ after HTTP content decoding and before `async-openai` buffers it. Each provider 
 60-second timeout; retries remain controlled by the existing `error_parse` policy.
 
 ## Rules Mode
+
+Use `each: $fields.rows` on an Item edge to skip empty results, process a single match once,
+or iterate an array. For CSS elements, read the current row text with `$item.text`. A single
+match does not require `default: []`.
 
 Rules loads task seeds, a request graph, extraction, bindings, and Item Schema from YAML, while the
 runtime still loads a Rust Spider. Multiple Rules configurations can share the same Spider business
@@ -552,7 +618,7 @@ let engine = engine::Engine::new()
 
 The Redis Store appends one JSON message per Item to the Redis list key
 `<namespace>:<Payload.vals["topic"]>`. It only produces queue messages; a downstream consumer reads them
-with Redis commands such as `BRPOP`. Request scheduling remains the Scheduler's responsibility.
+with `BLPOP` for FIFO order because the producer uses `RPUSH`. Request scheduling stays with the Scheduler.
 
 ## Request Execution
 
@@ -573,7 +639,7 @@ impl Middleware for Language {
         _spec: &Spec,
     ) -> Result<Next<Request>, Error> {
         // Only requests that select this hook get the header.
-        let request = request.header("Accept-Language", "zh-CN")
+        let request = request.with_header("Accept-Language", "zh-CN")
             .map_err(|err| Error::Message(err.to_string()))?;
         Ok(Next::Continue(request))
     }
@@ -608,7 +674,7 @@ graph:
 adds missing Requests, and rejects the whole collection when any existing Snapshot conflicts.
 For a directly awaited `Tx.request` call inside a Request execution, framework-created child IDs are
 derived from the parent Request ID, the canonical initial child specification, and that specification's
-occurrence within the current parse attempt. Replaying the same output after a parse or queue retry
+occurrence within the current parse attempt. Replaying the same output after a parse retry or requeue
 therefore reuses its ID, while intentional identical children in one attempt remain distinct. An ID set
 with `Request::with_id` remains authoritative. This is Request-output replay protection, not business
 Dedup; Items and detached Tx output retain their at-least-once semantics.
@@ -655,8 +721,12 @@ For `Tx::request`, `before_scheduler` checks existing fingerprints. Within a bat
 Request with that fingerprint to pass all middleware is queued. A skipped Request or failed push
 does not record a fingerprint. After `Scheduler::push` succeeds, a fingerprint write failure is
 logged without resubmitting the accepted Requests. Concurrent Workers may both admit the same
-fingerprint before either write completes. Initial Rules Requests bypass admission; Item Dedup
-still checks and records membership at `before_item`.
+fingerprint before either write completes. Initial Rules Requests bypass admission.
+
+For Items, `before_item` checks membership and only the first matching Item to pass all middleware
+in a batch proceeds. Fingerprints are written only after `Store::submit` succeeds. A skipped Item or
+failed submission leaves no fingerprint. Concurrent batches can both pass the check. A fingerprint
+write failure is logged and does not resubmit stored Items.
 
 `middleware::dedup::Memory` uses exact membership. Omitted TTL or `-1` lasts for the process
 lifetime, `0` bypasses lookup and storage, and a positive integer expires after that many
@@ -737,7 +807,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "0.3.0", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "0.4.0", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide
@@ -962,11 +1032,12 @@ use halo::harbor::downloader::browser::Browser;
 use halo::harbor::net::Mode;
 use halo_harbor_contrib::browser::RedisCookieStore;
 
-// This browser-only Worker shares cookies by login key and origin.
+// Only Browser uses the shared cookies; HTTP still uses the HTTP downloader.
 let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
 let browser = Browser::new().with_cookie_store(store);
-let config = worker::Config::default().with_modes([Mode::Browser]);
-let engine = worker::Engine::new(config).with_downloader(browser);
+let downloader = halo::harbor::downloader::Downloader::new().with_browser(browser);
+let config = worker::Config::default().with_modes([Mode::Http, Mode::Browser]);
+let engine = worker::Engine::new(config).with_downloader(downloader);
 ```
 
 For a custom `CookieStore`, implement `async fn load` and `async fn save` directly, without

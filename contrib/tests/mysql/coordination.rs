@@ -213,7 +213,7 @@ async fn a_failed_worker_is_excluded_but_another_worker_can_retry() {
         .unwrap();
 
     let mut request = fixture::request("retry-on-another-worker");
-    request.max_retry_count = 3;
+    request.requeue_limit = 3;
     first
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -230,7 +230,7 @@ async fn a_failed_worker_is_excluded_but_another_worker_can_retry() {
     let retried = second.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(retried.id, failed.id);
     assert_eq!(retried.version, failed.version + 1);
-    assert_eq!(retried.retry_count, failed.retry_count + 1);
+    assert_eq!(retried.requeue_count, failed.requeue_count + 1);
     assert_eq!(retried.failed_workers, ["worker-a"]);
     second.ack(&fixture::processing(&retried)).await.unwrap();
     second.success(&fixture::success(&retried)).await.unwrap();

@@ -20,7 +20,7 @@ async fn settlement_uses_the_current_lease_worker_instead_of_payload_worker() {
         "processing-observed-worker",
         "https://example.com/processing-observed-worker",
     );
-    original.max_retry_count = 2;
+    original.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![original]))
         .await
@@ -110,7 +110,7 @@ async fn indices_are_mode_scoped_and_removed_on_settlement() {
     let http = request::new("processing-http", "https://example.com/http");
     let mut browser = request::new("processing-browser", "https://example.com/browser");
     browser.mode = net::Mode::Browser;
-    browser.max_retry_count = 1;
+    browser.requeue_limit = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![http, browser]))
         .await
@@ -338,7 +338,7 @@ async fn offline_worker_recovery_requeues_the_request() {
         "expired-processing",
         "https://example.com/expired-processing",
     );
-    original.max_retry_count = 1;
+    original.requeue_limit = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![original]))
         .await
@@ -354,7 +354,7 @@ async fn offline_worker_recovery_requeues_the_request() {
     let recovered = worker_b.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(recovered.id, claimed.id);
     assert_eq!(recovered.version, claimed.version + 1);
-    assert_eq!(recovered.retry_count, 0);
+    assert_eq!(recovered.requeue_count, 0);
     assert_eq!(recovered.failed_workers, [worker::A]);
     let mut connection = server.connection().await;
     let stored = redis::cmd("HGET")

@@ -1,8 +1,7 @@
 -- MySQL Scheduler schema.
 --
--- One Scheduler deployment owns one database selected by its DSN. The schema
--- intentionally has no namespace column and must be installed explicitly by
--- the operator before the Scheduler starts.
+-- Install explicitly before startup. Namespaces partition queues, not IDs.
+-- Worker, Trace and Request IDs remain unique within the database.
 
 CREATE TABLE traces (
     id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
@@ -20,6 +19,7 @@ CREATE TABLE traces (
 -- the mutable execution overlay applied when the Snapshot is restored.
 CREATE TABLE requests (
     id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+    namespace VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT 'crawler',
     task_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     trace_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     node VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
@@ -32,25 +32,25 @@ CREATE TABLE requests (
     next_time BIGINT NOT NULL,
     leased_by VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '',
     lease_time BIGINT NOT NULL DEFAULT 0,
-    retry_count INT NOT NULL,
-    max_retry_count INT NOT NULL,
+    requeue_count INT NOT NULL,
+    requeue_limit INT NOT NULL,
     ack_version BIGINT NULL,
     created_time DATETIME(3) NOT NULL,
     updated_time DATETIME(3) NOT NULL,
     PRIMARY KEY (id),
     KEY idx_requests_trace (trace_id, created_time, id),
-    KEY idx_requests_state (state, created_time, id),
+    KEY idx_requests_state (namespace, state, mode, created_time, id),
     KEY idx_requests_lease (state, lease_time, id),
-    KEY idx_requests_worker (state, leased_by, id),
+    KEY idx_requests_worker (state, leased_by, namespace, id),
     KEY idx_requests_cleanup (state, updated_time, id),
     CONSTRAINT chk_requests_mode CHECK (mode IN ('http', 'browser')),
     CONSTRAINT chk_requests_state CHECK (state BETWEEN 0 AND 3),
     CONSTRAINT chk_requests_version CHECK (version >= 0),
     CONSTRAINT chk_requests_next_time CHECK (next_time >= 0),
-    CONSTRAINT chk_requests_retry CHECK (
-        retry_count >= 0
-        AND max_retry_count BETWEEN 0 AND 128
-        AND retry_count <= max_retry_count
+    CONSTRAINT chk_requests_requeue CHECK (
+        requeue_count >= 0
+        AND requeue_limit BETWEEN 0 AND 128
+        AND requeue_count <= requeue_limit
     ),
     CONSTRAINT chk_requests_ack CHECK (
         ack_version IS NULL OR (ack_version > 0 AND ack_version = version)
@@ -67,6 +67,7 @@ CREATE TABLE requests (
 -- FIFO sequence while delayed Requests retain their original sequence.
 CREATE TABLE queues (
     sequence BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    namespace VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL DEFAULT 'crawler',
     request_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     mode VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     priority INT NOT NULL,
@@ -75,31 +76,17 @@ CREATE TABLE queues (
     updated_time DATETIME(3) NOT NULL,
     PRIMARY KEY (sequence),
     UNIQUE KEY uq_queues_request (request_id),
-    KEY idx_queues_claim (mode, priority DESC, sequence, next_time, request_id),
-    KEY idx_queues_due (mode, next_time, priority DESC, sequence, request_id),
+    KEY idx_queues_claim (namespace, mode, priority DESC, sequence, next_time, request_id),
+    KEY idx_queues_due (namespace, mode, next_time, priority DESC, sequence, request_id),
     CONSTRAINT chk_queues_mode CHECK (mode IN ('http', 'browser')),
     CONSTRAINT chk_queues_next_time CHECK (next_time >= 0),
     CONSTRAINT chk_queues_time CHECK (updated_time >= created_time)
 ) ENGINE = InnoDB DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
--- A Worker is excluded from claiming a Request after an acknowledged failed
--- execution. position preserves the order exposed as Request.failed_workers.
-CREATE TABLE failed_workers (
-    request_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
-    worker_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
-    position INT NOT NULL,
-    created_time DATETIME(3) NOT NULL,
-    updated_time DATETIME(3) NOT NULL,
-    PRIMARY KEY (request_id, worker_id),
-    UNIQUE KEY uq_failed_workers_position (request_id, position),
-    KEY idx_failed_workers_worker (worker_id, request_id),
-    CONSTRAINT chk_failed_workers_position CHECK (position BETWEEN 1 AND 128),
-    CONSTRAINT chk_failed_workers_time CHECK (updated_time >= created_time)
-) ENGINE = InnoDB DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_bin;
-
+-- Failed completions also exclude previous Workers when the Request is requeued.
 -- One completion per execution generation makes success/failure replay
 -- idempotent. A failed completion can coexist with a pending Request when the
--- queue-level retry budget has not been exhausted.
+-- queue-level requeue budget has not been exhausted.
 CREATE TABLE completions (
     request_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
     version BIGINT NOT NULL,
@@ -114,6 +101,7 @@ CREATE TABLE completions (
     created_time DATETIME(3) NOT NULL,
     updated_time DATETIME(3) NOT NULL,
     PRIMARY KEY (request_id, version),
+    KEY idx_completions_worker (request_id, worker_id, state),
     KEY idx_completions_trace (trace_id, created_time, request_id, version),
     KEY idx_completions_cleanup (updated_time, request_id, version),
     CONSTRAINT chk_completions_version CHECK (version >= 0),

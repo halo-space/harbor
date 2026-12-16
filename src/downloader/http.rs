@@ -297,7 +297,7 @@ mod tests {
     async fn rejects_browser_scroll_configuration() {
         let request = net::Request::follow("https://example.com")
             .unwrap()
-            .scroll(net::Scroll::default());
+            .with_scroll(net::Scroll::default());
         let error = Http::new().fetch(request).await.unwrap_err();
 
         assert!(matches!(
@@ -551,9 +551,9 @@ mod tests {
         });
         let request = net::Request::follow(base_url)
             .unwrap()
-            .header("content-type", "text/plain; charset=utf-8")
+            .with_header("content-type", "text/plain; charset=utf-8")
             .unwrap()
-            .body(net::Body::Text("query".to_string()));
+            .with_body(net::Body::Text("query".to_string()));
 
         Http::new().fetch(request).await.unwrap();
         server.join().unwrap();
@@ -587,12 +587,12 @@ mod tests {
         });
         let request = net::Request::follow(format!("{base_url}/start"))
             .unwrap()
-            .method(net::Method::Post)
-            .header("content-type", "text/plain")
+            .with_method(net::Method::Post)
+            .with_header("content-type", "text/plain")
             .unwrap()
-            .header("content-encoding", "identity")
+            .with_header("content-encoding", "identity")
             .unwrap()
-            .body(net::Body::Text("body".to_string()));
+            .with_body(net::Body::Text("body".to_string()));
 
         Http::new().fetch(request).await.unwrap();
         server.join().unwrap();
@@ -753,8 +753,7 @@ mod tests {
         let (listener, base_url) = listener();
         // Let TCP connect, but never send a response or block the runtime joining a server thread.
         listener.set_nonblocking(true).unwrap();
-        let mut request = net::Request::follow(base_url).unwrap();
-        request.timeout = Some(500);
+        let request = net::Request::follow(base_url).unwrap().with_timeout(500);
 
         let error = tokio::time::timeout(Duration::from_secs(5), Http::new().fetch(request))
             .await

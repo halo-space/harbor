@@ -262,13 +262,13 @@ impl HybridSpider {
     async fn start(&self) -> Result<(), Error> {
         let http = Request::follow(self.http_url.clone())
             .map_err(Error::Net)?
-            .mode(Mode::Http)
-            .node(Self::index);
+            .with_mode(Mode::Http)
+            .with_node(Self::index);
         let browser = Request::follow(self.browser_url.clone())
             .map_err(Error::Net)?
-            .mode(Mode::Browser)
-            .wait_selector("#app")
-            .node(Self::index);
+            .with_mode(Mode::Browser)
+            .with_wait_selector("#app")
+            .with_node(Self::index);
         self.tx.request(vec![http, browser]).await
     }
 
@@ -294,8 +294,8 @@ async fn browser_returns_rendered_dom_when_enabled() {
 
     let request = Request::follow(url.clone())
         .unwrap()
-        .mode(Mode::Browser)
-        .wait_selector("#app");
+        .with_mode(Mode::Browser)
+        .with_wait_selector("#app");
     let response = browser.fetch(request).await.unwrap();
 
     assert_eq!(response.status.0, 200);
@@ -308,7 +308,7 @@ async fn browser_returns_rendered_dom_when_enabled() {
 
     browser.close().await.unwrap();
     let error = browser
-        .fetch(Request::follow(url).unwrap().mode(Mode::Browser))
+        .fetch(Request::follow(url).unwrap().with_mode(Mode::Browser))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -330,8 +330,8 @@ async fn browser_scrolls_until_the_page_stops_growing() {
 
     let request = Request::follow(url)
         .unwrap()
-        .mode(Mode::Browser)
-        .scroll(Scroll {
+        .with_mode(Mode::Browser)
+        .with_scroll(Scroll {
             max_rounds: 4,
             wait_ms: 100,
             stable_rounds: 2,
@@ -386,13 +386,15 @@ async fn browser_reuses_session_cookies_between_requests() {
     let browser = browser();
     browser.open().await.unwrap();
 
-    let mut first = Request::follow(url.clone()).unwrap().mode(Mode::Browser);
+    let mut first = Request::follow(url.clone())
+        .unwrap()
+        .with_mode(Mode::Browser);
     first.task_id = "cookie-task".to_string();
     first.trace_id = "cookie-trace".to_string();
     let first_response = browser.fetch(first).await.unwrap();
     assert!(String::from_utf8_lossy(first_response.body()).contains("cookie-set"));
 
-    let mut second = Request::follow(url).unwrap().mode(Mode::Browser);
+    let mut second = Request::follow(url).unwrap().with_mode(Mode::Browser);
     second.task_id = "cookie-task".to_string();
     second.trace_id = "cookie-trace".to_string();
     let response = browser.fetch(second).await.unwrap();
@@ -414,14 +416,14 @@ async fn browser_request_cookie_does_not_persist_in_session() {
 
     let first = Request::follow(url.clone())
         .unwrap()
-        .mode(Mode::Browser)
-        .cookie("request_only", "one")
+        .with_mode(Mode::Browser)
+        .with_cookie("request_only", "one")
         .unwrap();
     browser.fetch(first).await.unwrap();
 
     let mut second = Request::follow(url.replacen("/cookie", "/cookie2", 1))
         .unwrap()
-        .mode(Mode::Browser);
+        .with_mode(Mode::Browser);
     second.headers.try_set("Cache-Control", "no-cache").unwrap();
     browser.fetch(second).await.unwrap();
 
@@ -453,11 +455,15 @@ async fn explicit_cookie_temporarily_overrides_an_existing_session_cookie() {
     browser.open().await.unwrap();
     let start = Request::follow(url.replace("/cookie", "/session"))
         .unwrap()
-        .mode(Mode::Browser);
+        .with_mode(Mode::Browser);
     browser.fetch(start).await.unwrap();
-    let page = || Request::follow(url.clone()).unwrap().mode(Mode::Browser);
+    let page = || {
+        Request::follow(url.clone())
+            .unwrap()
+            .with_mode(Mode::Browser)
+    };
     browser
-        .fetch(page().cookie("saved", "temporary").unwrap())
+        .fetch(page().with_cookie("saved", "temporary").unwrap())
         .await
         .unwrap();
     browser.fetch(page()).await.unwrap();
@@ -486,10 +492,10 @@ async fn main_document_owns_the_redirects_headers_status_and_rendered_dom() {
     let origin = url.strip_suffix("/cookie").unwrap();
     let browser = browser();
     browser.open().await.unwrap();
-    let mut request = Request::follow(format!("{origin}/start"))
+    let request = Request::follow(format!("{origin}/start"))
         .unwrap()
-        .mode(Mode::Browser);
-    request.timeout = Some(15_000);
+        .with_mode(Mode::Browser)
+        .with_timeout(15_000);
     let response = browser.fetch(request).await.unwrap();
     browser.close().await.unwrap();
     stop.send(()).unwrap();
@@ -514,10 +520,13 @@ async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_
     let (url, requests, stop, server) = test_pages();
     let browser = browser().with_max_sessions(1).unwrap();
     browser.open().await.unwrap();
-    let page = || Request::follow(url.clone()).unwrap().mode(Mode::Browser);
+    let page = || {
+        Request::follow(url.clone())
+            .unwrap()
+            .with_mode(Mode::Browser)
+    };
     browser.fetch(page()).await.unwrap();
-    let mut active = page().wait_selector("#missing");
-    active.timeout = Some(1500);
+    let active = page().with_wait_selector("#missing").with_timeout(1_500);
     let next = async {
         while requests
             .lock()
@@ -529,9 +538,7 @@ async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let mut queued = page();
-        queued.timeout = Some(100);
-        browser.fetch(queued).await
+        browser.fetch(page().with_timeout(100)).await
     };
     let (first, second) = tokio::join!(
         browser.fetch(active),
@@ -562,8 +569,8 @@ async fn browser_does_not_forward_request_cookie_to_cross_origin_redirect() {
     browser.open().await.unwrap();
     let request = Request::follow(source_url)
         .unwrap()
-        .mode(Mode::Browser)
-        .cookie("session", "secret")
+        .with_mode(Mode::Browser)
+        .with_cookie("session", "secret")
         .unwrap();
     let error = browser.fetch(request).await.unwrap_err();
 

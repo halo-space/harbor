@@ -27,8 +27,8 @@ async fn restart_requires_recovery() {
             .unwrap()
     };
     super::restart::check(
-        browser("worker-a"),
-        server.redis(&namespace),
+        browser("worker-a").with_claim_limit(2).unwrap(),
+        server.redis(&namespace).with_claim_limit(5).unwrap(),
         browser("worker-b"),
     )
     .await;

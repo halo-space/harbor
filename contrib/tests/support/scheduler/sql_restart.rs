@@ -12,8 +12,10 @@ async fn restart_requires_recovery() {
     let database = server.database("restart").await;
     let worker = |id| fixture::scheduler(database.url(), id);
     super::restart::check(
-        worker("worker-a"),
+        worker("worker-a").with_claim_limit(2).unwrap(),
         worker("worker-a")
+            .with_claim_limit(5)
+            .unwrap()
             .with_modes([harbor::net::Mode::Http])
             .unwrap(),
         worker("worker-b"),

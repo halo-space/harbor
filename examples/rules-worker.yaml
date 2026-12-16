@@ -1,0 +1,28 @@
+spider:
+  name: example_page
+  start:
+    - node: index
+      url: https://example.com/
+
+graph:
+  nodes:
+    index:
+      fields:
+        title:
+          default: ""
+          extractors:
+            - kind: css
+              expr: "title::text"
+  edges:
+    - from: index
+      kind: item
+      # The built-in Worker uses item when fn is omitted.
+      vals:
+        title: {from: $fields.title}
+        url: {from: $response.url}
+
+item:
+  schema:
+    fields:
+      title: {type: string}
+      url: {type: string, rules: [required, url]}

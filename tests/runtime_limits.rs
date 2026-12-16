@@ -374,7 +374,7 @@ async fn scheduler_claim_limit_cannot_raise_request_concurrency() {
 async fn scheduler_owns_request_modes() {
     let scheduler = ClaimScheduler::new(0).with_modes([net::Mode::Browser]);
     init_run(&scheduler).await;
-    let request = bound_request("https://example.com/browser").mode(net::Mode::Browser);
+    let request = bound_request("https://example.com/browser").with_mode(net::Mode::Browser);
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

@@ -7,6 +7,8 @@ use worker::{Config, Engine};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Show validation and scheduler initialization failures for consumed messages.
+    tracing_subscriber::fmt().init();
     let redis_url =
         env::var("HARBOR_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
     let worker_id =
@@ -20,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_worker_host(worker_host)?
         .with_worker_version(env!("CARGO_PKG_VERSION"))?
         .with_modes([net::Mode::Http])?;
+    // The producer in submit.rs writes one complete Rules configuration per run.
     let load = RedisLoad::new(redis_url, "harbor:task-config")?;
 
     Engine::new(config)

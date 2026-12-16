@@ -32,9 +32,9 @@ where
     claims::claims_use_frozen_capabilities_and_priority(create()).await;
     claims::concurrent_claims_are_atomic(create()).await;
     claims::delayed_requests_wait_for_next_time(create(), timing).await;
-    limits::request_retry_limit_is_enforced(create()).await;
+    limits::request_requeue_limit_is_enforced(create()).await;
     settlement::execution_generation_is_enforced(create()).await;
-    settlement::release_before_ack_preserves_queue_retry(create()).await;
+    settlement::release_before_ack_preserves_requeue_count(create()).await;
     settlement::failure_owns_terminal_settlement(create()).await;
 }
 

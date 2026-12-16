@@ -97,7 +97,7 @@ async fn invalid_queued_snapshot_records_a_terminal_error() {
 async fn invalid_snapshot_is_retried_at_most_once_per_claim() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 3;
+    request.requeue_limit = 3;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -120,7 +120,7 @@ async fn invalid_snapshot_is_retried_at_most_once_per_claim() {
         .take(crate::utils::time::now_millis(), 1, HTTP)
         .pop()
         .unwrap();
-    assert_eq!(retried.retry_count, 1);
+    assert_eq!(retried.requeue_count, 1);
 }
 
 #[tokio::test]
@@ -203,7 +203,7 @@ async fn claim_leaves_future_requests_pending() {
 #[tokio::test]
 async fn claim_returns_empty_without_mutating_incompatible_work() {
     let scheduler = memory();
-    let browser = request("https://example.com/browser").mode(net::Mode::Browser);
+    let browser = request("https://example.com/browser").with_mode(net::Mode::Browser);
     scheduler
         .push(payload::Payload::new().requests(vec![browser]))
         .await
@@ -219,7 +219,7 @@ async fn claim_returns_empty_without_mutating_incompatible_work() {
 #[tokio::test]
 async fn pending_check_ignores_globally_pending_incompatible_work() {
     let scheduler = memory();
-    let browser = request("https://example.com/browser").mode(net::Mode::Browser);
+    let browser = request("https://example.com/browser").with_mode(net::Mode::Browser);
     scheduler
         .push(payload::Payload::new().requests(vec![browser]))
         .await
@@ -247,7 +247,7 @@ async fn claim_uses_the_configured_modes_and_local_worker_identity() {
     let scheduler = Memory::new().with_modes([net::Mode::Http, net::Mode::Browser]);
     add_trace(&scheduler);
     let http = request("https://example.com/http");
-    let browser = request("https://example.com/browser").mode(net::Mode::Browser);
+    let browser = request("https://example.com/browser").with_mode(net::Mode::Browser);
     scheduler
         .push(payload::Payload::new().requests(vec![http, browser]))
         .await
@@ -271,8 +271,8 @@ fn concurrent_claims_only_take_compatible_requests_once() {
     let mut requests = Vec::new();
     for index in 0..HTTP_REQUESTS {
         if index < BROWSER_REQUESTS {
-            let mut browser =
-                request(format!("https://example.com/browser/{index}")).mode(net::Mode::Browser);
+            let mut browser = request(format!("https://example.com/browser/{index}"))
+                .with_mode(net::Mode::Browser);
             browser.priority = 10;
             requests.push(browser);
         }

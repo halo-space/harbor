@@ -4,8 +4,8 @@ use std::fmt;
 
 use crate::{middleware, net, trace};
 
-/// Maximum queue attempts retained by one Request.
-pub const MAX_RETRY_COUNT: i32 = 128;
+/// Maximum number of failure-driven requeues, excluding the initial execution.
+pub const MAX_REQUEUES: i32 = 128;
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -38,8 +38,8 @@ pub struct Snapshot {
     pub next_time: i64,
     pub leased_by: String,
     pub lease_time: i64,
-    pub retry_count: i32,
-    pub max_retry_count: i32,
+    pub requeue_count: i32,
+    pub requeue_limit: i32,
     pub failed_workers: Vec<String>,
 }
 
@@ -74,8 +74,8 @@ impl fmt::Debug for Snapshot {
             .field("next_time", &self.next_time)
             .field("leased_by", &self.leased_by)
             .field("lease_time", &self.lease_time)
-            .field("retry_count", &self.retry_count)
-            .field("max_retry_count", &self.max_retry_count)
+            .field("requeue_count", &self.requeue_count)
+            .field("requeue_limit", &self.requeue_limit)
             .field("failed_workers_len", &self.failed_workers.len())
             .finish()
     }
@@ -114,8 +114,8 @@ impl TryFrom<net::Request> for Snapshot {
             next_time: request.next_time,
             leased_by: request.leased_by,
             lease_time: request.lease_time,
-            retry_count: request.retry_count,
-            max_retry_count: request.max_retry_count,
+            requeue_count: request.requeue_count,
+            requeue_limit: request.requeue_limit,
             failed_workers: request.failed_workers,
         };
         snapshot.validate()?;
@@ -202,13 +202,13 @@ impl Snapshot {
         if !self.leased_by.is_empty() || self.lease_time != 0 {
             return Err("queued Request Snapshot must not have an active lease".to_string());
         }
-        if self.retry_count < 0
-            || self.max_retry_count < 0
-            || self.max_retry_count > MAX_RETRY_COUNT
-            || self.retry_count > self.max_retry_count
+        if self.requeue_count < 0
+            || self.requeue_limit < 0
+            || self.requeue_limit > MAX_REQUEUES
+            || self.requeue_count > self.requeue_limit
         {
             return Err(format!(
-                "Request Snapshot retry fields must use at most {MAX_RETRY_COUNT} re-enqueues"
+                "Request Snapshot requeue fields must use at most {MAX_REQUEUES} re-enqueues"
             ));
         }
         let mut workers = std::collections::HashSet::with_capacity(self.failed_workers.len());
@@ -221,9 +221,9 @@ impl Snapshot {
                 "Request Snapshot failed_workers must contain unique non-empty values".to_string(),
             );
         }
-        if self.failed_workers.len() > MAX_RETRY_COUNT as usize {
+        if self.failed_workers.len() > MAX_REQUEUES as usize {
             return Err(format!(
-                "Request Snapshot failed_workers must not exceed {MAX_RETRY_COUNT} entries"
+                "Request Snapshot failed_workers must not exceed {MAX_REQUEUES} entries"
             ));
         }
         for spec in &self.middlewares {
@@ -287,8 +287,8 @@ impl Snapshot {
         request.next_time = self.next_time;
         request.leased_by = self.leased_by;
         request.lease_time = self.lease_time;
-        request.retry_count = self.retry_count;
-        request.max_retry_count = self.max_retry_count;
+        request.requeue_count = self.requeue_count;
+        request.requeue_limit = self.requeue_limit;
         request.failed_workers = self.failed_workers;
         request.set_node(self.node);
         Ok(request)
@@ -404,8 +404,31 @@ graph:
     }
 
     #[test]
+    fn round_trip_preserves_requeues_and_middleware_retries() {
+        let mut request = request("https://example.com/detail")
+            .with_timeout(1_500)
+            .with_requeue_limit(2)
+            .with_retry(3, [100, 200]);
+        request.requeue_count = 1;
+        let snapshot = Snapshot::try_from(request).unwrap();
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(encoded["requeue_count"], 1);
+        assert_eq!(encoded["requeue_limit"], 2);
+        assert!(encoded.get("retry_count").is_none());
+        assert!(encoded.get("max_retry_count").is_none());
+        let restored = serde_json::from_value::<Snapshot>(encoded)
+            .unwrap()
+            .restore(Some(code_trace()))
+            .unwrap();
+        assert_eq!(restored.timeout, Some(1_500));
+        assert_eq!(restored.requeue_count, 1);
+        assert_eq!(restored.requeue_limit, 2);
+        assert_eq!(restored.middlewares[0].args["count"], 3);
+    }
+
+    #[test]
     fn code_request_round_trip_contains_only_the_stable_node() {
-        let request = request("https://example.com/detail").node("detail");
+        let request = request("https://example.com/detail").with_node("detail");
 
         let snapshot = Snapshot::try_from(request).unwrap();
         let encoded = serde_json::to_value(&snapshot).unwrap();
@@ -450,19 +473,19 @@ graph:
     }
 
     #[test]
-    fn enforces_the_retry_limit_boundary() {
+    fn enforces_the_requeue_limit_boundary() {
         let default = request("https://example.com/default");
         assert!(Snapshot::try_from(default).is_ok());
 
         let mut accepted = request("https://example.com/accepted");
-        accepted.max_retry_count = MAX_RETRY_COUNT;
+        accepted.requeue_limit = MAX_REQUEUES;
         assert!(Snapshot::try_from(accepted).is_ok());
 
         let mut rejected = request("https://example.com/rejected");
-        rejected.max_retry_count = MAX_RETRY_COUNT + 1;
+        rejected.requeue_limit = MAX_REQUEUES + 1;
         let error = Snapshot::try_from(rejected).unwrap_err();
 
-        assert!(error.contains(&MAX_RETRY_COUNT.to_string()));
+        assert!(error.contains(&MAX_REQUEUES.to_string()));
     }
 
     #[test]
@@ -493,7 +516,7 @@ graph:
     fn request_rejects_an_invalid_cookie_name_before_snapshotting() {
         let error = net::Request::follow("https://example.com")
             .unwrap()
-            .cookie("bad;name", "value")
+            .with_cookie("bad;name", "value")
             .unwrap_err();
 
         assert!(error.to_string().contains("invalid cookie name"));
@@ -591,13 +614,13 @@ graph:
     #[test]
     fn debug_redacts_snapshot_content_and_url_credentials() {
         let mut request = request("https://example.com/private?api_key=url-secret")
-            .header("authorization", "header-secret")
+            .with_header("authorization", "header-secret")
             .unwrap()
-            .cookie("session", "cookie-secret")
+            .with_cookie("session", "cookie-secret")
             .unwrap()
-            .body(net::Body::Text("body-secret".to_string()))
-            .vals("token", "vals-secret")
-            .kwargs("api_key", "kwargs-secret");
+            .with_body(net::Body::Text("body-secret".to_string()))
+            .with_vals("token", "vals-secret")
+            .with_kwargs("api_key", "kwargs-secret");
         request.proxy = Some(net::ProxyConfig {
             url: "http://proxy-user:proxy-password@proxy.example:8080".to_string(),
         });

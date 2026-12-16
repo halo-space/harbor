@@ -15,7 +15,7 @@ local cursors = {
 
 local MAX_I64 = '9223372036854775807'
 local MAX_SEQUENCE = '99999999999999999999999999999999'
-local MAX_RETRY_COUNT = 128
+local MAX_REQUEUES = 128
 local MAX_PROMOTION = 128
 local MAX_INSPECTION = 128
 local MAX_SELECTION = 128
@@ -204,7 +204,7 @@ end
 local function add_pending_exclusions(mode, segment)
     local failed_workers = request_key(segment) .. ':failed_workers'
     if storage_type(failed_workers) ~= 'list' then return end
-    for _, worker in ipairs(redis.call('LRANGE', failed_workers, 0, MAX_RETRY_COUNT - 1)) do
+    for _, worker in ipairs(redis.call('LRANGE', failed_workers, 0, MAX_REQUEUES - 1)) do
         redis.call('ZADD', exclusion_key(mode), 0, exclusion_member(worker, segment))
     end
 end
@@ -212,7 +212,7 @@ end
 local function remove_pending_exclusions(mode, segment)
     local failed_workers = request_key(segment) .. ':failed_workers'
     if storage_type(failed_workers) ~= 'list' then return end
-    for _, worker in ipairs(redis.call('LRANGE', failed_workers, 0, MAX_RETRY_COUNT - 1)) do
+    for _, worker in ipairs(redis.call('LRANGE', failed_workers, 0, MAX_REQUEUES - 1)) do
         redis.call('ZREM', exclusion_key(mode), exclusion_member(worker, segment))
     end
 end
@@ -285,7 +285,7 @@ local function parse_priority(value)
     return parsed
 end
 
-local function parse_retry(value)
+local function parse_requeues(value)
     if type(value) ~= 'string' or not string.match(value, '^%d+$') then return nil end
     local parsed = tonumber(value)
     if not parsed or parsed > 2147483647 then return nil end
@@ -501,7 +501,7 @@ local function inspect_processing(index_mode, segment, score)
         quarantine(key, segment, 'stored Request lease does not match its fields')
     elseif mode ~= index_mode or lease_score ~= lease_time then
         -- The Request Hash is authoritative. Repair a stale or misplaced
-        -- processing index without changing retry state.
+        -- processing index without changing requeue state.
         remove_active(segment, nil)
         redis.call('ZADD', prefix .. 'processing:' .. mode, lease_time, segment)
     end
@@ -772,8 +772,8 @@ while scan_complete and #claimed < limit do
                 local stored_mode = parse_mode(redis.call('HGET', key, 'mode'))
                 local priority = parse_priority(redis.call('HGET', key, 'priority'))
                 local version = redis.call('HGET', key, 'version')
-                local retry_count = parse_retry(redis.call('HGET', key, 'retry_count'))
-                local retry_limit = parse_retry(redis.call('HGET', key, 'retry_limit'))
+                local requeue_count = parse_requeues(redis.call('HGET', key, 'requeue_count'))
+                local requeue_limit = parse_requeues(redis.call('HGET', key, 'requeue_limit'))
                 local failed_workers_key = request_key(segment) .. ':failed_workers'
                 local failed_workers_type = storage_type(failed_workers_key)
                 local next_time = redis.call('HGET', key, 'next_time')
@@ -782,11 +782,11 @@ while scan_complete and #claimed < limit do
                 local next = next_version(version)
                 if stored_mode ~= selected_mode
                     or not priority
-                    or not retry_count
-                    or not retry_limit
-                    or retry_limit < 0
-                    or retry_limit > MAX_RETRY_COUNT
-                    or retry_count > retry_limit
+                    or not requeue_count
+                    or not requeue_limit
+                    or requeue_limit < 0
+                    or requeue_limit > MAX_REQUEUES
+                    or requeue_count > requeue_limit
                     or (failed_workers_type ~= 'none' and failed_workers_type ~= 'list')
                     or not next_time
                     or not string.match(next_time, '^%d+$')
@@ -810,14 +810,14 @@ while scan_complete and #claimed < limit do
                         'state', '1', 'version', next, 'leased_by', worker_id,
                         'lease_time', now_text, 'ack_version', '', 'queue_kind', '',
                         'queue_member', '', 'ready_event', '',
-                        'max_retry_count', retry_limit, 'updated_time', now_text)
+                        'updated_time', now_text)
                     -- A Request must have one active mode projection even if an
                     -- earlier damaged index placed the segment in the other mode.
                     remove_active(segment, nil)
                     redis.call('ZADD', prefix .. 'processing:' .. stored_mode, now, segment)
 
                     local failed_workers = redis.call(
-                        'LRANGE', failed_workers_key, 0, MAX_RETRY_COUNT - 1)
+                        'LRANGE', failed_workers_key, 0, MAX_REQUEUES - 1)
                     if #failed_workers == 0 then failed_workers = cjson.empty_array end
 
                     local trace_id = redis.call('HGET', key, 'trace_id') or ''
@@ -836,8 +836,8 @@ while scan_complete and #claimed < limit do
                         priority = priority,
                         next_time = redis.call('HGET', key, 'next_time') or '0',
                         version = next,
-                        retry_count = retry_count,
-                        max_retry_count = retry_limit,
+                        requeue_count = requeue_count,
+                        requeue_limit = requeue_limit,
                         leased_by = worker_id,
                         lease_time = now_text,
                         snapshot = redis.call('HGET', key, 'snapshot') or '',

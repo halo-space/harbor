@@ -5,9 +5,10 @@ use super::conformance::payload;
 
 pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: S) {
     first.open(2).await.unwrap();
+    assert_eq!(first.claim_limit(16), 2);
     other.open(2).await.unwrap();
     let request =
-        payload::request("restart", "https://example.com/restart").mode(net::Mode::Browser);
+        payload::request("restart", "https://example.com/restart").with_mode(net::Mode::Browser);
     first
         .init(
             request.trace_id.clone(),
@@ -35,6 +36,7 @@ pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: 
 
     // Processing by a different worker does not block reuse of the old ID.
     replacement.open(2).await.unwrap();
+    assert_eq!(replacement.claim_limit(16), 2);
     assert!(
         replacement
             .success(&payload::success(&claimed))
@@ -43,6 +45,10 @@ pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: 
     );
     other.ack(&payload::processing(&recovered)).await.unwrap();
     other.success(&payload::success(&recovered)).await.unwrap();
+    replacement.close().await.unwrap();
+    // A subsequent registration must observe the same persisted limit, not the local 5.
+    replacement.open(2).await.unwrap();
+    assert_eq!(replacement.claim_limit(16), 2);
     replacement.close().await.unwrap();
     other.close().await.unwrap();
 }

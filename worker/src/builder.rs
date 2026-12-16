@@ -17,14 +17,12 @@ pub struct Engine<S = harbor::scheduler::Memory, D = Downloader, P = RulesSpider
 impl Engine<harbor::scheduler::Memory, Downloader, RulesSpider, Jsonl> {
     pub fn new(config: Config) -> Self {
         let scheduler = harbor::scheduler::Memory::new().with_modes(config.download_modes.clone());
-        Self {
-            config: config.clone(),
-            engine: engine::Engine::new()
-                .with_scheduler(scheduler)
-                .with_downloader(default_downloader(&config))
-                .with_store(Jsonl::with_dir(&config.store_dir))
-                .with_spider(rules),
-        }
+        let engine = engine::Engine::new()
+            .with_scheduler(scheduler)
+            .with_downloader(downloader(&config))
+            .with_store(Jsonl::with_dir(&config.store_dir))
+            .with_spider(rules);
+        Self { config, engine }
     }
 }
 
@@ -68,6 +66,12 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             config: self.config,
             engine: self.engine.with_store(store),
         }
+    }
+
+    /// Supplies the provider for AI extractors in dynamically loaded rules.
+    pub fn with_ai(mut self, provider: harbor::ai::OpenAI) -> Self {
+        self.engine = self.engine.with_ai(provider);
+        self
     }
 
     pub fn with_topic(self, topic: impl Into<String>) -> Self {
@@ -126,7 +130,7 @@ pub async fn run(config: Config) -> Result<(), harbor::Error> {
     Engine::new(config).run().await
 }
 
-fn default_downloader(config: &Config) -> Downloader {
+fn downloader(config: &Config) -> Downloader {
     let mut browser = downloader::browser::Browser::new();
     if let Some(url) = &config.browser.webdriver_url {
         browser = browser.with_webdriver_url(url.clone());
@@ -136,4 +140,50 @@ fn default_downloader(config: &Config) -> Downloader {
     }
     browser = browser.with_headless(config.browser.headless);
     Downloader::new().with_browser(browser)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harbor::{Request, Response, net, trace};
+
+    struct Page;
+
+    impl downloader::Download for Page {
+        async fn open(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+
+        async fn fetch(&self, request: Request) -> Result<Response, downloader::Error> {
+            Ok(Response::new(request, net::StatusCode(200), "article"))
+        }
+    }
+
+    #[tokio::test]
+    async fn rules_worker_does_not_complete_a_code_trace_without_a_handler() {
+        let engine = Engine::new(Config::default()).with_downloader(Page);
+        let mut runtime = engine.engine.build();
+        let mut request = Request::follow("https://example.com/")
+            .unwrap()
+            .with_requeue_limit(0);
+        request.task_id = "code".into();
+        request.trace_id = "trace".into();
+        runtime
+            .scheduler()
+            .init("trace".into(), trace::Snapshot::code("code"), vec![request])
+            .await
+            .unwrap();
+        runtime.idle().await.unwrap();
+        assert_eq!(runtime.scheduler().done_len(), 0);
+        assert_eq!(runtime.scheduler().failed_len(), 1);
+        assert!(runtime.scheduler().errors().iter().any(|error| {
+            error
+                .to_string()
+                .contains("Rules Worker cannot parse a code trace")
+        }));
+    }
 }

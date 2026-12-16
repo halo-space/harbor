@@ -64,7 +64,7 @@ fn worker_body_limit_must_be_positive() {
 async fn request_cannot_raise_the_worker_body_limit() {
     let (listener, url) = listener();
     listener.set_nonblocking(true).unwrap();
-    let request = Request::follow(url).unwrap().max_body_bytes(9);
+    let request = Request::follow(url).unwrap().with_max_body_bytes(9);
     let http = downloader::http::Http::new()
         .with_max_body_bytes(8)
         .unwrap();
@@ -90,7 +90,7 @@ async fn request_can_lower_the_worker_body_limit() {
             )
             .unwrap();
     });
-    let request = Request::follow(url).unwrap().max_body_bytes(8);
+    let request = Request::follow(url).unwrap().with_max_body_bytes(8);
     let http = downloader::http::Http::new()
         .with_max_body_bytes(16)
         .unwrap();

@@ -32,8 +32,8 @@ struct Claimed {
     snapshot_hash: Vec<u8>,
     version: i64,
     next_time: i64,
-    retry_count: i32,
-    max_retry_count: i32,
+    requeue_count: i32,
+    requeue_limit: i32,
     leased_by: String,
     lease_time: i64,
     trace: Option<Value>,
@@ -84,6 +84,7 @@ impl Postgres {
     }
 
     pub(super) async fn insert_initial_request(
+        &self,
         transaction: &mut Transaction<'_, SqlPostgres>,
         stored: &Stored,
     ) -> Result<(), scheduler::Error> {
@@ -91,9 +92,9 @@ impl Postgres {
         let result = sqlx::query::<SqlPostgres>(
             "INSERT INTO requests \
              (id, task_id, trace_id, node, mode, priority, snapshot, snapshot_hash, state, \
-              version, next_time, leased_by, lease_time, retry_count, max_retry_count, \
-              ack_version, created_time, updated_time) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, '', 0, $11, $12, NULL, \
+              version, next_time, leased_by, lease_time, requeue_count, requeue_limit, \
+              ack_version, namespace, created_time, updated_time) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, '', 0, $11, $12, NULL, $13, \
                      CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
         )
         .bind(&snapshot.id)
@@ -106,8 +107,9 @@ impl Postgres {
         .bind(stored.hash.as_slice())
         .bind(snapshot.version)
         .bind(snapshot.next_time)
-        .bind(snapshot.retry_count)
-        .bind(snapshot.max_retry_count)
+        .bind(snapshot.requeue_count)
+        .bind(snapshot.requeue_limit)
+        .bind(self.namespace())
         .execute(&mut **transaction)
         .await;
         if let Err(error) = result {
@@ -119,7 +121,7 @@ impl Postgres {
             }
             return Err(sql_error(error));
         }
-        enqueue(transaction, snapshot).await
+        enqueue(transaction, &snapshot.id).await
     }
 
     pub(super) async fn enqueue(&self, payload: payload::Payload) -> Result<(), scheduler::Error> {
@@ -136,7 +138,7 @@ impl Postgres {
         let mut locks = stored.iter().collect::<Vec<_>>();
         locks.sort_unstable_by(|left, right| left.snapshot.id.cmp(&right.snapshot.id));
         for request in locks {
-            replay_or_insert_request(&mut transaction, request).await?;
+            replay_or_insert_request(&mut transaction, request, self.namespace()).await?;
         }
         for request in &stored {
             enqueue_initial_request(&mut transaction, request).await?;
@@ -172,6 +174,7 @@ impl Postgres {
         while requests.len() < limit {
             let candidates = scan_candidates(
                 &mut transaction,
+                self.namespace(),
                 now,
                 worker_id,
                 http,
@@ -188,6 +191,7 @@ impl Postgres {
                 cursor = Some(candidate);
                 let Some(row) = lock_candidate(
                     &mut transaction,
+                    self.namespace(),
                     now,
                     worker_id,
                     http,
@@ -275,8 +279,8 @@ impl Postgres {
                     snapshot_hash: row.try_get("snapshot_hash").map_err(sql_error)?,
                     version: next_version,
                     next_time,
-                    retry_count: row.try_get("retry_count").map_err(sql_error)?,
-                    max_retry_count: row.try_get("max_retry_count").map_err(sql_error)?,
+                    requeue_count: row.try_get("requeue_count").map_err(sql_error)?,
+                    requeue_limit: row.try_get("requeue_limit").map_err(sql_error)?,
                     leased_by: worker_id.to_string(),
                     lease_time: now,
                     trace: row.try_get("trace_snapshot").map_err(sql_error)?,
@@ -285,8 +289,8 @@ impl Postgres {
                 match restore(&claimed, &mut traces) {
                     Ok(request) => requests.push(request),
                     Err(error) => {
-                        let retry_limit = snapshot_retry_limit(&claimed);
-                        recover_claim(&mut transaction, &claimed, error.to_string(), retry_limit)
+                        let requeue_limit = snapshot_requeue_limit(&claimed);
+                        recover_claim(&mut transaction, &claimed, error.to_string(), requeue_limit)
                             .await?;
                     }
                 }
@@ -341,11 +345,12 @@ impl Postgres {
                 "SELECT id, task_id, trace_id, node, mode, priority, snapshot, snapshot_hash, \
                         version, leased_by, ack_version \
                  FROM requests \
-                 WHERE state = 1 AND leased_by = $1 \
+                 WHERE state = 1 AND leased_by = $1 AND namespace = $2 \
                  ORDER BY id ASC \
-                 LIMIT $2 FOR UPDATE SKIP LOCKED",
+                 LIMIT $3 FOR UPDATE SKIP LOCKED",
             )
             .bind(worker_id)
+            .bind(self.namespace())
             .bind(MAX_RECOVERY)
             .fetch_all(&mut *transaction)
             .await
@@ -391,20 +396,22 @@ impl Postgres {
         let pending = sqlx::query_scalar::<SqlPostgres, bool>(
             "SELECT EXISTS( \
                  SELECT 1 FROM requests r \
-                 WHERE r.state = 1 \
-                   AND (($1 AND r.mode = 'http') OR ($2 AND r.mode = 'browser')) \
+                 WHERE r.namespace = $1 AND r.state = 1 \
+                   AND (($2 AND r.mode = 'http') OR ($3 AND r.mode = 'browser')) \
                  UNION ALL \
                  SELECT 1 FROM queues q \
-                 INNER JOIN requests r ON r.id = q.request_id AND r.state = 0 \
-                 WHERE (($3 AND q.mode = 'http') OR ($4 AND q.mode = 'browser')) \
+                 INNER JOIN requests r ON r.id = q.request_id AND r.namespace = q.namespace AND r.state = 0 \
+                 WHERE q.namespace = $4 AND (($5 AND q.mode = 'http') OR ($6 AND q.mode = 'browser')) \
                    AND NOT EXISTS ( \
-                       SELECT 1 FROM failed_workers f \
-                       WHERE f.request_id = r.id AND f.worker_id = $5 \
+                       SELECT 1 FROM completions c \
+                       WHERE c.request_id = r.id AND c.worker_id = $7 AND c.state = 3 \
                    ) \
              )",
         )
+        .bind(self.namespace())
         .bind(http)
         .bind(browser)
+        .bind(self.namespace())
         .bind(http)
         .bind(browser)
         .bind(worker_id)
@@ -418,6 +425,7 @@ impl Postgres {
 #[allow(clippy::too_many_arguments)]
 async fn scan_candidates(
     transaction: &mut Transaction<'_, SqlPostgres>,
+    namespace: &str,
     now: i64,
     worker_id: &str,
     http: bool,
@@ -429,17 +437,18 @@ async fn scan_candidates(
         sqlx::query::<SqlPostgres>(
             "SELECT q.priority, q.sequence \
              FROM queues q \
-             INNER JOIN requests r ON r.id = q.request_id \
-             WHERE r.state = 0 AND q.next_time <= $1 \
-               AND (($2 AND q.mode = 'http') OR ($3 AND q.mode = 'browser')) \
+             INNER JOIN requests r ON r.id = q.request_id AND r.namespace = q.namespace \
+             WHERE q.namespace = $1 AND r.state = 0 AND q.next_time <= $2 \
+               AND (($3 AND q.mode = 'http') OR ($4 AND q.mode = 'browser')) \
                AND NOT EXISTS ( \
-                   SELECT 1 FROM failed_workers f \
-                   WHERE f.request_id = r.id AND f.worker_id = $4 \
+                   SELECT 1 FROM completions c \
+                   WHERE c.request_id = r.id AND c.worker_id = $5 AND c.state = 3 \
                ) \
-               AND (q.priority < $5 OR (q.priority = $6 AND q.sequence > $7)) \
+               AND (q.priority < $6 OR (q.priority = $7 AND q.sequence > $8)) \
              ORDER BY q.priority DESC, q.sequence ASC \
-             LIMIT $8",
+             LIMIT $9",
         )
+        .bind(namespace)
         .bind(now)
         .bind(http)
         .bind(browser)
@@ -455,16 +464,17 @@ async fn scan_candidates(
         sqlx::query::<SqlPostgres>(
             "SELECT q.priority, q.sequence \
              FROM queues q \
-             INNER JOIN requests r ON r.id = q.request_id \
-             WHERE r.state = 0 AND q.next_time <= $1 \
-               AND (($2 AND q.mode = 'http') OR ($3 AND q.mode = 'browser')) \
+             INNER JOIN requests r ON r.id = q.request_id AND r.namespace = q.namespace \
+             WHERE q.namespace = $1 AND r.state = 0 AND q.next_time <= $2 \
+               AND (($3 AND q.mode = 'http') OR ($4 AND q.mode = 'browser')) \
                AND NOT EXISTS ( \
-                   SELECT 1 FROM failed_workers f \
-                   WHERE f.request_id = r.id AND f.worker_id = $4 \
+                   SELECT 1 FROM completions c \
+                   WHERE c.request_id = r.id AND c.worker_id = $5 AND c.state = 3 \
                ) \
              ORDER BY q.priority DESC, q.sequence ASC \
-             LIMIT $5",
+             LIMIT $6",
         )
+        .bind(namespace)
         .bind(now)
         .bind(http)
         .bind(browser)
@@ -487,6 +497,7 @@ async fn scan_candidates(
 #[allow(clippy::too_many_arguments)]
 async fn lock_candidate(
     transaction: &mut Transaction<'_, SqlPostgres>,
+    namespace: &str,
     now: i64,
     worker_id: &str,
     http: bool,
@@ -499,19 +510,20 @@ async fn lock_candidate(
         "SELECT q.mode AS queue_mode, q.priority AS queue_priority, \
                 q.next_time AS queue_next_time, \
                 r.id, r.task_id, r.trace_id, r.node, r.mode, r.priority, r.snapshot, \
-                r.snapshot_hash, r.version, r.next_time, r.retry_count, r.max_retry_count, \
+                r.snapshot_hash, r.version, r.next_time, r.requeue_count, r.requeue_limit, \
                 t.snapshot AS trace_snapshot \
          FROM queues q \
-         INNER JOIN requests r ON r.id = q.request_id \
+         INNER JOIN requests r ON r.id = q.request_id AND r.namespace = q.namespace \
          LEFT JOIN traces t ON t.id = r.trace_id \
-         WHERE q.sequence = $1 AND r.state = 0 AND q.next_time <= $2 \
-           AND (($3 AND q.mode = 'http') OR ($4 AND q.mode = 'browser')) \
+         WHERE q.namespace = $1 AND q.sequence = $2 AND r.state = 0 AND q.next_time <= $3 \
+           AND (($4 AND q.mode = 'http') OR ($5 AND q.mode = 'browser')) \
            AND NOT EXISTS ( \
-               SELECT 1 FROM failed_workers f \
-               WHERE f.request_id = r.id AND f.worker_id = $5 \
+               SELECT 1 FROM completions c \
+               WHERE c.request_id = r.id AND c.worker_id = $6 AND c.state = 3 \
            ) \
          FOR UPDATE OF r SKIP LOCKED",
     )
+    .bind(namespace)
     .bind(sequence)
     .bind(now)
     .bind(http)
@@ -626,14 +638,15 @@ async fn validate_trace_ownership(
 async fn replay_or_insert_request(
     transaction: &mut Transaction<'_, SqlPostgres>,
     stored: &Stored,
+    namespace: &str,
 ) -> Result<(), scheduler::Error> {
     let snapshot = &stored.snapshot;
     sqlx::query::<SqlPostgres>(
         "INSERT INTO requests \
          (id, task_id, trace_id, node, mode, priority, snapshot, snapshot_hash, state, \
-          version, next_time, leased_by, lease_time, retry_count, max_retry_count, \
-          ack_version, created_time, updated_time) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9, '', 0, 0, $10, NULL, \
+          version, next_time, leased_by, lease_time, requeue_count, requeue_limit, \
+          ack_version, namespace, created_time, updated_time) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9, '', 0, 0, $10, NULL, $11, \
                  CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3)) \
          ON CONFLICT (id) DO NOTHING",
     )
@@ -646,18 +659,24 @@ async fn replay_or_insert_request(
     .bind(&stored.encoded)
     .bind(stored.hash.as_slice())
     .bind(snapshot.next_time)
-    .bind(snapshot.max_retry_count)
+    .bind(snapshot.requeue_limit)
+    .bind(namespace)
     .execute(&mut **transaction)
     .await
     .map_err(sql_error)?;
 
     let current = sqlx::query_scalar::<SqlPostgres, Vec<u8>>(
-        "SELECT snapshot_hash FROM requests WHERE id = $1 FOR UPDATE",
+        "SELECT snapshot_hash FROM requests WHERE id = $1 AND namespace = $2 FOR UPDATE",
     )
     .bind(&snapshot.id)
-    .fetch_one(&mut **transaction)
+    .bind(namespace)
+    .fetch_optional(&mut **transaction)
     .await
-    .map_err(sql_error)?;
+    .map_err(sql_error)?
+    .ok_or_else(|| scheduler::Error::IdentityMismatch {
+        id: snapshot.id.clone(),
+        field: "namespace",
+    })?;
     if current.as_slice() != stored.hash {
         return Err(scheduler::Error::Message(format!(
             "Request id conflicts with existing Snapshot: {}",
@@ -676,10 +695,10 @@ async fn enqueue_initial_request(
     // fields. Replays of processing, retried, or terminal Requests stay no-op.
     sqlx::query::<SqlPostgres>(
         "INSERT INTO queues \
-         (request_id, mode, priority, next_time, created_time, updated_time) \
-         SELECT id, mode, priority, next_time, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3) \
+         (request_id, namespace, mode, priority, next_time, created_time, updated_time) \
+         SELECT id, namespace, mode, priority, next_time, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3) \
          FROM requests \
-         WHERE id = $1 AND state = 0 AND version = 0 AND retry_count = 0 \
+         WHERE id = $1 AND state = 0 AND version = 0 AND requeue_count = 0 \
            AND leased_by = '' AND lease_time = 0 \
          ON CONFLICT (request_id) DO NOTHING",
     )
@@ -690,22 +709,25 @@ async fn enqueue_initial_request(
     Ok(())
 }
 
-async fn enqueue(
+pub(super) async fn enqueue(
     transaction: &mut Transaction<'_, SqlPostgres>,
-    snapshot: &net::request::Snapshot,
+    id: &str,
 ) -> Result<(), scheduler::Error> {
-    sqlx::query::<SqlPostgres>(
+    let result = sqlx::query::<SqlPostgres>(
         "INSERT INTO queues \
-         (request_id, mode, priority, next_time, created_time, updated_time) \
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
+         (request_id, namespace, mode, priority, next_time, created_time, updated_time) \
+         SELECT id, namespace, mode, priority, next_time, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3) \
+         FROM requests WHERE id = $1 AND state = 0",
     )
-    .bind(&snapshot.id)
-    .bind(mode(&snapshot.mode))
-    .bind(snapshot.priority)
-    .bind(snapshot.next_time)
+    .bind(id)
     .execute(&mut **transaction)
     .await
     .map_err(sql_error)?;
+    if result.rows_affected() != 1 {
+        return Err(scheduler::Error::Message(format!(
+            "Request is not pending: {id}"
+        )));
+    }
     Ok(())
 }
 
@@ -721,7 +743,7 @@ async fn recover_worker_request(
 
     if !request.acknowledged {
         sqlx::query::<SqlPostgres>(
-            "UPDATE requests SET state = 0, retry_count = 0, next_time = 0, leased_by = '', \
+            "UPDATE requests SET state = 0, requeue_count = 0, next_time = 0, leased_by = '', \
                     lease_time = 0, ack_version = NULL, updated_time = CURRENT_TIMESTAMP(3) \
              WHERE id = $1 AND state = 1 AND version = $2 AND leased_by = $3",
         )
@@ -731,11 +753,11 @@ async fn recover_worker_request(
         .execute(&mut **transaction)
         .await
         .map_err(sql_error)?;
-        enqueue_values(transaction, &request.id, &request.mode, request.priority, 0).await?;
+        enqueue(transaction, &request.id).await?;
         return Ok(());
     }
 
-    let Some(max_retry_count) = trusted_retry_limit(
+    let Some(requeue_limit) = trusted_requeue_limit(
         &request.snapshot,
         &request.snapshot_hash,
         &request.id,
@@ -753,7 +775,6 @@ async fn recover_worker_request(
         .await;
     };
 
-    record_failed_worker(transaction, &request.id, &request.leased_by).await?;
     record_failure(
         transaction,
         &request.id,
@@ -767,19 +788,19 @@ async fn recover_worker_request(
     .await?;
 
     sqlx::query::<SqlPostgres>(
-        "UPDATE requests SET state = 0, retry_count = 0, max_retry_count = $1, \
+        "UPDATE requests SET state = 0, requeue_count = 0, requeue_limit = $1, \
                 next_time = 0, leased_by = '', lease_time = 0, ack_version = NULL, \
                 updated_time = CURRENT_TIMESTAMP(3) \
          WHERE id = $2 AND state = 1 AND version = $3 AND leased_by = $4",
     )
-    .bind(max_retry_count)
+    .bind(requeue_limit)
     .bind(&request.id)
     .bind(request.version)
     .bind(&request.leased_by)
     .execute(&mut **transaction)
     .await
     .map_err(sql_error)?;
-    enqueue_values(transaction, &request.id, &request.mode, request.priority, 0).await?;
+    enqueue(transaction, &request.id).await?;
     Ok(())
 }
 
@@ -788,8 +809,9 @@ async fn failed_workers(
     request_id: &str,
 ) -> Result<Vec<String>, scheduler::Error> {
     let rows = sqlx::query::<SqlPostgres>(
-        "SELECT worker_id FROM failed_workers \
-         WHERE request_id = $1 ORDER BY position ASC",
+        "SELECT worker_id FROM completions \
+         WHERE request_id = $1 AND state = 3 AND worker_id <> '' \
+         GROUP BY worker_id ORDER BY MIN(version)",
     )
     .bind(request_id)
     .fetch_all(&mut **transaction)
@@ -830,8 +852,8 @@ fn restore(
         ("mode", snapshot.mode == stored_mode),
         ("priority", snapshot.priority == claimed.priority),
         (
-            "max_retry_count",
-            snapshot.max_retry_count == claimed.max_retry_count,
+            "requeue_limit",
+            snapshot.requeue_limit == claimed.requeue_limit,
         ),
     ] {
         if !matches {
@@ -844,8 +866,8 @@ fn restore(
 
     snapshot.version = claimed.version;
     snapshot.next_time = claimed.next_time;
-    snapshot.retry_count = claimed.retry_count;
-    snapshot.max_retry_count = claimed.max_retry_count;
+    snapshot.requeue_count = claimed.requeue_count;
+    snapshot.requeue_limit = claimed.requeue_limit;
     snapshot.failed_workers = claimed.failed_workers.clone();
     snapshot.state = net::State::Pending;
     snapshot.leased_by.clear();
@@ -887,8 +909,8 @@ fn restore(
     request.leased_by = claimed.leased_by.clone();
     request.lease_time = claimed.lease_time;
     request.mode = stored_mode;
-    request.retry_count = claimed.retry_count;
-    request.max_retry_count = claimed.max_retry_count;
+    request.requeue_count = claimed.requeue_count;
+    request.requeue_limit = claimed.requeue_limit;
     request.failed_workers = claimed.failed_workers.clone();
     Ok(request)
 }
@@ -922,24 +944,23 @@ async fn recover_claim(
     transaction: &mut Transaction<'_, SqlPostgres>,
     claimed: &Claimed,
     reason: String,
-    max_retry_count: Option<i32>,
+    requeue_limit: Option<i32>,
 ) -> Result<(), scheduler::Error> {
-    let Some(max_retry_count) = max_retry_count else {
+    let Some(requeue_limit) = requeue_limit else {
         return quarantine_claim(transaction, claimed, &reason).await;
     };
-    let should_retry = claimed.retry_count < max_retry_count;
-    let retry = if should_retry {
+    let should_requeue = claimed.requeue_count < requeue_limit;
+    let requeue_count = if should_requeue {
         claimed
-            .retry_count
+            .requeue_count
             .checked_add(1)
             .ok_or_else(|| scheduler::Error::InvalidRequest {
                 id: claimed.id.clone(),
-                message: format!("{reason}; request retry overflow"),
+                message: format!("{reason}; request requeue overflow"),
             })?
     } else {
-        claimed.retry_count
+        claimed.requeue_count
     };
-    record_failed_worker(transaction, &claimed.id, &claimed.leased_by).await?;
     record_failure(
         transaction,
         &claimed.id,
@@ -952,33 +973,33 @@ async fn recover_claim(
     )
     .await?;
 
-    if should_retry {
+    if should_requeue {
         sqlx::query::<SqlPostgres>(
-            "UPDATE requests SET state = 0, retry_count = $1, max_retry_count = $2, \
+            "UPDATE requests SET state = 0, requeue_count = $1, requeue_limit = $2, \
                     next_time = 0, \
                     leased_by = '', lease_time = 0, ack_version = NULL, \
                     updated_time = CURRENT_TIMESTAMP(3) \
              WHERE id = $3 AND state = 1 AND version = $4 AND leased_by = $5",
         )
-        .bind(retry)
-        .bind(max_retry_count)
+        .bind(requeue_count)
+        .bind(requeue_limit)
         .bind(&claimed.id)
         .bind(claimed.version)
         .bind(&claimed.leased_by)
         .execute(&mut **transaction)
         .await
         .map_err(sql_error)?;
-        enqueue_values(transaction, &claimed.id, &claimed.mode, claimed.priority, 0).await?;
+        enqueue(transaction, &claimed.id).await?;
     } else {
         sqlx::query::<SqlPostgres>(
-            "UPDATE requests SET state = 3, retry_count = $1, max_retry_count = $2, \
+            "UPDATE requests SET state = 3, requeue_count = $1, requeue_limit = $2, \
                     next_time = 0, \
                     leased_by = '', lease_time = 0, ack_version = NULL, \
                     updated_time = CURRENT_TIMESTAMP(3) \
              WHERE id = $3 AND state = 1 AND version = $4 AND leased_by = $5",
         )
-        .bind(retry)
-        .bind(max_retry_count)
+        .bind(requeue_count)
+        .bind(requeue_limit)
         .bind(&claimed.id)
         .bind(claimed.version)
         .bind(&claimed.leased_by)
@@ -989,8 +1010,8 @@ async fn recover_claim(
     Ok(())
 }
 
-fn snapshot_retry_limit(claimed: &Claimed) -> Option<i32> {
-    trusted_retry_limit(
+fn snapshot_requeue_limit(claimed: &Claimed) -> Option<i32> {
+    trusted_requeue_limit(
         &claimed.snapshot,
         &claimed.snapshot_hash,
         &claimed.id,
@@ -1003,7 +1024,7 @@ fn snapshot_retry_limit(claimed: &Claimed) -> Option<i32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn trusted_retry_limit(
+fn trusted_requeue_limit(
     encoded: &Value,
     expected_hash: &[u8],
     id: &str,
@@ -1022,8 +1043,8 @@ fn trusted_retry_limit(
         && snapshot.node == node
         && mode(&snapshot.mode) == stored_mode
         && snapshot.priority == priority
-        && (0..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count);
-    matches.then_some(snapshot.max_retry_count)
+        && (0..=net::request::MAX_REQUEUES).contains(&snapshot.requeue_limit);
+    matches.then_some(snapshot.requeue_limit)
 }
 
 async fn quarantine_claim(
@@ -1133,47 +1154,6 @@ async fn fail_unclaimable(
     Ok(())
 }
 
-async fn record_failed_worker(
-    transaction: &mut Transaction<'_, SqlPostgres>,
-    request_id: &str,
-    worker_id: &str,
-) -> Result<(), scheduler::Error> {
-    if worker_id.is_empty() {
-        return Ok(());
-    }
-    let positions = sqlx::query::<SqlPostgres>(
-        "SELECT worker_id, position FROM failed_workers \
-         WHERE request_id = $1 ORDER BY position FOR UPDATE",
-    )
-    .bind(request_id)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(sql_error)?;
-    for row in &positions {
-        if decode::string(row, "worker_id")? == worker_id {
-            return Ok(());
-        }
-    }
-    let position = positions
-        .last()
-        .map(|row| row.get::<i32, _>("position"))
-        .unwrap_or_default()
-        .checked_add(1)
-        .ok_or_else(|| scheduler::Error::Message("failed Worker position overflow".to_string()))?;
-    sqlx::query::<SqlPostgres>(
-        "INSERT INTO failed_workers \
-         (request_id, worker_id, position, created_time, updated_time) \
-         VALUES ($1, $2, $3, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
-    )
-    .bind(request_id)
-    .bind(worker_id)
-    .bind(position)
-    .execute(&mut **transaction)
-    .await
-    .map_err(sql_error)?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn record_failure(
     transaction: &mut Transaction<'_, SqlPostgres>,
@@ -1200,28 +1180,6 @@ async fn record_failure(
     .bind(node)
     .bind(worker_id)
     .bind(reason)
-    .execute(&mut **transaction)
-    .await
-    .map_err(sql_error)?;
-    Ok(())
-}
-
-async fn enqueue_values(
-    transaction: &mut Transaction<'_, SqlPostgres>,
-    id: &str,
-    mode: &str,
-    priority: i32,
-    next_time: i64,
-) -> Result<(), scheduler::Error> {
-    sqlx::query::<SqlPostgres>(
-        "INSERT INTO queues \
-         (request_id, mode, priority, next_time, created_time, updated_time) \
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
-    )
-    .bind(id)
-    .bind(mode)
-    .bind(priority)
-    .bind(next_time)
     .execute(&mut **transaction)
     .await
     .map_err(sql_error)?;

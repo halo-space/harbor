@@ -15,7 +15,7 @@ const EASTMONEY_URL: &str = concat!(
 async fn eastmoney_json_selector_smoke() {
     let mut request = net::Request::follow(EASTMONEY_URL)
         .unwrap()
-        .max_body_bytes(1024 * 1024);
+        .with_max_body_bytes(1024 * 1024);
     request.timeout = Some(10_000);
     let response = Http::new().fetch(request).await.unwrap();
 

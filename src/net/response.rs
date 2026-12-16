@@ -463,9 +463,9 @@ mod tests {
         let mut response = html_response("response-body-secret");
         let mut request = Request::follow("https://example.com/private?api_key=request-secret")
             .unwrap()
-            .header("authorization", "request-header-secret")
+            .with_header("authorization", "request-header-secret")
             .unwrap()
-            .cookie("session", "request-cookie-secret")
+            .with_cookie("session", "request-cookie-secret")
             .unwrap();
         request.url =
             "https://request-user:request-password@example.com/private?api_key=request-secret"

@@ -35,7 +35,7 @@ async fn ready_events_follow_release_retry_and_terminal_settlement() {
     assert_clear(&server, &namespace, "released").await;
 
     let mut retried = request::new("retried", "https://example.com/retried");
-    retried.max_retry_count = 2;
+    retried.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![retried]))
         .await
@@ -52,7 +52,7 @@ async fn ready_events_follow_release_retry_and_terminal_settlement() {
     assert_clear(&server, &namespace, "retried").await;
 
     let mut terminal = request::new("terminal", "https://example.com/terminal");
-    terminal.max_retry_count = 0;
+    terminal.requeue_limit = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![terminal]))
         .await
@@ -119,7 +119,7 @@ async fn malformed_ready_member_clears_its_referenced_event() {
 
     let mut damaged = request::new("damaged", "https://example.com/damaged");
     damaged.priority = 20;
-    damaged.max_retry_count = 1;
+    damaged.requeue_limit = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![
             damaged,
@@ -187,7 +187,7 @@ async fn dangling_terminal_member_clears_exclusions_before_pending_is_reused() {
     super::run::init(&scheduler).await;
 
     let mut stale = request::new("stale", "https://example.com/stale");
-    stale.max_retry_count = 2;
+    stale.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![stale]))
         .await

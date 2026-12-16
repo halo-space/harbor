@@ -8,6 +8,81 @@ use harbor::net::Request;
 const DEFAULT_URL: &str = "redis://127.0.0.1:6379";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
+struct Articles(harbor::Tx, String);
+
+impl harbor::Spider for Articles {
+    type Item = harbor::item::Map;
+
+    fn name(&self) -> &str {
+        &self.1
+    }
+
+    fn tx(&self) -> &harbor::Tx {
+        &self.0
+    }
+
+    async fn start(&self) -> Result<(), harbor::Error> {
+        use harbor::Item;
+        use serde_json::json;
+
+        let article = |title: &str| {
+            let mut item = harbor::item::Map::new(harbor::item::Values::from([
+                ("code".into(), json!(42)),
+                ("title".into(), json!(title)),
+            ]));
+            item.middlewares_mut().extend([
+                Spec::new("dedup")
+                    .hook("before_item")
+                    .args(json!({"key": ["$item.code"]})),
+                Spec::new("validate")
+                    .hook("before_item")
+                    .args(json!({"required": ["title"]})),
+            ]);
+            item
+        };
+        self.tx().item(vec![article("")]).await?;
+        self.tx()
+            .item(vec![article("corrected"), article("duplicate")])
+            .await?;
+        self.tx().item(vec![article("later")]).await
+    }
+}
+
+#[tokio::test]
+async fn item_dedup_only_records_successful_submissions() {
+    let Some(url) = redis_url().await else {
+        return;
+    };
+    let task = unique("articles");
+    let store = halo_harbor_contrib::store::redis::Redis::new(&url)
+        .unwrap()
+        .with_namespace(&task)
+        .unwrap();
+    let queue = store.topic_key("articles");
+    let key = bucket(&task, "items");
+    let mut engine = harbor::engine::Engine::new()
+        .with_spider(move |tx| Articles(tx, task))
+        .with_topic("articles")
+        .with_store(store)
+        .with_middleware(
+            "dedup",
+            Dedup::new(&url, Options::new(10_000, 0.001).unwrap()).unwrap(),
+        )
+        .build();
+    engine.idle().await.unwrap();
+    let rows: Vec<String> = redis::cmd("LRANGE")
+        .arg(&queue)
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut connection(&url).await)
+        .await
+        .unwrap();
+    clear(&url, &[&key, &queue]).await;
+    assert_eq!(rows.len(), 1);
+    let record: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+    assert_eq!(record["data"]["title"], "corrected");
+}
+
 #[tokio::test]
 async fn concurrent_checks_do_not_record_a_fingerprint_before_push() {
     let Some(url) = redis_url().await else {
@@ -225,7 +300,7 @@ fn spec() -> Spec {
 fn request(task: &str, node: &str) -> Request {
     let mut request = Request::follow("https://example.com/article")
         .unwrap()
-        .node(node);
+        .with_node(node);
     request.task_id = task.to_string();
     request
 }

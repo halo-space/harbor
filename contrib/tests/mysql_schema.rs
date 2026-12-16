@@ -26,7 +26,6 @@ async fn installs_the_scheduler_schema_in_an_isolated_database() {
         tables,
         [
             "completions",
-            "failed_workers",
             "queues",
             "requests",
             "trace_stats",

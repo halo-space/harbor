@@ -24,14 +24,14 @@ async fn worker_cursors_pass_excluded_pages_and_finish_when_none_are_eligible() 
                 &format!("https://example.com/excluded/{index}"),
             );
             request.priority = 10;
-            request.max_retry_count = 2;
+            request.requeue_limit = 2;
             request
         })
         .collect::<Vec<_>>();
     let delayed_id = "excluded-delayed";
     let mut delayed = request::new(delayed_id, "https://example.com/excluded/delayed");
     delayed.next_time = now_millis() + 60_000;
-    delayed.max_retry_count = 2;
+    delayed.requeue_limit = 2;
     requests.push(delayed);
     let eligible_id = "eligible-after-excluded-page";
     requests.push(request::new(
@@ -116,7 +116,7 @@ async fn a_new_high_priority_request_invalidates_an_exclusion_cursor() {
                 &format!("https://example.com/priority-excluded/{index}"),
             );
             request.priority = 10;
-            request.max_retry_count = 2;
+            request.requeue_limit = 2;
             request
         })
         .collect::<Vec<_>>();
@@ -268,7 +268,7 @@ async fn an_unresolved_mode_cannot_be_skipped_for_a_lower_priority_mode() {
                 &format!("https://example.com/http-excluded/{index}"),
             );
             request.priority = 100;
-            request.max_retry_count = 2;
+            request.requeue_limit = 2;
             request
         })
         .collect::<Vec<_>>();
@@ -498,7 +498,7 @@ fn excluded(prefix: &str, count: usize, priority: i32) -> Vec<net::Request> {
                 &format!("https://example.com/{prefix}/{index}"),
             );
             request.priority = priority;
-            request.max_retry_count = 2;
+            request.requeue_limit = 2;
             request
         })
         .collect()
@@ -530,7 +530,7 @@ fn exclude(pipe: &mut redis::Pipeline, namespace: &str, id: &str, mode: &str) {
         .collect::<String>();
     pipe.cmd("HSET")
         .arg(&request)
-        .arg("retry_count")
+        .arg("requeue_count")
         .arg(1)
         .ignore()
         .cmd("RPUSH")

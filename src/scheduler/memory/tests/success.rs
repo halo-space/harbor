@@ -75,7 +75,7 @@ async fn success_rejects_negative_stats_without_settling() {
 async fn accepted_failure_remains_idempotent_after_a_later_success() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

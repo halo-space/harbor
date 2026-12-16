@@ -9,6 +9,8 @@ mod mysql {
     mod restart;
     mod server;
     mod settlement;
+    #[path = "../support/scheduler/sql_namespace.rs"]
+    mod sql_namespace;
     #[path = "../support/scheduler/sql_restart.rs"]
     mod sql_restart;
     mod worker;

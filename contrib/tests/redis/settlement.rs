@@ -19,7 +19,7 @@ async fn settlement_rejects_a_scheduler_that_does_not_own_the_lease() {
         "lease-owner-failure",
         "https://example.com/lease-owner-failure",
     );
-    failed.max_retry_count = 1;
+    failed.requeue_limit = 1;
     owner
         .push(payload::Payload::new().requests(vec![
             request::new("lease-owner-ack", "https://example.com/lease-owner-ack"),
@@ -102,7 +102,7 @@ async fn settlement_rejects_a_scheduler_that_does_not_own_the_lease() {
 }
 
 #[tokio::test]
-async fn retryable_failure_does_not_duplicate_stats() {
+async fn requeued_failure_does_not_duplicate_stats() {
     let Some(server) = server::Handle::connect().await else {
         return;
     };
@@ -114,7 +114,7 @@ async fn retryable_failure_does_not_duplicate_stats() {
     super::run::init(&scheduler).await;
 
     let mut request = request::new("stats-retry-request", "https://example.com/stats-retry");
-    request.max_retry_count = 1;
+    request.requeue_limit = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

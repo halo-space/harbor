@@ -1,24 +1,29 @@
-use crate::downloader::{self, browser::Browser, http::Http};
+use crate::downloader::browser::{Browser, CookieStore, MemoryCookieStore};
+use crate::downloader::{self, http::Http};
 use crate::net::{self, Mode};
 
-pub struct Downloader {
+pub struct Downloader<C = MemoryCookieStore> {
     http: Http,
-    browser: Browser,
+    browser: Browser<C>,
 }
 
 impl Downloader {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<C: CookieStore> Downloader<C> {
     pub fn with_http(mut self, http: Http) -> Self {
         self.http = http;
         self
     }
 
-    pub fn with_browser(mut self, browser: Browser) -> Self {
-        self.browser = browser;
-        self
+    pub fn with_browser<Next: CookieStore>(self, browser: Browser<Next>) -> Downloader<Next> {
+        Downloader {
+            http: self.http,
+            browser,
+        }
     }
 }
 
@@ -31,7 +36,7 @@ impl Default for Downloader {
     }
 }
 
-impl downloader::Download for Downloader {
+impl<C: CookieStore> downloader::Download for Downloader<C> {
     async fn open(&self) -> Result<(), downloader::Error> {
         if let Err(error) = self.http.open().await {
             let _ = self.http.close().await;
@@ -68,8 +73,8 @@ mod tests {
     async fn rejects_non_get_browser_requests_before_starting_a_session() {
         let request = net::Request::follow("https://example.com")
             .unwrap()
-            .mode(Mode::Browser)
-            .method(net::Method::Post);
+            .with_mode(Mode::Browser)
+            .with_method(net::Method::Post);
 
         let downloader = Downloader::new();
         downloader.open().await.unwrap();

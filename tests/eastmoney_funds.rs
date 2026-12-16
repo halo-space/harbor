@@ -160,10 +160,10 @@ async fn eastmoney_fund_rules_run_full_graph() {
 async fn real_http_keyword_post_round_trip() {
     let request = Request::follow("https://httpbin.org/post")
         .unwrap()
-        .method(Method::Post)
-        .header("Content-Type", "application/json")
+        .with_method(Method::Post)
+        .with_header("Content-Type", "application/json")
         .unwrap()
-        .body(Body::Json(serde_json::json!({"query": "Rust"})));
+        .with_body(Body::Json(serde_json::json!({"query": "Rust"})));
     let response = Http::new().fetch(request).await.unwrap();
     assert_eq!(response.status.0, 200);
 

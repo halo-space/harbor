@@ -173,7 +173,7 @@ mod tests {
         let mut request =
             crate::net::Request::follow("https://EXAMPLE.com/article?b=2&a=1#section")
                 .unwrap()
-                .node("detail");
+                .with_node("detail");
         request.task_id = "task-1".to_string();
         request
     }

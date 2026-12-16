@@ -10,7 +10,8 @@ publish = false
 macros = { package = "halo-harbor-macros", path = "../macros" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-halo = { package = "halo-harbor", path = "..", version = "0.3.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "0.6.0" }
+halo = { package = "halo-harbor", path = "..", version = "0.4.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "0.7.0" }
 tokio = { workspace = true }
-worker = { package = "halo-harbor-worker", path = "../worker", version = "0.4.0" }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+worker = { package = "halo-harbor-worker", path = "../worker", version = "0.5.0" }

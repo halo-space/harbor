@@ -366,7 +366,7 @@ impl Worker {
         .bind(version)
         .bind(modes)
         .bind(concurrency_value)
-        .bind(database_claim_limit(self.config.claim_limit)?)
+        .bind(claim_limit)
         .bind(heartbeat_timeout)
         .bind(now)
         .bind(&token)

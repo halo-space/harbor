@@ -62,10 +62,7 @@ where
                 }
                 if let Some(each) = &edge.each {
                     let values = value::resolve_path(each, &context)?;
-                    let values = values.as_array().ok_or_else(|| {
-                        crate::Error::message(format!("item.each must resolve to an array: {each}"))
-                    })?;
-                    for value in values {
+                    for value in value::each(&values) {
                         let item_context = value::Context {
                             request: context.request,
                             response: context.response,
@@ -567,6 +564,27 @@ graph:
             .unwrap_err();
 
         assert!(matches!(error, crate::Error::Selector(_)));
+    }
+
+    #[tokio::test]
+    async fn each_handles_empty_single_and_multiple_matches_without_a_field_default() {
+        let spec = serde_json::from_value::<crate::graph::rules::FieldsConfig>(serde_json::json!({
+            "fields": {"rows": {"extractors": [{"kind": "css", "expr": "li"}]}}
+        }))
+        .unwrap();
+        for (html, expected) in [
+            ("<ul></ul>", vec![]),
+            ("<li>A</li>", vec!["A"]),
+            ("<li>A</li><li>B</li>", vec!["A", "B"]),
+        ] {
+            let fields = field::parse(&spec.fields, &response(html)).await.unwrap();
+            let rows = super::value::each(&fields["rows"]);
+            let titles: Vec<_> = rows
+                .iter()
+                .map(|row| row["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, expected);
+        }
     }
 
     #[tokio::test]

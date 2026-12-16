@@ -80,6 +80,15 @@ pub(super) fn scalar(value: &Value) -> Result<String, crate::Error> {
     }
 }
 
+/// A selector returns a single value for one match, not a one-element array.
+pub(super) fn each(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(values) => values,
+        value if is_empty(value) => &[],
+        value => std::slice::from_ref(value),
+    }
+}
+
 pub(super) fn is_empty(value: &Value) -> bool {
     match value {
         Value::Null => true,

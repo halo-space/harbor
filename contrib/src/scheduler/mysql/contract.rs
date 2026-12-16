@@ -18,6 +18,7 @@ use super::worker::Worker;
 pub struct MySql {
     options: MySqlConnectOptions,
     database: String,
+    namespace: String,
     pool: Mutex<Option<MySqlPool>>,
     pub(super) lease: scheduler::Lease,
     pub(super) worker: Worker,
@@ -45,6 +46,7 @@ impl MySql {
         Ok(Self {
             options,
             database: database.to_string(),
+            namespace: crate::scheduler::NAMESPACE.to_string(),
             pool: Mutex::new(None),
             lease: scheduler::Lease::default(),
             worker: Worker::new(),
@@ -52,6 +54,20 @@ impl MySql {
             lifecycle: Mutex::new(()),
             activity: RwLock::new(()),
         })
+    }
+
+    /// Selects the Request queue. Worker, Trace and Request IDs remain database-wide.
+    pub fn with_namespace(
+        mut self,
+        namespace: impl Into<String>,
+    ) -> Result<Self, scheduler::Error> {
+        self.require_configurable()?;
+        self.namespace = crate::scheduler::namespace(namespace)?;
+        Ok(self)
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
     }
 
     pub fn with_lease(mut self, lease: scheduler::Lease) -> Result<Self, scheduler::Error> {

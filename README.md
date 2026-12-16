@@ -39,7 +39,7 @@ cargo run -p examples --bin rules
 The examples also include a real fund data graph: `examples/rules-eastmoney-funds-daily.yaml`
 collects the paged ranking plus daily detail pages, while
 `examples/rules-eastmoney-funds-history.yaml` is intended for one initial historical-net-value
-run. The daily/one-time schedule is created by the external Scheduler or Cron service; the Rules DSL
+run. The daily/one-time schedule is created by the external task producer or Cron service; the Rules DSL
 only describes the Request graph.
 
 The Worker example is [examples/src/bin/worker.rs](examples/src/bin/worker.rs). It uses the Redis
@@ -49,6 +49,9 @@ Scheduler and Redis Load, then stays alive waiting for task configurations:
 HARBOR_REDIS_URL=redis://127.0.0.1:6379 \
 HARBOR_WORKER_ID=worker-01 \
 cargo run -p examples --bin worker
+
+# In a second terminal, submit one configuration to the same Redis instance.
+HARBOR_REDIS_URL=redis://127.0.0.1:6379 cargo run -p examples --bin submit
 ```
 
 The Cron or task producer writes validated `load::Message` values to the `harbor:task-config` Redis
@@ -80,9 +83,9 @@ For an external application, the core runtime and contrib implementations are se
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.3.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.6.0" }
-worker = { package = "halo-harbor-worker", version = "0.4.0" }
+halo = { package = "halo-harbor", version = "0.4.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
+worker = { package = "halo-harbor-worker", version = "0.5.0" }
 ```
 
 Use the core and contrib APIs through their respective crate roots:
@@ -144,5 +147,5 @@ cargo test --test x_account -- --ignored --nocapture
 
 Browser tests require `WEBDRIVER_URL`; X API account tests require `X_USERNAME` and `X_BEARER_TOKEN`. A failure in an external acceptance test only reports an issue with that real service or environment; it does not indicate a failure in the default deterministic test suite.
 
-Published versions are `halo-harbor 0.3.0`, `halo-harbor-contrib 0.6.0`,
-`halo-harbor-macros 0.1.11`, and `halo-harbor-worker 0.4.0`. The project uses the MIT license.
+Published versions are `halo-harbor 0.4.0`, `halo-harbor-contrib 0.7.0`,
+`halo-harbor-macros 0.2.0`, and `halo-harbor-worker 0.5.0`. The project uses the MIT license.

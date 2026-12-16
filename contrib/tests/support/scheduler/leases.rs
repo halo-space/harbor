@@ -18,7 +18,7 @@ where
     open_run(&scheduler).await;
     ack_does_not_extend_the_lease(&scheduler, lease.timeout(), timing).await;
     refresh_extends_the_active_lease(&scheduler, lease.timeout(), timing).await;
-    unacknowledged_expiry_preserves_queue_retry(&scheduler, lease.timeout(), timing).await;
+    unacknowledged_expiry_preserves_requeue_count(&scheduler, lease.timeout(), timing).await;
     close(&scheduler).await;
 }
 
@@ -27,7 +27,7 @@ where
     S: Scheduler,
 {
     let mut original = request("lease-ack", "https://example.com/lease/ack");
-    original.max_retry_count = 3;
+    original.requeue_limit = 3;
     scheduler
         .push(payload::Payload::new().requests(vec![original]))
         .await
@@ -60,7 +60,7 @@ where
     S: Scheduler,
 {
     let mut original = request("lease-refresh", "https://example.com/lease/refresh");
-    original.max_retry_count = 3;
+    original.requeue_limit = 3;
     scheduler
         .push(payload::Payload::new().requests(vec![original]))
         .await
@@ -86,7 +86,7 @@ where
     );
 }
 
-async fn unacknowledged_expiry_preserves_queue_retry<S>(
+async fn unacknowledged_expiry_preserves_requeue_count<S>(
     scheduler: &S,
     timeout: Duration,
     timing: Timing,
@@ -97,7 +97,7 @@ async fn unacknowledged_expiry_preserves_queue_retry<S>(
         "lease-unacknowledged",
         "https://example.com/lease/unacknowledged",
     );
-    original.max_retry_count = 3;
+    original.requeue_limit = 3;
     scheduler
         .push(payload::Payload::new().requests(vec![original]))
         .await

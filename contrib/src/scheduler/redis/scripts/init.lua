@@ -130,9 +130,8 @@ for index, request in ipairs(requests) do
         'next_time', request.next_time,
         'leased_by', '',
         'lease_time', '0',
-        'retry_count', request.retry_count,
-        'retry_limit', request.max_retry_count,
-        'max_retry_count', request.max_retry_count,
+        'requeue_count', request.requeue_count,
+        'requeue_limit', request.requeue_limit,
         'ack_version', '',
         'created_time', now,
         'updated_time', now)

@@ -96,7 +96,7 @@ impl RetryingRequestSpider {
         let request = response
             .follow("/child")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-            .node(Self::child);
+            .with_node(Self::child);
         self.tx.request(vec![request]).await?;
 
         if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1740,8 +1740,8 @@ impl downloader::Download for RetryDownload {
         self.attempts
             .lock()
             .unwrap()
-            .push((request.version, request.retry_count));
-        if request.retry_count == 0 {
+            .push((request.version, request.requeue_count));
+        if request.requeue_count == 0 {
             Err(downloader::Error::UnsupportedMode(
                 "first attempt fails".to_string(),
             ))
@@ -2659,7 +2659,7 @@ impl TestSpider {
         if !response.url.contains("/ok") {
             let next = net::Request::follow("https://example.com/detail")
                 .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-                .node(Self::detail);
+                .with_node(Self::detail);
             self.tx.request(vec![next]).await?;
         }
 
@@ -4218,7 +4218,7 @@ async fn engine_retries_the_same_failure_payload_after_a_lost_response() {
     };
     init_run(&scheduler).await;
     let mut request = bound_request("https://example.com/retry");
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

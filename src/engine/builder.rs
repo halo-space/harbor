@@ -99,17 +99,8 @@ impl<S, D, P, O> Engine<S, D, P, O> {
 
     pub fn with_rules(self, config: config::Config) -> super::rules::Rules<S, D, P, O> {
         super::rules::Rules {
-            scheduler: self.scheduler,
-            downloader: self.downloader,
-            spider: self.spider,
-            store: self.store,
+            engine: self,
             config,
-            registry: self.registry,
-            schemas: self.schemas,
-            ai: self.ai,
-            middlewares: self.middlewares,
-            load: self.load,
-            topic: self.topic,
         }
     }
 
@@ -183,22 +174,31 @@ where
     P: Any + harbor::Spider + 'static,
     O: crate::item::Store + 'static,
 {
-    pub fn build(self) -> Runtime<S, D, engine::executor::Executor<P>, engine::code::Init, O> {
+    pub fn build(mut self) -> Runtime<S, D, engine::executor::Executor<P>, engine::code::Init, O> {
+        let start = self.load.is_none() && self.scheduler.initializes_run();
+        let attachment = self.attachment.take();
+        let topic = self.topic.clone();
+        self.assemble(|spider| {
+            let trace = start.then(|| {
+                let task_id = spider.name().to_string();
+                let trace_id = crate::trace::next_id();
+                let topic = topic.unwrap_or_else(|| task_id.clone());
+                spider
+                    .tx()
+                    .set_trace(task_id.clone(), trace_id.clone(), topic);
+                (task_id, trace_id, attachment)
+            });
+            engine::code::Init::new(trace)
+        })
+    }
+
+    pub(super) fn assemble<I>(
+        self,
+        init: impl FnOnce(&P) -> I,
+    ) -> Runtime<S, D, engine::executor::Executor<P>, I, O> {
         let (tx, events) = tx::channel(EVENT_LIMIT);
-        let spider = (self.spider)(tx);
-        let trace = (self.load.is_none() && self.scheduler.initializes_run()).then(|| {
-            let task_id = spider.name().to_string();
-            let trace_id = crate::trace::next_id();
-            let topic = self
-                .topic
-                .clone()
-                .unwrap_or_else(|| spider.name().to_string());
-            spider
-                .tx()
-                .set_trace(task_id.clone(), trace_id.clone(), topic);
-            (task_id, trace_id, self.attachment.clone())
-        });
-        let spider = Arc::new(spider);
+        let spider = Arc::new((self.spider)(tx));
+        let init = init(&spider);
         let load = super::load::bind(
             self.load,
             self.topic,
@@ -218,6 +218,6 @@ where
             middlewares: self.middlewares,
             load,
         })
-        .with_init(engine::code::Init::new(trace))
+        .with_init(init)
     }
 }

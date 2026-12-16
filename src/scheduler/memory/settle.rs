@@ -150,12 +150,12 @@ pub(super) fn apply_stats(
     }
 }
 
-pub(super) enum RetryOutcome {
+pub(super) enum Outcome {
     Requeued(Box<net::request::Snapshot>),
     Failed(Option<String>),
 }
 
-pub(super) fn retry(mut request: net::Request, worker_id: &str) -> RetryOutcome {
+pub(super) fn requeue(mut request: net::Request, worker_id: &str) -> Outcome {
     if !request
         .failed_workers
         .iter()
@@ -163,21 +163,21 @@ pub(super) fn retry(mut request: net::Request, worker_id: &str) -> RetryOutcome 
     {
         request.failed_workers.push(worker_id.to_string());
     }
-    if request.retry_count < request.max_retry_count {
-        let Some(retry_count) = request.retry_count.checked_add(1) else {
-            return RetryOutcome::Failed(Some(format!("request retry overflow: {}", request.id)));
+    if request.requeue_count < request.requeue_limit {
+        let Some(requeue_count) = request.requeue_count.checked_add(1) else {
+            return Outcome::Failed(Some(format!("request requeue overflow: {}", request.id)));
         };
-        request.retry_count = retry_count;
+        request.requeue_count = requeue_count;
         request.state = net::State::Pending;
         request.leased_by.clear();
         request.lease_time = 0;
         request.next_time = 0;
         match queue::snapshot(request.clone()) {
-            Ok(snapshot) => RetryOutcome::Requeued(Box::new(snapshot)),
-            Err(error) => RetryOutcome::Failed(Some(format!("Request cannot be queued: {error}"))),
+            Ok(snapshot) => Outcome::Requeued(Box::new(snapshot)),
+            Err(error) => Outcome::Failed(Some(format!("Request cannot be queued: {error}"))),
         }
     } else {
-        RetryOutcome::Failed(None)
+        Outcome::Failed(None)
     }
 }
 

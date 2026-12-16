@@ -308,7 +308,7 @@ mod tests {
             let mut replacement = net::Request::follow(request.url.clone())
                 .unwrap()
                 .with_id(request.id)
-                .node(node);
+                .with_node(node);
             replacement.task_id = request.task_id;
             replacement.trace_id = request.trace_id;
             Ok(middleware::Next::Continue(replacement))
@@ -530,7 +530,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_node_is_rejected_before_domain_resolution_and_download() {
-        let request = claimed("https://outside.example/article").node("missing");
+        let request = claimed("https://outside.example/article").with_node("missing");
         let download = Arc::new(ResponseDownload {
             calls: AtomicUsize::new(0),
         });

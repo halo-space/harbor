@@ -118,7 +118,7 @@ async fn malformed_records_do_not_discard_valid_claims_from_the_same_call() {
         "broken-trace-id",
     );
     broken_trace.priority = 30;
-    broken_trace.max_retry_count = 1;
+    broken_trace.requeue_limit = 1;
     scheduler
         .init(
             "broken-trace-id".to_string(),
@@ -129,10 +129,10 @@ async fn malformed_records_do_not_discard_valid_claims_from_the_same_call() {
         .unwrap();
     let mut broken_request = request::new("broken-request", "https://example.com/broken-request");
     broken_request.priority = 20;
-    broken_request.max_retry_count = 1;
+    broken_request.requeue_limit = 1;
     let mut broken_state = request::new("broken-state", "https://example.com/broken-state");
     broken_state.priority = 25;
-    broken_state.max_retry_count = 1;
+    broken_state.requeue_limit = 1;
     let mut valid = request::new("valid-request", "https://example.com/valid-request");
     valid.priority = 10;
     scheduler
@@ -173,20 +173,38 @@ async fn malformed_records_do_not_discard_valid_claims_from_the_same_call() {
         .query_async::<String>(&mut connection)
         .await
         .unwrap();
-    let trace_retry = redis::cmd("HGET")
+    let trace_requeues = redis::cmd("HGET")
         .arg(key::request(&namespace, "broken-trace"))
-        .arg("retry_count")
+        .arg("requeue_count")
         .query_async::<i32>(&mut connection)
         .await
         .unwrap();
-    assert_eq!(trace_state, "3");
-    assert_eq!(trace_retry, 1);
+    assert_eq!(trace_state, "0");
+    assert_eq!(trace_requeues, 1);
     let trace_failed_workers = redis::cmd("LLEN")
         .arg(key::failed_workers(&namespace, "broken-trace"))
         .query_async::<i64>(&mut connection)
         .await
         .unwrap();
     assert_eq!(trace_failed_workers, 1);
+
+    // Restoring the Trace allows a different Worker to use the last requeue.
+    redis::cmd("HSET")
+        .arg(format!("{namespace}:traces"))
+        .arg("broken-trace-id")
+        .arg(serde_json::to_string(&trace::Snapshot::code("broken-task")).unwrap())
+        .query_async::<usize>(&mut connection)
+        .await
+        .unwrap();
+    assert!(scheduler.next_requests(1).await.unwrap().is_empty());
+    let peer = server.redis_as(&namespace, worker::B);
+    server::open(&peer).await;
+    let restored = peer.next_requests(1).await.unwrap().pop().unwrap();
+    assert_eq!(restored.id, "broken-trace");
+    assert_eq!(restored.requeue_count, 1);
+    assert_eq!(restored.requeue_limit, 1);
+    settlement::succeed(&peer, &restored).await;
+    peer.close().await.unwrap();
 
     for id in ["broken-state", "broken-request"] {
         let state = redis::cmd("HGET")
@@ -214,7 +232,7 @@ async fn failed_recovery_does_not_withhold_a_valid_claim() {
 
     let mut damaged = request::new("failed-recovery", "https://example.com/failed-recovery");
     damaged.priority = 20;
-    damaged.max_retry_count = 3;
+    damaged.requeue_limit = 3;
     let mut valid = request::new(
         "valid-after-recovery",
         "https://example.com/valid-after-recovery",
@@ -229,7 +247,7 @@ async fn failed_recovery_does_not_withhold_a_valid_claim() {
     let damaged_key = key::request(&namespace, "failed-recovery");
     redis::cmd("HSET")
         .arg(&damaged_key)
-        .arg("retry_count")
+        .arg("requeue_count")
         .arg(1)
         .query_async::<usize>(&mut connection)
         .await
@@ -412,7 +430,7 @@ async fn wrong_type_settlement_indices_do_not_partially_settle() {
         "wrong-type-failure",
         "https://example.com/wrong-type-failure",
     );
-    retry.max_retry_count = 2;
+    retry.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![retry]))
         .await
@@ -486,7 +504,7 @@ async fn claim_recovery_uses_the_original_queue_segment_not_the_stored_id() {
 
     let mut damaged = request::new("segment-a", "https://example.com/segment-a");
     damaged.priority = 20;
-    damaged.max_retry_count = 1;
+    damaged.requeue_limit = 1;
     let mut valid = request::new("segment-b", "https://example.com/segment-b");
     valid.priority = 10;
     scheduler
@@ -550,7 +568,7 @@ async fn corrupt_expired_lease_does_not_block_valid_claims() {
 
     let mut damaged = request::new("expired-damaged", "https://example.com/expired-damaged");
     damaged.priority = 20;
-    damaged.max_retry_count = 1;
+    damaged.requeue_limit = 1;
     let valid = request::new("expired-valid", "https://example.com/expired-valid");
     scheduler
         .push(payload::Payload::new().requests(vec![damaged, valid]))
@@ -600,7 +618,7 @@ async fn corrupt_ready_members_are_quarantined_without_blocking_valid_claims() {
 
     let mut damaged = request::new("ready-damaged", "https://example.com/ready-damaged");
     damaged.priority = 20;
-    damaged.max_retry_count = 1;
+    damaged.requeue_limit = 1;
     let valid = request::new("ready-valid", "https://example.com/ready-valid");
     scheduler
         .push(payload::Payload::new().requests(vec![damaged, valid]))
@@ -728,7 +746,7 @@ async fn corrupt_queue_pointers_cannot_remove_another_request() {
 
     let mut damaged = request::new("pointer-a", "https://example.com/pointer-a");
     damaged.priority = 20;
-    damaged.max_retry_count = 1;
+    damaged.requeue_limit = 1;
     let valid = request::new("pointer-b", "https://example.com/pointer-b");
     scheduler
         .push(payload::Payload::new().requests(vec![damaged, valid]))
@@ -783,7 +801,7 @@ async fn mismatched_processing_scores_are_repaired_without_blocking_work() {
 
     let mut damaged = request::new("lease-damaged", "https://example.com/lease-damaged");
     damaged.priority = 20;
-    damaged.max_retry_count = 1;
+    damaged.requeue_limit = 1;
     let valid = request::new("lease-valid", "https://example.com/lease-valid");
     scheduler
         .push(payload::Payload::new().requests(vec![damaged, valid]))

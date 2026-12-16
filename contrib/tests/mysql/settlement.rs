@@ -20,7 +20,7 @@ async fn settlement_rejects_a_scheduler_that_does_not_own_the_lease() {
     fixture::init(&owner).await;
 
     let mut failed = fixture::request("lease-owner-failure");
-    failed.max_retry_count = 1;
+    failed.requeue_limit = 1;
     owner
         .push(payload::Payload::new().requests(vec![
             fixture::request("lease-owner-ack"),
@@ -163,7 +163,7 @@ async fn stats_merge_and_overflow_are_transactional() {
 }
 
 #[tokio::test]
-async fn retryable_failure_does_not_duplicate_stats() {
+async fn requeued_failure_does_not_duplicate_stats() {
     let Some(server) = server::Server::connect().await else {
         return;
     };
@@ -175,7 +175,7 @@ async fn retryable_failure_does_not_duplicate_stats() {
     fixture::init(&scheduler).await;
 
     let mut request = fixture::request("stats-retry-request");
-    request.max_retry_count = 1;
+    request.requeue_limit = 1;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

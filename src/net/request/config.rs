@@ -23,7 +23,7 @@ pub struct Config {
     #[serde(default)]
     pub max_body_bytes: Option<u64>,
     #[serde(default)]
-    pub max_retry_count: Option<i32>,
+    pub requeue_limit: Option<i32>,
     #[serde(default)]
     pub wait_selector: String,
     #[serde(default)]
@@ -51,7 +51,7 @@ impl fmt::Debug for Config {
             .field("method", &self.method)
             .field("timeout", &self.timeout)
             .field("max_body_bytes", &self.max_body_bytes)
-            .field("max_retry_count", &self.max_retry_count)
+            .field("requeue_limit", &self.requeue_limit)
             .field("wait_selector", &self.wait_selector)
             .field("dont_filter", &self.dont_filter)
             .field("headers_len", &self.headers.len())
@@ -93,12 +93,12 @@ impl Config {
                 "node {node} max_body_bytes must be positive"
             )));
         }
-        if let Some(max_retry_count) = self.max_retry_count
-            && !(0..=super::snapshot::MAX_RETRY_COUNT).contains(&max_retry_count)
+        if let Some(requeue_limit) = self.requeue_limit
+            && !(0..=super::snapshot::MAX_REQUEUES).contains(&requeue_limit)
         {
             return Err(Error::Message(format!(
-                "node {node} max_retry_count must be between 0 and {}",
-                super::snapshot::MAX_RETRY_COUNT
+                "node {node} requeue_limit must be between 0 and {}",
+                super::snapshot::MAX_REQUEUES
             )));
         }
         if !self.wait_selector.is_empty() {
@@ -185,8 +185,8 @@ impl Config {
             .unwrap_or_default();
         request.timeout = self.timeout;
         request.max_body_bytes = self.max_body_bytes;
-        if let Some(max_retry_count) = self.max_retry_count {
-            request.max_retry_count = max_retry_count;
+        if let Some(requeue_limit) = self.requeue_limit {
+            request.requeue_limit = requeue_limit;
         }
         request.wait_selector.clone_from(&self.wait_selector);
         request.dont_filter = self.dont_filter.unwrap_or(false);
@@ -350,9 +350,9 @@ mod tests {
     }
 
     #[test]
-    fn validates_and_applies_the_queue_retry_limit() {
+    fn validates_and_applies_the_requeue_limit() {
         let config = serde_json::from_value::<Config>(serde_json::json!({
-            "max_retry_count": 2
+            "requeue_limit": 2
         }))
         .unwrap();
         config.validate("detail").unwrap();
@@ -360,7 +360,18 @@ mod tests {
         let mut request = Request::follow("https://example.com").unwrap();
         config.apply_with(&mut request, |_| None).unwrap();
 
-        assert_eq!(request.max_retry_count, 2);
+        assert_eq!(request.requeue_limit, 2);
+
+        for limit in [-1, crate::net::request::MAX_REQUEUES + 1] {
+            let config = serde_json::from_value::<Config>(serde_json::json!({
+                "requeue_limit": limit
+            }))
+            .unwrap();
+            assert!(config.validate("detail").is_err());
+        }
+        for field in ["max_retry_count", "requeue_count"] {
+            assert!(serde_json::from_value::<Config>(serde_json::json!({ (field): 1 })).is_err());
+        }
     }
 
     #[test]
@@ -397,7 +408,7 @@ mod tests {
         .unwrap();
         let mut request = Request::follow("https://example.com")
             .unwrap()
-            .header("Authorization", "old")
+            .with_header("Authorization", "old")
             .unwrap();
 
         config.apply_with(&mut request, |_| None).unwrap();

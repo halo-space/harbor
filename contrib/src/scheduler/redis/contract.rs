@@ -36,7 +36,7 @@ impl Redis {
         Ok(Self {
             client,
             connection: Mutex::new(None),
-            keys: Keys::new("crawler")?,
+            keys: Keys::new(crate::scheduler::NAMESPACE)?,
             lease: scheduler::Lease::default(),
             scripts: Scripts::new(),
             claim_cursor: Mutex::new(Cursor::default()),
@@ -933,7 +933,7 @@ mod tests {
                             .push(command[10].clone());
                         let held = wait_if_held(&mut hold, &command[1]);
                         if connection
-                            .write_all(b"*3\r\n:200\r\n$7\r\nsuccess\r\n$5\r\ntoken\r\n")
+                            .write_all(b"*4\r\n:200\r\n$7\r\nsuccess\r\n$5\r\ntoken\r\n:5\r\n")
                             .is_err()
                         {
                             break;

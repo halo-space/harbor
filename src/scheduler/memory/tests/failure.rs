@@ -10,7 +10,7 @@ fn processing(request: &net::Request) -> payload::Payload {
 async fn failure_rejects_stats_overflow_without_partial_settlement() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 0;
+    request.requeue_limit = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -60,14 +60,14 @@ async fn failure_rejects_stats_overflow_without_partial_settlement() {
             .contains(&(claimed.id.clone(), claimed.version))
     );
     assert!(state.completed.is_empty());
-    assert_eq!(state.processing[&claimed.id].retry_count, 0);
+    assert_eq!(state.processing[&claimed.id].requeue_count, 0);
 }
 
 #[tokio::test]
-async fn repeated_retryable_failure_does_not_duplicate_the_queue() {
+async fn repeated_requeued_failure_does_not_duplicate_the_queue() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -88,10 +88,10 @@ async fn repeated_retryable_failure_does_not_duplicate_the_queue() {
 }
 
 #[tokio::test]
-async fn failure_requeues_when_retry_budget_remains() {
+async fn failure_requeues_when_requeue_budget_remains() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
 
     scheduler
         .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
@@ -115,10 +115,10 @@ async fn failure_requeues_when_retry_budget_remains() {
 }
 
 #[tokio::test]
-async fn retryable_failure_does_not_update_stats_until_terminal() {
+async fn requeued_failure_does_not_update_stats_until_terminal() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -167,7 +167,7 @@ async fn retryable_failure_does_not_update_stats_until_terminal() {
 async fn repeated_failures_do_not_duplicate_the_worker_history() {
     let scheduler = memory();
     let mut request = request("https://example.com");
-    request.max_retry_count = 3;
+    request.requeue_limit = 3;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -186,11 +186,11 @@ async fn repeated_failures_do_not_duplicate_the_worker_history() {
 
     let retried = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(retried.failed_workers, [WORKER]);
-    assert_eq!(retried.retry_count, 2);
+    assert_eq!(retried.requeue_count, 2);
 }
 
 #[tokio::test]
-async fn failure_moves_to_failed_when_retry_budget_is_exhausted() {
+async fn failure_moves_to_failed_when_requeue_budget_is_exhausted() {
     let scheduler = memory();
     let request = request("https://example.com");
 
@@ -213,7 +213,7 @@ async fn failure_moves_to_failed_when_retry_budget_is_exhausted() {
 }
 
 #[tokio::test]
-async fn an_invalid_large_retry_counter_still_reaches_a_terminal_completion() {
+async fn an_invalid_large_requeue_counter_still_reaches_a_terminal_completion() {
     let scheduler = memory();
     let request = request("https://example.com");
     scheduler
@@ -229,7 +229,7 @@ async fn an_invalid_large_retry_counter_still_reaches_a_terminal_completion() {
         .processing
         .get_mut(&claimed.id)
         .unwrap()
-        .retry_count = i32::MAX;
+        .requeue_count = i32::MAX;
     let mut failure = payload::Payload::for_request(&claimed, WORKER).failed("overflow");
     failure.start_time = Some(1);
     failure.end_time = Some(2);
@@ -247,8 +247,8 @@ async fn an_invalid_large_retry_counter_still_reaches_a_terminal_completion() {
 #[tokio::test]
 async fn failure_retry_preserves_browser_mode_eligibility() {
     let scheduler = browser_memory();
-    let mut browser = request("https://example.com/browser").mode(net::Mode::Browser);
-    browser.max_retry_count = 2;
+    let mut browser = request("https://example.com/browser").with_mode(net::Mode::Browser);
+    browser.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![browser]))
         .await
@@ -267,5 +267,5 @@ async fn failure_retry_preserves_browser_mode_eligibility() {
     assert_eq!(retried.id, first.id);
     assert_eq!(retried.mode, net::Mode::Browser);
     assert_eq!(retried.version, first.version + 1);
-    assert_eq!(retried.retry_count, 1);
+    assert_eq!(retried.requeue_count, 1);
 }

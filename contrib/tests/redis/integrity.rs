@@ -57,7 +57,7 @@ async fn tampered_snapshot_is_quarantined_without_discarding_a_valid_claim() {
 
     let mut tampered = request::new("tampered-terminal", "https://example.com/original");
     tampered.priority = 20;
-    tampered.max_retry_count = 1;
+    tampered.requeue_limit = 1;
     let mut valid = request::new("valid-alongside-tampered", "https://example.com/valid");
     valid.priority = 10;
     scheduler
@@ -87,13 +87,13 @@ async fn tampered_snapshot_is_quarantined_without_discarding_a_valid_claim() {
         .await
         .unwrap();
     assert_eq!(state, "3");
-    let retry_count: String = redis::cmd("HGET")
+    let requeue_count: String = redis::cmd("HGET")
         .arg(&tampered_key)
-        .arg("retry_count")
+        .arg("requeue_count")
         .query_async(&mut connection)
         .await
         .unwrap();
-    assert_eq!(retry_count, "0");
+    assert_eq!(requeue_count, "0");
     let failed_workers: i64 = redis::cmd("LLEN")
         .arg(key::failed_workers(&namespace, "tampered-terminal"))
         .query_async(&mut connection)
@@ -114,7 +114,7 @@ async fn tampered_snapshot_is_quarantined_without_discarding_a_valid_claim() {
 }
 
 #[tokio::test]
-async fn tampered_snapshot_cannot_fall_back_to_the_stored_retry_limit() {
+async fn tampered_snapshot_cannot_fall_back_to_the_stored_requeue_limit() {
     let Some(server) = server::Handle::connect().await else {
         return;
     };
@@ -124,7 +124,7 @@ async fn tampered_snapshot_cannot_fall_back_to_the_stored_retry_limit() {
     super::run::init(&scheduler).await;
 
     let mut tampered = request::new("tampered-retry", "https://example.com/original");
-    tampered.max_retry_count = 2;
+    tampered.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![tampered]))
         .await
@@ -140,7 +140,7 @@ async fn tampered_snapshot_cannot_fall_back_to_the_stored_retry_limit() {
     .await;
     redis::cmd("HSET")
         .arg(key::request(&namespace, "tampered-retry"))
-        .arg("retry_limit")
+        .arg("requeue_limit")
         .arg(128)
         .query_async::<usize>(&mut connection)
         .await
@@ -155,13 +155,13 @@ async fn tampered_snapshot_cannot_fall_back_to_the_stored_retry_limit() {
         .await
         .unwrap();
     assert_eq!(state, "3");
-    let retry_count: String = redis::cmd("HGET")
+    let requeue_count: String = redis::cmd("HGET")
         .arg(&key)
-        .arg("retry_count")
+        .arg("requeue_count")
         .query_async(&mut connection)
         .await
         .unwrap();
-    assert_eq!(retry_count, "0");
+    assert_eq!(requeue_count, "0");
     let failed_workers: i64 = redis::cmd("LLEN")
         .arg(key::failed_workers(&namespace, "tampered-retry"))
         .query_async(&mut connection)
@@ -175,7 +175,7 @@ async fn tampered_snapshot_cannot_fall_back_to_the_stored_retry_limit() {
 }
 
 #[tokio::test]
-async fn mutable_hash_cannot_override_the_snapshot_retry_limit() {
+async fn mutable_hash_cannot_override_the_snapshot_requeue_limit() {
     let Some(server) = server::Handle::connect().await else {
         return;
     };
@@ -185,7 +185,7 @@ async fn mutable_hash_cannot_override_the_snapshot_retry_limit() {
     super::run::init(&scheduler).await;
 
     let mut request = request::new("retry-limit", "https://example.com/retry-limit");
-    request.max_retry_count = 0;
+    request.requeue_limit = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -194,38 +194,24 @@ async fn mutable_hash_cannot_override_the_snapshot_retry_limit() {
     let mut connection = server.connection().await;
     redis::cmd("HSET")
         .arg(key::request(&namespace, "retry-limit"))
-        .arg("max_retry_count")
+        .arg("requeue_limit")
         .arg(2)
         .query_async::<usize>(&mut connection)
         .await
         .unwrap();
 
-    let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    scheduler
-        .ack(&settlement::processing(&claimed))
-        .await
-        .unwrap();
-    let mut failed =
-        payload::Payload::for_request(&claimed, claimed.leased_by.clone()).failed("boom");
-    failed.start_time = Some(1);
-    failed.end_time = Some(2);
-    scheduler.failure(&failed).await.unwrap();
+    assert!(scheduler.next_requests(1).await.unwrap().is_empty());
 
     let key = key::request(&namespace, "retry-limit");
-    let (state, retry_count, retry_limit, max_retry_count): (String, i32, i32, i32) =
-        redis::cmd("HMGET")
-            .arg(&key)
-            .arg("state")
-            .arg("retry_count")
-            .arg("retry_limit")
-            .arg("max_retry_count")
-            .query_async(&mut connection)
-            .await
-            .unwrap();
+    let (state, requeue_count): (String, i32) = redis::cmd("HMGET")
+        .arg(&key)
+        .arg("state")
+        .arg("requeue_count")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
     assert_eq!(state, "3");
-    assert_eq!(retry_count, 0);
-    assert_eq!(retry_limit, 0);
-    assert_eq!(max_retry_count, 0);
+    assert_eq!(requeue_count, 0);
     assert!(!scheduler.has_pending_requests().await.unwrap());
 
     scheduler.close().await.unwrap();
@@ -233,7 +219,7 @@ async fn mutable_hash_cannot_override_the_snapshot_retry_limit() {
 }
 
 #[tokio::test]
-async fn retry_limit_tampering_cannot_change_an_active_request_budget() {
+async fn requeue_limit_tampering_cannot_change_an_active_request_budget() {
     let Some(server) = server::Handle::connect().await else {
         return;
     };
@@ -246,7 +232,7 @@ async fn retry_limit_tampering_cannot_change_an_active_request_budget() {
         "retry-limit-tamper",
         "https://example.com/retry-limit-tamper",
     );
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -261,7 +247,7 @@ async fn retry_limit_tampering_cannot_change_an_active_request_budget() {
     let mut connection = server.connection().await;
     redis::cmd("HSET")
         .arg(&request_key)
-        .arg("retry_limit")
+        .arg("requeue_limit")
         .arg(128)
         .query_async::<usize>(&mut connection)
         .await
@@ -272,18 +258,18 @@ async fn retry_limit_tampering_cannot_change_an_active_request_budget() {
     failed.start_time = Some(1);
     failed.end_time = Some(2);
     let error = scheduler.failure(&failed).await.unwrap_err();
-    assert!(error.to_string().contains("CORRUPT_REQUEST_RETRY"));
+    assert!(error.to_string().contains("CORRUPT_REQUEST_REQUEUE"));
 
     assert!(scheduler.next_requests(1).await.unwrap().is_empty());
-    let (state, retry_count): (String, i32) = redis::cmd("HMGET")
+    let (state, requeue_count): (String, i32) = redis::cmd("HMGET")
         .arg(&request_key)
         .arg("state")
-        .arg("retry_count")
+        .arg("requeue_count")
         .query_async(&mut connection)
         .await
         .unwrap();
     assert_eq!(state, "1");
-    assert_eq!(retry_count, 0);
+    assert_eq!(requeue_count, 0);
 
     scheduler.close().await.unwrap();
     server.clear(&namespace).await;
@@ -305,7 +291,7 @@ async fn online_worker_request_is_not_recovered_by_a_damaged_snapshot() {
         "expired-snapshot-retry-limit",
         "https://example.com/expired-snapshot-retry-limit",
     );
-    request.max_retry_count = 2;
+    request.requeue_limit = 2;
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await
@@ -322,22 +308,22 @@ async fn online_worker_request_is_not_recovered_by_a_damaged_snapshot() {
         .arg(&request_key)
         .arg("snapshot")
         .arg("{}")
-        .arg("retry_limit")
+        .arg("requeue_limit")
         .arg(128)
         .query_async::<usize>(&mut connection)
         .await
         .unwrap();
 
     assert!(worker_b.next_requests(1).await.unwrap().is_empty());
-    let (state, retry_count): (String, i32) = redis::cmd("HMGET")
+    let (state, requeue_count): (String, i32) = redis::cmd("HMGET")
         .arg(&request_key)
         .arg("state")
-        .arg("retry_count")
+        .arg("requeue_count")
         .query_async(&mut connection)
         .await
         .unwrap();
     assert_eq!(state, "1");
-    assert_eq!(retry_count, 0);
+    assert_eq!(requeue_count, 0);
     let failed_workers: i64 = redis::cmd("LLEN")
         .arg(key::failed_workers(&namespace, &claimed.id))
         .query_async(&mut connection)
@@ -352,7 +338,7 @@ async fn online_worker_request_is_not_recovered_by_a_damaged_snapshot() {
 }
 
 #[tokio::test]
-async fn another_request_snapshot_cannot_override_the_retry_limit() {
+async fn another_request_snapshot_cannot_override_the_requeue_limit() {
     let Some(server) = server::Handle::connect().await else {
         return;
     };
@@ -363,10 +349,10 @@ async fn another_request_snapshot_cannot_override_the_retry_limit() {
 
     let mut target = request::new("retry-target", "https://example.com/retry-target");
     target.priority = 20;
-    target.max_retry_count = 1;
+    target.requeue_limit = 1;
     let mut source = request::new("retry-source", "https://example.com/retry-source");
     source.priority = 10;
-    source.max_retry_count = 3;
+    source.requeue_limit = 3;
     scheduler
         .push(payload::Payload::new().requests(vec![target, source]))
         .await
@@ -393,17 +379,15 @@ async fn another_request_snapshot_cannot_override_the_retry_limit() {
         .unwrap();
 
     assert!(scheduler.next_requests(1).await.unwrap().is_empty());
-    let (state, retry_limit, max_retry_count): (String, i32, i32) = redis::cmd("HMGET")
+    let (state, requeue_limit): (String, i32) = redis::cmd("HMGET")
         .arg(&target_key)
         .arg("state")
-        .arg("retry_limit")
-        .arg("max_retry_count")
+        .arg("requeue_limit")
         .query_async(&mut connection)
         .await
         .unwrap();
     assert_eq!(state, "3");
-    assert_eq!(retry_limit, 1);
-    assert_eq!(max_retry_count, 1);
+    assert_eq!(requeue_limit, 1);
 
     scheduler.close().await.unwrap();
     server.clear(&namespace).await;

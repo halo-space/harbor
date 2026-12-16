@@ -8,7 +8,7 @@ mod transport;
 
 pub use config::Config;
 pub use contract::{Mode, ProxyConfig, Request, Scroll, State, TlsConfig};
-pub use snapshot::{MAX_RETRY_COUNT, Snapshot};
+pub use snapshot::{MAX_REQUEUES, Snapshot};
 
 pub(crate) fn check_node(node: &str) -> Result<(), String> {
     if node == "items" {

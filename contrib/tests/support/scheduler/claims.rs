@@ -19,7 +19,8 @@ where
     first.priority = 10;
     let mut second = request("http-second", "https://example.com/http/second");
     second.priority = 10;
-    let mut browser = request("browser", "https://example.com/browser").mode(net::Mode::Browser);
+    let mut browser =
+        request("browser", "https://example.com/browser").with_mode(net::Mode::Browser);
     browser.priority = 100;
     scheduler
         .push(payload::Payload::new().requests(vec![low, first, second, browser]))
@@ -52,7 +53,7 @@ where
     let mut http = request("all-http", "https://example.com/all/http");
     http.priority = 10;
     let mut browser =
-        request("all-browser", "https://example.com/all/browser").mode(net::Mode::Browser);
+        request("all-browser", "https://example.com/all/browser").with_mode(net::Mode::Browser);
     browser.priority = 20;
     let mut low = request("all-low", "https://example.com/all/low");
     low.priority = 1;

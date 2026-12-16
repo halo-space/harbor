@@ -1,8 +1,7 @@
 -- PostgreSQL Scheduler schema.
 --
--- One Scheduler deployment owns one database selected by its DSN. The schema
--- intentionally has no namespace column and must be installed explicitly by
--- the operator before the Scheduler starts.
+-- Install explicitly before startup. Namespaces partition queues, not IDs.
+-- Worker, Trace and Request IDs remain unique within the database.
 
 CREATE TABLE traces (
     id VARCHAR(191) NOT NULL,
@@ -19,6 +18,7 @@ CREATE TABLE traces (
 -- the mutable execution overlay applied when the Snapshot is restored.
 CREATE TABLE requests (
     id VARCHAR(191) NOT NULL,
+    namespace VARCHAR(128) NOT NULL DEFAULT 'crawler',
     task_id VARCHAR(191) NOT NULL,
     trace_id VARCHAR(191) NOT NULL,
     node VARCHAR(191) NOT NULL,
@@ -31,8 +31,8 @@ CREATE TABLE requests (
     next_time BIGINT NOT NULL,
     leased_by VARCHAR(191) NOT NULL DEFAULT '',
     lease_time BIGINT NOT NULL DEFAULT 0,
-    retry_count INT NOT NULL,
-    max_retry_count INT NOT NULL,
+    requeue_count INT NOT NULL,
+    requeue_limit INT NOT NULL,
     ack_version BIGINT NULL,
     created_time TIMESTAMP(3) NOT NULL,
     updated_time TIMESTAMP(3) NOT NULL,
@@ -41,10 +41,10 @@ CREATE TABLE requests (
     CONSTRAINT chk_requests_state CHECK (state BETWEEN 0 AND 3),
     CONSTRAINT chk_requests_version CHECK (version >= 0),
     CONSTRAINT chk_requests_next_time CHECK (next_time >= 0),
-    CONSTRAINT chk_requests_retry CHECK (
-        retry_count >= 0
-        AND max_retry_count BETWEEN 0 AND 128
-        AND retry_count <= max_retry_count
+    CONSTRAINT chk_requests_requeue CHECK (
+        requeue_count >= 0
+        AND requeue_limit BETWEEN 0 AND 128
+        AND requeue_count <= requeue_limit
     ),
     CONSTRAINT chk_requests_ack CHECK (
         ack_version IS NULL OR (ack_version > 0 AND ack_version = version)
@@ -61,6 +61,7 @@ CREATE TABLE requests (
 -- FIFO sequence while delayed Requests retain their original sequence.
 CREATE TABLE queues (
     sequence BIGSERIAL NOT NULL,
+    namespace VARCHAR(128) NOT NULL DEFAULT 'crawler',
     request_id VARCHAR(191) NOT NULL,
     mode VARCHAR(16) NOT NULL,
     priority INT NOT NULL,
@@ -73,22 +74,10 @@ CREATE TABLE queues (
     CONSTRAINT chk_queues_time CHECK (updated_time >= created_time)
 );
 
--- A Worker is excluded from claiming a Request after an acknowledged failed
--- execution. position preserves the order exposed as Request.failed_workers.
-CREATE TABLE failed_workers (
-    request_id VARCHAR(191) NOT NULL,
-    worker_id VARCHAR(191) NOT NULL,
-    position INT NOT NULL,
-    created_time TIMESTAMP(3) NOT NULL,
-    updated_time TIMESTAMP(3) NOT NULL,
-    PRIMARY KEY (request_id, worker_id),
-    CONSTRAINT chk_failed_workers_position CHECK (position BETWEEN 1 AND 128),
-    CONSTRAINT chk_failed_workers_time CHECK (updated_time >= created_time)
-);
-
+-- Failed completions also exclude previous Workers when the Request is requeued.
 -- One completion per execution generation makes success/failure replay
 -- idempotent. A failed completion can coexist with a pending Request when the
--- queue-level retry budget has not been exhausted.
+-- queue-level requeue budget has not been exhausted.
 CREATE TABLE completions (
     request_id VARCHAR(191) NOT NULL,
     version BIGINT NOT NULL,
@@ -167,15 +156,14 @@ CREATE TABLE workers (
 
 CREATE INDEX idx_traces_task ON traces (task_id, created_time, id);
 CREATE INDEX idx_requests_trace ON requests (trace_id, created_time, id);
-CREATE INDEX idx_requests_state ON requests (state, created_time, id);
+CREATE INDEX idx_requests_state ON requests (namespace, state, mode, created_time, id);
 CREATE INDEX idx_requests_lease ON requests (state, lease_time, id);
-CREATE INDEX idx_requests_worker ON requests (state, leased_by, id);
+CREATE INDEX idx_requests_worker ON requests (state, leased_by, namespace, id);
 CREATE INDEX idx_requests_cleanup ON requests (state, updated_time, id);
 ALTER TABLE queues ADD CONSTRAINT uq_queues_request UNIQUE (request_id);
-CREATE INDEX idx_queues_claim ON queues (mode, priority DESC, sequence, next_time, request_id);
-CREATE INDEX idx_queues_due ON queues (mode, next_time, priority DESC, sequence, request_id);
-ALTER TABLE failed_workers ADD CONSTRAINT uq_failed_workers_position UNIQUE (request_id, position);
-CREATE INDEX idx_failed_workers_worker ON failed_workers (worker_id, request_id);
+CREATE INDEX idx_queues_claim ON queues (namespace, mode, priority DESC, sequence, next_time, request_id);
+CREATE INDEX idx_queues_due ON queues (namespace, mode, next_time, priority DESC, sequence, request_id);
+CREATE INDEX idx_completions_worker ON completions (request_id, worker_id, state);
 CREATE INDEX idx_completions_trace ON completions (trace_id, created_time, request_id, version);
 CREATE INDEX idx_completions_cleanup ON completions (updated_time, request_id, version);
 CREATE INDEX idx_trace_stats_updated ON trace_stats (updated_time, trace_id, name);

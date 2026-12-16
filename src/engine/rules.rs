@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use super::runtime::EVENT_LIMIT;
 use crate::harbor::tx;
 use crate::{config, downloader, harbor, middleware, scheduler};
 
@@ -12,17 +11,8 @@ pub type Runtime<S, D, P, O = crate::item::Jsonl> =
 pub mod executor;
 
 pub struct Rules<S, D, P, O = crate::item::Jsonl> {
-    pub(super) scheduler: S,
-    pub(super) downloader: D,
-    pub(super) spider: Box<dyn FnOnce(tx::Tx) -> P + Send>,
-    pub(super) store: O,
+    pub(super) engine: super::Engine<S, D, P, O>,
     pub(super) config: config::Config,
-    pub(super) registry: middleware::Registry,
-    pub(super) schemas: Arc<crate::item::schema::Store>,
-    pub(super) ai: Option<Arc<crate::ai::OpenAI>>,
-    pub(super) middlewares: Vec<middleware::Spec>,
-    pub(super) load: Option<Arc<dyn crate::load::Load>>,
-    pub(super) topic: Option<String>,
 }
 
 impl<S, D, P, O> Rules<S, D, P, O> {
@@ -31,106 +21,71 @@ impl<S, D, P, O> Rules<S, D, P, O> {
         F: FnOnce(tx::Tx) -> NextP + Send + 'static,
     {
         Rules {
-            scheduler: self.scheduler,
-            downloader: self.downloader,
-            spider: Box::new(spider),
-            store: self.store,
+            engine: self.engine.with_spider(spider),
             config: self.config,
-            registry: self.registry,
-            schemas: self.schemas,
-            ai: self.ai,
-            middlewares: self.middlewares,
-            load: self.load,
-            topic: self.topic,
         }
     }
 
     pub fn with_scheduler<NextS>(self, scheduler: NextS) -> Rules<NextS, D, P, O> {
         Rules {
-            scheduler,
-            downloader: self.downloader,
-            spider: self.spider,
-            store: self.store,
+            engine: self.engine.with_scheduler(scheduler),
             config: self.config,
-            registry: self.registry,
-            schemas: self.schemas,
-            ai: self.ai,
-            middlewares: self.middlewares,
-            load: self.load,
-            topic: self.topic,
         }
     }
 
     pub fn with_downloader<NextD>(self, downloader: NextD) -> Rules<S, NextD, P, O> {
         Rules {
-            scheduler: self.scheduler,
-            downloader,
-            spider: self.spider,
-            store: self.store,
+            engine: self.engine.with_downloader(downloader),
             config: self.config,
-            registry: self.registry,
-            schemas: self.schemas,
-            ai: self.ai,
-            middlewares: self.middlewares,
-            load: self.load,
-            topic: self.topic,
         }
     }
 
     pub fn with_store<NextO>(self, store: NextO) -> Rules<S, D, P, NextO> {
         Rules {
-            scheduler: self.scheduler,
-            downloader: self.downloader,
-            spider: self.spider,
-            store,
+            engine: self.engine.with_store(store),
             config: self.config,
-            registry: self.registry,
-            schemas: self.schemas,
-            ai: self.ai,
-            middlewares: self.middlewares,
-            load: self.load,
-            topic: self.topic,
         }
     }
 
     /// Selects the Worker-local OpenAI provider used by every parsed Response.
     pub fn with_ai(mut self, openai: crate::ai::OpenAI) -> Self {
-        self.ai = Some(Arc::new(openai));
+        self.engine = self.engine.with_ai(openai);
         self
     }
 
+    /// A dynamic source and a static Rules configuration cannot be used together.
     pub fn with_load<L>(mut self, load: L) -> Self
     where
         L: crate::load::Load + 'static,
     {
-        self.load = Some(Arc::new(load));
+        self.engine = self.engine.with_load(load);
         self
     }
 
     /// Sets the fallback Item Store topic when the DSL does not define one.
     pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
-        self.topic = Some(topic.into());
+        self.engine = self.engine.with_topic(topic);
         self
     }
 
-    pub fn with_middleware<M>(self, name: impl Into<String>, value: M) -> Self
+    pub fn with_middleware<M>(mut self, name: impl Into<String>, value: M) -> Self
     where
         M: middleware::Middleware + 'static,
     {
-        self.registry.register(name, value);
+        self.engine = self.engine.with_middleware(name, value);
         self
     }
 
-    pub fn with_attachment_downloader<A>(self, downloader: A) -> Self
+    pub fn with_attachment_downloader<A>(mut self, downloader: A) -> Self
     where
         A: crate::item::attachment::AttachmentDownloader + 'static,
     {
-        self.registry.register_attachment(downloader);
+        self.engine = self.engine.with_attachment_downloader(downloader);
         self
     }
 
     pub fn with_spider_middleware(mut self, spec: middleware::Spec) -> Self {
-        self.middlewares.push(spec);
+        self.engine = self.engine.with_spider_middleware(spec);
         self
     }
 }
@@ -143,41 +98,30 @@ where
     O: crate::item::Store + 'static,
 {
     pub fn build(self) -> Runtime<S, D, P, O> {
-        let (tx, events) = tx::channel(EVENT_LIMIT);
-        let spider = Arc::new((self.spider)(tx));
-        let validation_error = self.load.is_none().then(|| {
-            validate_ai(&self.config, self.ai.as_deref())
-                .or_else(|| validate_item_functions(spider.as_ref(), &self.config))
-        });
-        let validation_error = validation_error.flatten();
-        let mut config = self.config;
+        let Self {
+            mut engine,
+            mut config,
+        } = self;
+        let conflict = engine.load.take().is_some();
         if config.spider.topic.is_none() {
-            config.spider.topic.clone_from(&self.topic);
+            config.spider.topic = engine.topic.take();
         }
-        let config = Arc::new(config);
-        let schemas = self.schemas;
-        let trace_id = config.next_trace_id();
-        let load_enabled = self.load.is_some();
-        let load = super::load::bind(self.load, self.topic, &spider, &schemas, self.ai.as_ref());
-        let executor = super::executor::Executor::new(spider, schemas.clone(), self.ai);
-
-        super::runtime::Runtime::new(super::runtime::Setup {
-            scheduler: self.scheduler,
-            downloader: self.downloader,
-            executor,
-            store: self.store,
-            events,
-            registry: self.registry,
-            middlewares: self.middlewares,
-            load,
+        let ai = engine.ai.clone();
+        let schemas = engine.schemas.clone();
+        engine.assemble(|spider| {
+            let validation_error = if conflict {
+                Some("with_rules and with_load cannot be used together".to_string())
+            } else {
+                validate_ai(&config, ai.as_deref())
+                    .or_else(|| validate_item_functions(spider, &config))
+            };
+            Init {
+                trace_id: config.next_trace_id(),
+                config: Arc::new(config),
+                schemas,
+                validation_error,
+            }
         })
-        .with_init(Init::new(
-            config,
-            trace_id,
-            schemas,
-            validation_error,
-            load_enabled,
-        ))
     }
 }
 
@@ -249,25 +193,6 @@ pub struct Init {
     trace_id: String,
     schemas: Arc<crate::item::schema::Store>,
     validation_error: Option<String>,
-    load_enabled: bool,
-}
-
-impl Init {
-    fn new(
-        config: Arc<config::Config>,
-        trace_id: String,
-        schemas: Arc<crate::item::schema::Store>,
-        validation_error: Option<String>,
-        load_enabled: bool,
-    ) -> Self {
-        Self {
-            config,
-            trace_id,
-            schemas,
-            validation_error,
-            load_enabled,
-        }
-    }
 }
 
 impl<S> super::init::Init<S> for Init
@@ -277,9 +202,6 @@ where
     async fn init(&self, scheduler: Arc<S>) -> Result<super::init::Output, crate::Error> {
         if let Some(error) = &self.validation_error {
             return Err(crate::Error::message(error.clone()));
-        }
-        if self.load_enabled {
-            return Ok(super::init::Output::Consume);
         }
         if let Some(item) = &self.config.item {
             self.schemas
@@ -337,40 +259,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dynamic_rules_init_does_not_seed_the_static_configuration() {
-        let config = Arc::new(
-            config::Config::from_yaml(
-                r#"
-spider:
-  name: books
-  start: [{node: index, url: https://example.com/books}]
-graph:
-  nodes:
-    index: {}
-  edges: []
-"#,
-            )
-            .unwrap(),
-        );
-        let init = Init::new(
-            config,
-            "trace-static".to_string(),
-            Arc::new(crate::item::schema::Store::new()),
-            None,
-            true,
-        );
-        let scheduler = Arc::new(scheduler::Memory::new());
+    async fn conflicting_sources_fail_before_consuming_either_source() {
+        use crate::engine::load::tests::message;
 
-        let output = <Init as crate::engine::init::Init<scheduler::Memory>>::init(
-            &init,
-            Arc::clone(&scheduler),
-        )
-        .await
-        .unwrap();
+        struct Unread;
 
-        assert_eq!(output, crate::engine::init::Output::Consume);
-        assert_eq!(scheduler.trace_len(), 0);
-        assert_eq!(scheduler.queued_len(), 0);
+        #[async_trait::async_trait]
+        impl crate::load::Load for Unread {
+            async fn load(&self) -> Result<Option<crate::load::Message>, crate::load::Error> {
+                panic!("conflicting sources must not consume a configuration");
+            }
+        }
+
+        for rules_first in [false, true] {
+            let engine = crate::engine::Engine::new().with_spider(|tx| ValidationSpider { tx });
+            let config = message("static").snapshot.dsl.unwrap();
+            let mut runtime = if rules_first {
+                engine.with_rules(config).with_load(Unread)
+            } else {
+                engine.with_load(Unread).with_rules(config)
+            }
+            .build();
+            let error = runtime.idle().await.unwrap_err();
+            assert!(
+                error.to_string().contains("with_rules and with_load"),
+                "{error}"
+            );
+            assert_eq!(runtime.scheduler().trace_len(), 0);
+            assert_eq!(runtime.scheduler().queued_len(), 0);
+        }
     }
 
     #[test]

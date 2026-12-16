@@ -17,7 +17,7 @@ struct Request {
     version: i64,
     leased_by: String,
     lease_time: i64,
-    retry_count: i32,
+    requeue_count: i32,
     ack_version: Option<i64>,
     snapshot: Value,
     snapshot_hash: Vec<u8>,
@@ -34,7 +34,7 @@ impl Scheduler {
             .map_err(|message| scheduler::Error::Message(message.to_string()))?;
         let pool = self.pool().await?;
         let mut transaction = pool.begin().await.map_err(sql_error)?;
-        let request = lock_request(&mut transaction, &payload.id).await?;
+        let request = lock_request(&mut transaction, &payload.id, self.namespace()).await?;
         let now = database_time(&mut transaction).await?;
         validate_execution(&request, payload, worker_id, now, self.lease, false)?;
         sqlx::query::<Postgres>(
@@ -58,22 +58,12 @@ impl Scheduler {
             .map_err(|message| scheduler::Error::Message(message.to_string()))?;
         let pool = self.pool().await?;
         let mut transaction = pool.begin().await.map_err(sql_error)?;
-        let request = lock_request(&mut transaction, &payload.id).await?;
+        let request = lock_request(&mut transaction, &payload.id, self.namespace()).await?;
         let now = database_time(&mut transaction).await?;
         validate_execution(&request, payload, worker_id, now, self.lease, false)?;
 
-        sqlx::query::<Postgres>(
-            "INSERT INTO queues \
-             (request_id, mode, priority, next_time, created_time, updated_time) \
-             VALUES ($1, $2, $3, 0, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
-        )
-        .bind(&payload.id)
-        .bind(&request.mode)
-        .bind(request.priority)
-        .execute(&mut *transaction)
-        .await
-        .map_err(sql_error)?;
         clear_execution(&mut transaction, &payload.id, net::State::Pending).await?;
+        super::request::enqueue(&mut transaction, &payload.id).await?;
         transaction.commit().await.map_err(sql_error)
     }
 
@@ -87,7 +77,7 @@ impl Scheduler {
             .map_err(|message| scheduler::Error::Message(message.to_string()))?;
         let pool = self.pool().await?;
         let mut transaction = pool.begin().await.map_err(sql_error)?;
-        let request = lock_request(&mut transaction, &payload.id).await?;
+        let request = lock_request(&mut transaction, &payload.id, self.namespace()).await?;
         let now = database_time(&mut transaction).await?;
         validate_execution(&request, payload, worker_id, now, self.lease, true)?;
         sqlx::query::<Postgres>(
@@ -113,7 +103,7 @@ impl Scheduler {
         let counters = counters(payload)?;
         let pool = self.pool().await?;
         let mut transaction = pool.begin().await.map_err(sql_error)?;
-        let request = lock_request(&mut transaction, &payload.id).await?;
+        let request = lock_request(&mut transaction, &payload.id, self.namespace()).await?;
         if completion_matches(&mut transaction, payload, worker_id).await? {
             transaction.commit().await.map_err(sql_error)?;
             return Ok(());
@@ -138,80 +128,49 @@ impl Scheduler {
         let counters = counters(payload)?;
         let pool = self.pool().await?;
         let mut transaction = pool.begin().await.map_err(sql_error)?;
-        let request = lock_request(&mut transaction, &payload.id).await?;
+        let request = lock_request(&mut transaction, &payload.id, self.namespace()).await?;
         if completion_matches(&mut transaction, payload, worker_id).await? {
             transaction.commit().await.map_err(sql_error)?;
             return Ok(());
         }
         let now = database_time(&mut transaction).await?;
         validate_execution(&request, payload, worker_id, now, self.lease, true)?;
-        let retry_limit = trusted_retry_limit(&request, &payload.id)?;
-        let should_retry = request.retry_count < retry_limit;
-        let retry_count = if should_retry {
-            request.retry_count.checked_add(1).ok_or_else(|| {
-                scheduler::Error::Message(format!("request retry overflow: {}", payload.id))
+        let requeue_limit = trusted_requeue_limit(&request, &payload.id)?;
+        let should_requeue = request.requeue_count < requeue_limit;
+        let requeue_count = if should_requeue {
+            request.requeue_count.checked_add(1).ok_or_else(|| {
+                scheduler::Error::Message(format!("request requeue overflow: {}", payload.id))
             })?
         } else {
-            request.retry_count
+            request.requeue_count
         };
-        let failed_workers = failed_workers(&mut transaction, &payload.id).await?;
-        if !failed_workers
-            .iter()
-            .any(|worker| worker == &request.leased_by)
-        {
-            let position = i32::try_from(failed_workers.len() + 1).map_err(|_| {
-                scheduler::Error::Message("failed Worker position overflow".to_string())
-            })?;
-            sqlx::query::<Postgres>(
-                "INSERT INTO failed_workers \
-                 (request_id, worker_id, position, created_time, updated_time) \
-                 VALUES ($1, $2, $3, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
-            )
-            .bind(&payload.id)
-            .bind(&request.leased_by)
-            .bind(position)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql_error)?;
-        }
-
-        if !should_retry {
+        if !should_requeue {
             merge_stats(&mut transaction, &payload.trace_id, counters).await?;
         }
         insert_completion(&mut transaction, payload, &request.leased_by).await?;
-        if should_retry {
+        if should_requeue {
             sqlx::query::<Postgres>(
-                "INSERT INTO queues \
-                 (request_id, mode, priority, next_time, created_time, updated_time) \
-                 VALUES ($1, $2, $3, 0, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))",
-            )
-            .bind(&payload.id)
-            .bind(&request.mode)
-            .bind(request.priority)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql_error)?;
-            sqlx::query::<Postgres>(
-                "UPDATE requests SET state = 0, retry_count = $1, max_retry_count = $2, next_time = 0, \
+                "UPDATE requests SET state = 0, requeue_count = $1, requeue_limit = $2, next_time = 0, \
                         leased_by = '', lease_time = 0, ack_version = NULL, \
                         updated_time = CURRENT_TIMESTAMP(3) \
                  WHERE id = $3",
             )
-            .bind(retry_count)
-            .bind(retry_limit)
+            .bind(requeue_count)
+            .bind(requeue_limit)
             .bind(&payload.id)
             .execute(&mut *transaction)
             .await
             .map_err(sql_error)?;
+            super::request::enqueue(&mut transaction, &payload.id).await?;
         } else {
             sqlx::query::<Postgres>(
-                "UPDATE requests SET state = 3, retry_count = $1, max_retry_count = $2, next_time = 0, \
+                "UPDATE requests SET state = 3, requeue_count = $1, requeue_limit = $2, next_time = 0, \
                         leased_by = '', lease_time = 0, ack_version = NULL, \
                         updated_time = CURRENT_TIMESTAMP(3) \
                  WHERE id = $3",
             )
-            .bind(retry_count)
-            .bind(retry_limit)
+            .bind(requeue_count)
+            .bind(requeue_limit)
             .bind(&payload.id)
             .execute(&mut *transaction)
             .await
@@ -224,13 +183,15 @@ impl Scheduler {
 async fn lock_request(
     transaction: &mut Transaction<'_, Postgres>,
     id: &str,
+    namespace: &str,
 ) -> Result<Request, scheduler::Error> {
     let row = sqlx::query::<Postgres>(
         "SELECT task_id, trace_id, node, mode, priority, state, version, leased_by, \
-                lease_time, retry_count, ack_version, snapshot, snapshot_hash \
-         FROM requests WHERE id = $1 FOR UPDATE",
+                lease_time, requeue_count, ack_version, snapshot, snapshot_hash \
+         FROM requests WHERE id = $1 AND namespace = $2 FOR UPDATE",
     )
     .bind(id)
+    .bind(namespace)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(sql_error)?
@@ -245,14 +206,14 @@ async fn lock_request(
         version: row.try_get("version").map_err(sql_error)?,
         leased_by: decode::string(&row, "leased_by")?,
         lease_time: row.try_get("lease_time").map_err(sql_error)?,
-        retry_count: row.try_get("retry_count").map_err(sql_error)?,
+        requeue_count: row.try_get("requeue_count").map_err(sql_error)?,
         ack_version: row.try_get("ack_version").map_err(sql_error)?,
         snapshot: row.try_get("snapshot").map_err(sql_error)?,
         snapshot_hash: row.try_get("snapshot_hash").map_err(sql_error)?,
     })
 }
 
-fn trusted_retry_limit(request: &Request, id: &str) -> Result<i32, scheduler::Error> {
+fn trusted_requeue_limit(request: &Request, id: &str) -> Result<i32, scheduler::Error> {
     let snapshot = serde_json::from_value::<net::request::Snapshot>(request.snapshot.clone())
         .map_err(|error| scheduler::Error::InvalidRequest {
             id: id.to_string(),
@@ -270,14 +231,14 @@ fn trusted_retry_limit(request: &Request, id: &str) -> Result<i32, scheduler::Er
         || snapshot.node != request.node
         || snapshot_mode(&snapshot.mode) != request.mode
         || snapshot.priority != request.priority
-        || !(0..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count)
+        || !(0..=net::request::MAX_REQUEUES).contains(&snapshot.requeue_limit)
     {
         return Err(scheduler::Error::InvalidRequest {
             id: id.to_string(),
             message: "stored Request Snapshot hash or identity does not match its row".to_string(),
         });
     }
-    Ok(snapshot.max_retry_count)
+    Ok(snapshot.requeue_limit)
 }
 
 fn snapshot_mode(mode: &net::Mode) -> &'static str {
@@ -490,32 +451,6 @@ async fn insert_completion(
     .await
     .map_err(sql_error)?;
     Ok(())
-}
-
-async fn failed_workers(
-    transaction: &mut Transaction<'_, Postgres>,
-    request_id: &str,
-) -> Result<Vec<String>, scheduler::Error> {
-    let rows = sqlx::query::<Postgres>(
-        "SELECT worker_id, position FROM failed_workers \
-         WHERE request_id = $1 ORDER BY position FOR UPDATE",
-    )
-    .bind(request_id)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(sql_error)?;
-    let mut workers = Vec::with_capacity(rows.len());
-    for (index, row) in rows.into_iter().enumerate() {
-        let position = row.try_get::<i32, _>("position").map_err(sql_error)?;
-        if position != i32::try_from(index + 1).unwrap_or(i32::MAX) {
-            return Err(scheduler::Error::InvalidRequest {
-                id: request_id.to_string(),
-                message: "stored failed Worker positions are invalid".to_string(),
-            });
-        }
-        workers.push(decode::string(&row, "worker_id")?);
-    }
-    Ok(workers)
 }
 
 fn state(value: net::State) -> i16 {

@@ -7,15 +7,15 @@ pub(super) fn request(
     worker_id: &str,
 ) -> Option<net::Request> {
     if let Err(error) = snapshot.validate() {
-        retry(state, snapshot, worker_id, error);
+        requeue(state, snapshot, worker_id, error);
         return None;
     }
     let Some(trace) = state.trace_snapshots.get(&snapshot.trace_id) else {
-        retry(state, snapshot, worker_id, "Trace Snapshot not found");
+        requeue(state, snapshot, worker_id, "Trace Snapshot not found");
         return None;
     };
     if trace.task_id != snapshot.task_id {
-        retry(
+        requeue(
             state,
             snapshot,
             worker_id,
@@ -27,13 +27,13 @@ pub(super) fn request(
     match snapshot.clone().restore(Some(trace.clone())) {
         Ok(request) => Some(request),
         Err(error) => {
-            retry(state, snapshot, worker_id, error);
+            requeue(state, snapshot, worker_id, error);
             None
         }
     }
 }
 
-fn retry(
+fn requeue(
     state: &mut State,
     mut snapshot: net::request::Snapshot,
     worker_id: &str,
@@ -47,16 +47,16 @@ fn retry(
     {
         snapshot.failed_workers.push(worker_id.to_string());
     }
-    if snapshot.retry_count < snapshot.max_retry_count {
-        let Some(retry_count) = snapshot.retry_count.checked_add(1) else {
+    if snapshot.requeue_count < snapshot.requeue_limit {
+        let Some(requeue_count) = snapshot.requeue_count.checked_add(1) else {
             state.fail_snapshot(
                 &snapshot,
                 worker_id,
-                format!("{error}; request retry overflow"),
+                format!("{error}; request requeue overflow"),
             );
             return;
         };
-        snapshot.retry_count = retry_count;
+        snapshot.requeue_count = requeue_count;
         snapshot.state = net::State::Pending;
         snapshot.leased_by.clear();
         snapshot.lease_time = 0;

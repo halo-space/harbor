@@ -51,8 +51,11 @@ struct View<'a> {
     next_time: i64,
     leased_by: &'a str,
     lease_time: i64,
-    retry_count: i32,
-    max_retry_count: i32,
+    // These labels are part of the v1 hash input, not the serialized Snapshot.
+    #[serde(rename = "retry_count")]
+    requeue_count: i32,
+    #[serde(rename = "max_retry_count")]
+    requeue_limit: i32,
     failed_workers: &'a [String],
 }
 
@@ -86,8 +89,8 @@ impl<'a> View<'a> {
             next_time,
             leased_by,
             lease_time,
-            retry_count,
-            max_retry_count,
+            requeue_count,
+            requeue_limit,
             failed_workers,
         } = snapshot;
         Self {
@@ -118,8 +121,8 @@ impl<'a> View<'a> {
             next_time: *next_time,
             leased_by,
             lease_time: *lease_time,
-            retry_count: *retry_count,
-            max_retry_count: *max_retry_count,
+            requeue_count: *requeue_count,
+            requeue_limit: *requeue_limit,
             failed_workers,
         }
     }
@@ -280,6 +283,30 @@ mod tests {
         assert!(encoded.len() < 256);
         assert_eq!(first, second);
         assert_ne!(first, json.hash().unwrap());
+    }
+
+    #[test]
+    fn requeue_field_rename_preserves_the_v1_digest() {
+        // Digest produced by halo-harbor 0.3.0 for this persisted Request.
+        let mut base = snapshot(net::Body::Empty);
+        base.id = "r".to_string();
+        base.task_id = "t".to_string();
+        base.trace_id = "x".to_string();
+        base.requeue_limit = 2;
+        assert_eq!(
+            base.hash().unwrap(),
+            [
+                0xd8, 0x90, 0x44, 0x84, 0xda, 0x68, 0x69, 0xde, 0x25, 0xb8, 0xc7, 0x6c, 0xc8, 0x28,
+                0x9d, 0x4f, 0x10, 0x2a, 0x0b, 0x5f, 0x03, 0xe7, 0xcc, 0xe0, 0x8e, 0x72, 0x68, 0x00,
+                0x49, 0xc9, 0x85, 0x8a
+            ]
+        );
+        assert_changed(&base, "requeue_count", |snapshot| {
+            snapshot.requeue_count = 1
+        });
+        assert_changed(&base, "requeue_limit", |snapshot| {
+            snapshot.requeue_limit = 1
+        });
     }
 
     #[test]

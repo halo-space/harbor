@@ -10,7 +10,7 @@ local scheduler_worker_id = ARGV[5]
 
 local MAX_I64 = '9223372036854775807'
 local MAX_SEQUENCE = '99999999999999999999999999999999'
-local MAX_RETRY_COUNT = 128
+local MAX_REQUEUES = 128
 
 local function has_type(key, expected)
     local actual = redis.call('TYPE', key).ok
@@ -24,14 +24,14 @@ local function parse_i32(value, minimum, maximum)
     return parsed
 end
 
-local function snapshot_retry_limit(key)
+local function snapshot_requeue_limit(key)
     local encoded = redis.call('HGET', key, 'snapshot')
     if type(encoded) ~= 'string' then return nil end
     local ok, snapshot = pcall(cjson.decode, encoded)
     if not ok or type(snapshot) ~= 'table' then return nil end
-    local value = snapshot.max_retry_count
+    local value = snapshot.requeue_limit
     if type(value) ~= 'number' or value ~= math.floor(value)
-        or value < 0 or value > MAX_RETRY_COUNT then
+        or value < 0 or value > MAX_REQUEUES then
         return nil
     end
     return value
@@ -164,21 +164,20 @@ if redis.call('HGET', key, 'ack_version') ~= payload.version then return 'NOT_AC
 
 local mode = redis.call('HGET', key, 'mode')
 if mode ~= 'http' and mode ~= 'browser' then return 'CORRUPT_REQUEST_MODE' end
-local retry_count = parse_i32(redis.call('HGET', key, 'retry_count'), 0, 2147483647)
-local retry_limit = parse_i32(redis.call('HGET', key, 'retry_limit'), 0, MAX_RETRY_COUNT)
-local snapshot_limit = snapshot_retry_limit(key)
-if not retry_count or not retry_limit
-    or retry_count < 0 or retry_count > retry_limit then
-    return 'CORRUPT_REQUEST_RETRY'
+local requeue_count = parse_i32(redis.call('HGET', key, 'requeue_count'), 0, 2147483647)
+local requeue_limit = parse_i32(redis.call('HGET', key, 'requeue_limit'), 0, MAX_REQUEUES)
+local snapshot_limit = snapshot_requeue_limit(key)
+if not requeue_count or not requeue_limit
+    or requeue_count < 0 or requeue_count > requeue_limit then
+    return 'CORRUPT_REQUEST_REQUEUE'
 end
-if not snapshot_limit or snapshot_limit ~= retry_limit then
-    return 'CORRUPT_REQUEST_RETRY'
+if not snapshot_limit or snapshot_limit ~= requeue_limit then
+    return 'CORRUPT_REQUEST_REQUEUE'
 end
-local should_retry = retry_count < retry_limit
-local retry = retry_count
-if should_retry then retry = retry_count + 1 end
+local should_requeue = requeue_count < requeue_limit
+if should_requeue then requeue_count = requeue_count + 1 end
 local priority = nil
-if should_retry then
+if should_requeue then
     priority = parse_i32(redis.call('HGET', key, 'priority'), -2147483648, 2147483647)
     if not priority then return 'CORRUPT_REQUEST_PRIORITY' end
 end
@@ -191,8 +190,8 @@ local failed_workers = prefix .. 'request:' .. segment .. ':failed_workers'
 local exclusions = prefix .. 'pending_exclusions:' .. mode
 local ready_events = prefix .. 'ready_events:' .. mode
 if not has_type(failed_workers, 'list') then return 'CORRUPT_FAILED_WORKERS' end
-if redis.call('LLEN', failed_workers) > MAX_RETRY_COUNT then return 'CORRUPT_FAILED_WORKERS' end
-if should_retry then
+if redis.call('LLEN', failed_workers) > MAX_REQUEUES then return 'CORRUPT_FAILED_WORKERS' end
+if should_requeue then
     if not has_type(meta, 'hash') then return 'CORRUPT_META' end
     if not has_type(prefix .. 'queue:' .. mode .. ':ready', 'zset') then
         return 'CORRUPT_READY_QUEUE'
@@ -202,14 +201,14 @@ if should_retry then
 end
 
 local stats = {}
-if not should_retry then
+if not should_requeue then
     local merged, stats_error = merged_stats()
     if not merged then return stats_error end
     stats = merged
 end
 
 local sequence = nil
-if should_retry then
+if should_requeue then
     sequence = next_sequence()
     if not sequence then return 'SEQUENCE_OVERFLOW' end
 end
@@ -231,7 +230,7 @@ redis.call('HSET', completion,
     'task_id', payload.task_id, 'trace_id', payload.trace_id, 'node', payload.node,
     'worker_id', worker_id, 'state', payload.state, 'error', payload.error)
 
-if should_retry then
+if should_requeue then
     local function pad(value, width)
         value = tostring(value)
         return string.rep('0', width - string.len(value)) .. value
@@ -242,17 +241,17 @@ if should_retry then
     redis.call('HSET', meta, 'enqueue_sequence', sequence)
     redis.call('ZADD', prefix .. 'queue:' .. mode .. ':ready', -priority, member)
     redis.call('ZADD', ready_events, 0, event)
-    for _, worker in ipairs(redis.call('LRANGE', failed_workers, 0, MAX_RETRY_COUNT - 1)) do
+    for _, worker in ipairs(redis.call('LRANGE', failed_workers, 0, MAX_REQUEUES - 1)) do
         redis.call('ZADD', exclusions, 0, worker_segment(worker) .. '|' .. segment)
     end
     redis.call('HSET', key,
-        'state', '0', 'retry_count', retry, 'max_retry_count', retry_limit, 'next_time', '0',
+        'state', '0', 'requeue_count', requeue_count, 'next_time', '0',
         'leased_by', '', 'lease_time', '0', 'ack_version', '',
         'queue_kind', 'ready', 'queue_member', member, 'ready_event', event,
         'updated_time', now)
 else
     redis.call('HSET', key,
-        'state', '3', 'retry_count', retry, 'max_retry_count', retry_limit, 'next_time', '0',
+        'state', '3', 'requeue_count', requeue_count, 'next_time', '0',
         'leased_by', '', 'lease_time', '0', 'ack_version', '',
         'queue_kind', '', 'queue_member', '', 'ready_event', '', 'updated_time', now)
 end

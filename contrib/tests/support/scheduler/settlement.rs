@@ -60,7 +60,7 @@ where
     let second = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(second.id, first.id);
     assert_eq!(second.version, first.version + 1);
-    assert_eq!(second.retry_count, first.retry_count);
+    assert_eq!(second.requeue_count, first.requeue_count);
 
     let second_active = processing(&second);
     assert!(matches!(
@@ -100,7 +100,7 @@ where
 {
     open_run(&scheduler).await;
     let mut original = request("failure", "https://example.com/failure");
-    original.max_retry_count = 0;
+    original.requeue_limit = 0;
     scheduler
         .push(payload::Payload::new().requests(vec![original.clone()]))
         .await
@@ -125,7 +125,7 @@ where
     close(&scheduler).await;
 }
 
-pub(super) async fn release_before_ack_preserves_queue_retry<S>(scheduler: S)
+pub(super) async fn release_before_ack_preserves_requeue_count<S>(scheduler: S)
 where
     S: Scheduler + Init,
 {
@@ -145,7 +145,7 @@ where
     let returned = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(returned.id, first.id);
     assert_eq!(returned.version, first.version + 1);
-    assert_eq!(returned.retry_count, first.retry_count);
+    assert_eq!(returned.requeue_count, first.requeue_count);
     assert!(returned.failed_workers.is_empty());
     succeed(&scheduler, &returned).await;
     close(&scheduler).await;

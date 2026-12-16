@@ -40,7 +40,24 @@ impl Middleware for Memory {
         let Some(fingerprint) = config.fingerprint(&request)? else {
             return Ok(Next::Continue(request));
         };
-        let ttl = config.ttl();
+        self.check(request, fingerprint, config.ttl())
+    }
+
+    async fn before_item(
+        &self,
+        item: Box<dyn Item>,
+        spec: &Spec,
+    ) -> Result<Next<Box<dyn Item>>, Error> {
+        let config = Config::from_spec(spec)?;
+        let Some(fingerprint) = config.fingerprint_item(item.as_ref())? else {
+            return Ok(Next::Continue(item));
+        };
+        self.check(item, fingerprint, config.ttl())
+    }
+}
+
+impl Memory {
+    fn check<T>(&self, value: T, fingerprint: Fingerprint, ttl: Ttl) -> Result<Next<T>, Error> {
         let now = Instant::now();
         expires(now, ttl)?;
         {
@@ -54,30 +71,12 @@ impl Middleware for Memory {
         if super::defer(fingerprint.clone(), async move {
             memory.contains_or_insert(fingerprint, ttl).map(|_| ())
         }) {
-            Ok(Next::Continue(request))
+            Ok(Next::Continue(value))
         } else {
             Ok(Next::Skip)
         }
     }
 
-    async fn before_item(
-        &self,
-        item: Box<dyn Item>,
-        spec: &Spec,
-    ) -> Result<Next<Box<dyn Item>>, Error> {
-        let config = Config::from_spec(spec)?;
-        let Some(fingerprint) = config.fingerprint_item(item.as_ref())? else {
-            return Ok(Next::Continue(item));
-        };
-        if self.contains_or_insert(fingerprint, config.ttl())? {
-            Ok(Next::Skip)
-        } else {
-            Ok(Next::Continue(item))
-        }
-    }
-}
-
-impl Memory {
     fn contains_or_insert(&self, fingerprint: Fingerprint, ttl: Ttl) -> Result<bool, Error> {
         let now = Instant::now();
         if ttl == Ttl::Disabled {
@@ -161,7 +160,7 @@ mod tests {
     }
 
     fn request(task: &str, node: &str, url: &str) -> Request {
-        let mut request = Request::follow(url).unwrap().node(node);
+        let mut request = Request::follow(url).unwrap().with_node(node);
         request.task_id = task.to_string();
         request
     }
@@ -324,7 +323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn item_fingerprint_deduplicates_within_task_and_node() {
+    async fn item_checks_outside_a_submission_are_read_only() {
         let memory = Memory::default();
         let spec = Spec::new("dedup")
             .hook("before_item")
@@ -347,7 +346,7 @@ mod tests {
         ));
         assert!(matches!(
             memory.before_item(item(), &spec).await.unwrap(),
-            Next::Skip
+            Next::Continue(_)
         ));
     }
 }

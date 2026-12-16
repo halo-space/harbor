@@ -120,8 +120,8 @@ struct Queued {
     priority: i32,
     next_time: String,
     version: String,
-    retry_count: i32,
-    max_retry_count: i32,
+    requeue_count: i32,
+    requeue_limit: i32,
     snapshot: String,
     snapshot_hash: String,
 }
@@ -136,8 +136,8 @@ struct Claimed {
     priority: i32,
     next_time: String,
     version: String,
-    retry_count: i32,
-    max_retry_count: i32,
+    requeue_count: i32,
+    requeue_limit: i32,
     leased_by: String,
     lease_time: String,
     snapshot: String,
@@ -148,8 +148,7 @@ struct Claimed {
 }
 
 struct RecoverOptions {
-    max_retry_count: Option<i32>,
-    preserve_retry: bool,
+    requeue_limit: Option<i32>,
     require_offline: bool,
 }
 
@@ -159,7 +158,7 @@ enum RestoreFailure {
         version: String,
         id: String,
         message: String,
-        max_retry_count: Option<i32>,
+        requeue_limit: Option<i32>,
     },
 }
 
@@ -181,8 +180,8 @@ impl Redis {
             priority: snapshot.priority,
             next_time: snapshot.next_time.to_string(),
             version: snapshot.version.to_string(),
-            retry_count: snapshot.retry_count,
-            max_retry_count: snapshot.max_retry_count,
+            requeue_count: snapshot.requeue_count,
+            requeue_limit: snapshot.requeue_limit,
             snapshot: serde_json::to_string(&snapshot).map_err(message)?,
             snapshot_hash: validate::hex(&snapshot_hash),
         })
@@ -336,7 +335,7 @@ impl Redis {
                             version,
                             id,
                             message: error.to_string(),
-                            max_retry_count: snapshot_retry_limit(&claimed),
+                            requeue_limit: snapshot_requeue_limit(&claimed),
                         }),
                     }
                 }
@@ -350,7 +349,7 @@ impl Redis {
                             .to_string(),
                     }
                     .to_string(),
-                    max_retry_count: None,
+                    requeue_limit: None,
                 }),
                 Err(error) => restore_failures.push(RestoreFailure::Request {
                     segment,
@@ -361,7 +360,7 @@ impl Redis {
                         message: format!("claimed Redis Request cannot be decoded: {error}"),
                     }
                     .to_string(),
-                    max_retry_count: None,
+                    requeue_limit: None,
                 }),
             }
         }
@@ -519,12 +518,11 @@ impl Redis {
                 "priority",
                 "snapshot",
                 "snapshot_hash",
-                "ack_version",
             ])
             .query_async(connection)
             .await
             .map_err(redis_error)?;
-        let fields: [Option<String>; 12] = values.try_into().map_err(|_| {
+        let fields: [Option<String>; 11] = values.try_into().map_err(|_| {
             scheduler::Error::Message(
                 "Redis offline Worker recovery returned an invalid Request field count".to_string(),
             )
@@ -541,7 +539,6 @@ impl Redis {
             priority,
             snapshot,
             snapshot_hash,
-            ack_version,
         ] = fields;
         if state.as_deref() != Some("1") || leased_by.as_deref() != Some(worker_id) {
             return Ok(false);
@@ -593,8 +590,8 @@ impl Redis {
             priority,
             next_time: "0".to_string(),
             version: version.clone(),
-            retry_count: 0,
-            max_retry_count: 0,
+            requeue_count: 0,
+            requeue_limit: 0,
             leased_by: worker_id.to_string(),
             lease_time: "0".to_string(),
             snapshot,
@@ -609,8 +606,7 @@ impl Redis {
             &id,
             "offline Worker recovery",
             RecoverOptions {
-                max_retry_count: snapshot_retry_limit(&claimed),
-                preserve_retry: ack_version.as_deref() != Some(version.as_str()),
+                requeue_limit: snapshot_requeue_limit(&claimed),
                 require_offline: true,
             },
         )
@@ -718,8 +714,8 @@ impl Redis {
             ("mode", snapshot.mode == mode),
             ("priority", snapshot.priority == claimed.priority),
             (
-                "max_retry_count",
-                snapshot.max_retry_count == claimed.max_retry_count,
+                "requeue_limit",
+                snapshot.requeue_limit == claimed.requeue_limit,
             ),
         ] {
             if !matches {
@@ -731,8 +727,8 @@ impl Redis {
         }
         snapshot.version = version;
         snapshot.next_time = next_time;
-        snapshot.retry_count = claimed.retry_count;
-        snapshot.max_retry_count = claimed.max_retry_count;
+        snapshot.requeue_count = claimed.requeue_count;
+        snapshot.requeue_limit = claimed.requeue_limit;
         snapshot.failed_workers = claimed.failed_workers.clone();
         snapshot.state = net::State::Pending;
         snapshot.leased_by.clear();
@@ -773,8 +769,8 @@ impl Redis {
         request.lease_time = lease_time;
         request.version = version;
         request.mode = mode;
-        request.retry_count = claimed.retry_count;
-        request.max_retry_count = claimed.max_retry_count;
+        request.requeue_count = claimed.requeue_count;
+        request.requeue_limit = claimed.requeue_limit;
         request.failed_workers = claimed.failed_workers.clone();
         Ok(request)
     }
@@ -803,11 +799,10 @@ impl Redis {
             .arg(reason)
             .arg(
                 options
-                    .max_retry_count
+                    .requeue_limit
                     .map(|value| value.to_string())
                     .unwrap_or_default(),
             )
-            .arg(if options.preserve_retry { "1" } else { "0" })
             .arg(if options.require_offline { "1" } else { "0" })
             .invoke_async(&mut connection)
             .await
@@ -826,7 +821,7 @@ impl Redis {
                 version,
                 id,
                 message,
-                max_retry_count,
+                requeue_limit,
             } => {
                 self.recover(
                     &segment,
@@ -835,8 +830,7 @@ impl Redis {
                     &id,
                     &message,
                     RecoverOptions {
-                        max_retry_count,
-                        preserve_retry: false,
+                        requeue_limit,
                         require_offline: false,
                     },
                 )
@@ -897,7 +891,7 @@ fn validate_trace_binding(
     Ok(())
 }
 
-fn snapshot_retry_limit(claimed: &Claimed) -> Option<i32> {
+fn snapshot_requeue_limit(claimed: &Claimed) -> Option<i32> {
     let snapshot = serde_json::from_str::<net::request::Snapshot>(&claimed.snapshot).ok()?;
     let actual = snapshot.hash().ok()?;
     let matches = validate::hex(&actual) == claimed.snapshot_hash
@@ -907,8 +901,8 @@ fn snapshot_retry_limit(claimed: &Claimed) -> Option<i32> {
         && snapshot.node == claimed.node
         && mode(&snapshot.mode) == claimed.mode
         && snapshot.priority == claimed.priority
-        && (0..=net::request::MAX_RETRY_COUNT).contains(&snapshot.max_retry_count);
-    matches.then_some(snapshot.max_retry_count)
+        && (0..=net::request::MAX_REQUEUES).contains(&snapshot.requeue_limit);
+    matches.then_some(snapshot.requeue_limit)
 }
 
 fn claim_field(value: &Value, field: &str) -> Result<String, scheduler::Error> {

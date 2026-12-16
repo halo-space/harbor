@@ -605,7 +605,7 @@ mod tests {
                 RequestField::Id => request.id = "other-request".to_string(),
                 RequestField::TaskId => request.task_id = "other-task".to_string(),
                 RequestField::TraceId => request.trace_id = "other-trace".to_string(),
-                RequestField::Node => request = request.node("other-node"),
+                RequestField::Node => request = request.with_node("other-node"),
                 RequestField::Mode => request.mode = crate::net::Mode::Browser,
             }
             Ok(Next::Continue(request))

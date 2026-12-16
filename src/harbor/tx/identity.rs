@@ -174,7 +174,7 @@ fn fingerprint(request: &net::Request) -> Result<[u8; 32], crate::Error> {
         proxy: &request.proxy,
         tls: &request.tls,
         middlewares: &request.middlewares,
-        max_retry_count: request.max_retry_count,
+        requeue_limit: request.requeue_limit,
     })
     .map_err(|error| crate::Error::message(format!("cannot derive Request ID: {error}")))?;
     let value = canonical_value(value);
@@ -248,7 +248,9 @@ struct View<'a> {
     proxy: &'a Option<net::ProxyConfig>,
     tls: &'a Option<net::TlsConfig>,
     middlewares: &'a [middleware::Spec],
-    max_retry_count: i32,
+    // Keep the child ID stable when a persisted parent is replayed after an upgrade.
+    #[serde(rename = "max_retry_count")]
+    requeue_limit: i32,
 }
 
 #[derive(Serialize)]

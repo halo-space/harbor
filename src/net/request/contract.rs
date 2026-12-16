@@ -153,8 +153,10 @@ pub struct Request {
     pub next_time: i64,
     pub leased_by: String,
     pub lease_time: i64,
-    pub retry_count: i32,
-    pub max_retry_count: i32,
+    /// Number of times this Request was requeued after a failure.
+    pub requeue_count: i32,
+    /// Maximum requeues after failure. Zero makes the first failure terminal.
+    pub requeue_limit: i32,
     pub failed_workers: Vec<String>,
 
     node: String,
@@ -208,8 +210,8 @@ impl Request {
             next_time: 0,
             leased_by: String::new(),
             lease_time: 0,
-            retry_count: 0,
-            max_retry_count: 0,
+            requeue_count: 0,
+            requeue_limit: 0,
             failed_workers: Vec::new(),
             node: "index".to_string(),
             snapshot: None,
@@ -225,7 +227,7 @@ impl Request {
         self
     }
 
-    pub fn node(mut self, node: impl Into<String>) -> Self {
+    pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = node.into();
         self
     }
@@ -278,7 +280,11 @@ impl Request {
         })
     }
 
-    pub fn header(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self, Error> {
+    pub fn with_header(
+        mut self,
+        key: impl AsRef<str>,
+        value: impl AsRef<str>,
+    ) -> Result<Self, Error> {
         if key.as_ref().eq_ignore_ascii_case("cookie") {
             return Err(Error::CookieHeader);
         }
@@ -286,54 +292,64 @@ impl Request {
         Ok(self)
     }
 
-    pub fn cookie(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Result<Self, Error> {
+    pub fn with_cookie(
+        mut self,
+        key: impl AsRef<str>,
+        value: impl AsRef<str>,
+    ) -> Result<Self, Error> {
         let url = Url::parse(&self.url)?;
         self.cookies.insert(&url, key, value)?;
         Ok(self)
     }
 
-    pub fn method(mut self, method: Method) -> Self {
+    pub fn with_method(mut self, method: Method) -> Self {
         self.method = method;
         self
     }
 
-    pub fn body(mut self, body: Body) -> Self {
+    pub fn with_body(mut self, body: Body) -> Self {
         self.body = body;
         self
     }
 
-    pub fn mode(mut self, mode: Mode) -> Self {
+    pub fn with_mode(mut self, mode: Mode) -> Self {
         self.mode = mode;
         self
     }
 
-    pub fn max_body_bytes(mut self, max_body_bytes: u64) -> Self {
+    /// Sets the download timeout in milliseconds for this Request.
+    pub fn with_timeout(mut self, millis: u64) -> Self {
+        self.timeout = Some(millis);
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: u64) -> Self {
         self.max_body_bytes = Some(max_body_bytes);
         self
     }
 
     /// Sets the maximum number of times this Request may be re-enqueued after failure.
-    pub fn with_max_retry_count(mut self, count: i32) -> Self {
-        self.max_retry_count = count;
+    pub fn with_requeue_limit(mut self, limit: i32) -> Self {
+        self.requeue_limit = limit;
         self
     }
 
-    pub fn wait_selector(mut self, selector: impl Into<String>) -> Self {
+    pub fn with_wait_selector(mut self, selector: impl Into<String>) -> Self {
         self.wait_selector = selector.into();
         self
     }
 
-    pub fn scroll(mut self, scroll: Scroll) -> Self {
+    pub fn with_scroll(mut self, scroll: Scroll) -> Self {
         self.scroll = Some(scroll);
         self
     }
 
-    pub fn vals(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+    pub fn with_vals(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.vals.insert(key.into(), value.into());
         self
     }
 
-    pub fn kwargs(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+    pub fn with_kwargs(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.kwargs.insert(key.into(), value.into());
         self
     }
@@ -343,6 +359,7 @@ impl Request {
         self
     }
 
+    /// Retries a failed stage on this Worker. Backoff values are milliseconds.
     pub fn with_retry(self, count: usize, backoff: impl IntoIterator<Item = u64>) -> Self {
         self.with_middleware(middleware::Spec::new("retry").args(serde_json::json!({
             "count": count,
@@ -413,12 +430,12 @@ impl Request {
         if self.next_time < 0 {
             return Err("new Request next_time must not be negative".to_string());
         }
-        if self.retry_count != 0
-            || !(0..=super::snapshot::MAX_RETRY_COUNT).contains(&self.max_retry_count)
+        if self.requeue_count != 0
+            || !(0..=super::snapshot::MAX_REQUEUES).contains(&self.requeue_limit)
         {
             return Err(format!(
-                "new Request requires retry_count 0 and max_retry_count between 0 and {}",
-                super::snapshot::MAX_RETRY_COUNT
+                "new Request requires requeue_count 0 and requeue_limit between 0 and {}",
+                super::snapshot::MAX_REQUEUES
             ));
         }
         if let Some(scroll) = &self.scroll {
@@ -511,8 +528,8 @@ impl fmt::Debug for Request {
             .field("next_time", &self.next_time)
             .field("leased_by", &self.leased_by)
             .field("lease_time", &self.lease_time)
-            .field("retry_count", &self.retry_count)
-            .field("max_retry_count", &self.max_retry_count)
+            .field("requeue_count", &self.requeue_count)
+            .field("requeue_limit", &self.requeue_limit)
             .field("failed_workers_len", &self.failed_workers.len())
             .field("allowed_domains_len", &self.allowed_domains.len())
             .finish()
@@ -579,18 +596,24 @@ mod tests {
     fn body_limit_builder_sets_the_request_limit() {
         let request = Request::follow("https://example.com")
             .unwrap()
-            .max_body_bytes(1_024);
+            .with_max_body_bytes(1_024);
 
         assert_eq!(request.max_body_bytes, Some(1_024));
     }
 
     #[test]
-    fn queue_retry_builder_counts_requeues() {
+    fn stage_retries_and_requeues_are_independent() {
         let request = Request::follow("https://example.com")
             .unwrap()
-            .with_max_retry_count(2);
+            .with_timeout(10_000)
+            .with_retry(3, [1_000, 3_000])
+            .with_requeue_limit(2);
 
-        assert_eq!(request.max_retry_count, 2);
+        assert_eq!(request.timeout, Some(10_000));
+        assert_eq!(request.middlewares.len(), 1);
+        assert_eq!(request.middlewares[0].args["count"], 3);
+        assert_eq!(request.requeue_count, 0);
+        assert_eq!(request.requeue_limit, 2);
     }
 
     #[test]
@@ -622,7 +645,7 @@ mod tests {
         let mut request = Request::follow("https://example.com").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
-        request.max_retry_count = crate::net::request::MAX_RETRY_COUNT;
+        request.requeue_limit = crate::net::request::MAX_REQUEUES;
         request.middlewares.push(
             middleware::Spec::new("retry")
                 .hook("error_parse")
@@ -701,24 +724,24 @@ mod tests {
                 "new Request next_time must not be negative",
             ),
             (
-                "retry count",
+                "requeue count",
                 |request| {
-                    request.retry_count = 1;
-                    request.max_retry_count = 2;
+                    request.requeue_count = 1;
+                    request.requeue_limit = 2;
                 },
-                "new Request requires retry_count 0 and max_retry_count between",
+                "new Request requires requeue_count 0 and requeue_limit between",
             ),
             (
-                "negative retry limit",
-                |request| request.max_retry_count = -1,
-                "new Request requires retry_count 0 and max_retry_count between",
+                "negative requeue limit",
+                |request| request.requeue_limit = -1,
+                "new Request requires requeue_count 0 and requeue_limit between",
             ),
             (
-                "retry limit overflow",
+                "requeue limit overflow",
                 |request| {
-                    request.max_retry_count = crate::net::request::MAX_RETRY_COUNT + 1;
+                    request.requeue_limit = crate::net::request::MAX_REQUEUES + 1;
                 },
-                "new Request requires retry_count 0 and max_retry_count between",
+                "new Request requires requeue_count 0 and requeue_limit between",
             ),
             (
                 "invalid middleware",
@@ -749,7 +772,7 @@ mod tests {
     fn cookie_header_must_use_the_cookie_api() {
         let error = Request::follow("https://example.com")
             .unwrap()
-            .header("COOKIE", "sid=one")
+            .with_header("COOKIE", "sid=one")
             .unwrap_err();
 
         assert!(matches!(error, Error::CookieHeader));
@@ -759,7 +782,7 @@ mod tests {
     fn node_is_a_single_stable_key() {
         let code = Request::follow("https://example.com")
             .unwrap()
-            .node("detail");
+            .with_node("detail");
         assert_eq!(code.node_key(), "detail");
 
         let mut rules = code;
@@ -771,13 +794,13 @@ mod tests {
     fn debug_redacts_request_content_and_url_credentials() {
         let mut request = Request::follow("https://example.com/private?api_key=url-secret")
             .unwrap()
-            .header("authorization", "header-secret")
+            .with_header("authorization", "header-secret")
             .unwrap()
-            .cookie("session", "cookie-secret")
+            .with_cookie("session", "cookie-secret")
             .unwrap()
-            .body(Body::Text("body-secret".to_string()))
-            .vals("token", "vals-secret")
-            .kwargs("api_key", "kwargs-secret")
+            .with_body(Body::Text("body-secret".to_string()))
+            .with_vals("token", "vals-secret")
+            .with_kwargs("api_key", "kwargs-secret")
             .with_middleware(
                 middleware::Spec::new("custom")
                     .args(serde_json::json!({"api_key": "middleware-secret"})),

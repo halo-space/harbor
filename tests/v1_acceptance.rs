@@ -49,7 +49,7 @@ impl AcceptanceSpider {
         let detail = response
             .follow("/detail")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
-            .node(Self::detail);
+            .with_node(Self::detail);
         self.tx.request(vec![detail]).await
     }
 

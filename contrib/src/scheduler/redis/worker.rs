@@ -191,15 +191,16 @@ impl Worker {
             .arg(self.config.claim_limit)
             .arg(timeout)
             .arg(open_key);
-        let (mut code, mut message, mut token): (i64, String, String) = registration
-            .invoke_async(connection)
-            .await
-            .map_err(redis_error)?;
+        let (mut code, mut message, mut token, mut limit): (i64, String, String, usize) =
+            registration
+                .invoke_async(connection)
+                .await
+                .map_err(redis_error)?;
         if code == 101 {
             if super::request::has_processing(connection, keys, &id).await? {
                 return Err(super::super::worker::pending_recovery(&id));
             }
-            (code, message, token) = registration
+            (code, message, token, limit) = registration
                 .arg(&token)
                 .invoke_async(connection)
                 .await
@@ -223,6 +224,7 @@ impl Worker {
             can_claim: self.can_claim.clone(),
             claim_limit: self.claim_limit.clone(),
         };
+        self.claim_limit.store(limit, Ordering::Release);
         let heartbeat = Heartbeat {
             stop,
             stopped,
@@ -236,8 +238,6 @@ impl Worker {
         runtime.open_key = None;
         runtime.concurrency = Some(concurrency);
         runtime.token = Some(token);
-        self.claim_limit
-            .store(self.config.claim_limit, Ordering::Release);
         self.can_claim.store(true, Ordering::Release);
         Ok(())
     }

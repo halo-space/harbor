@@ -303,10 +303,10 @@ impl scheduler::Scheduler for Memory {
             return Err(scheduler::Error::RequestNotFound(payload.id.clone()));
         };
         let worker_id = request.leased_by.clone();
-        let outcome = settle::retry(request, &worker_id);
+        let outcome = settle::requeue(request, &worker_id);
         let counters = match &outcome {
-            settle::RetryOutcome::Requeued(_) => None,
-            settle::RetryOutcome::Failed(_) => {
+            settle::Outcome::Requeued(_) => None,
+            settle::Outcome::Failed(_) => {
                 Some(settle::merge_stats(&state, &payload.trace_id, counters)?)
             }
         };
@@ -315,11 +315,11 @@ impl scheduler::Scheduler for Memory {
             .acknowledged
             .remove(&(payload.id.clone(), payload.version));
         match outcome {
-            settle::RetryOutcome::Requeued(snapshot) => {
+            settle::Outcome::Requeued(snapshot) => {
                 state.enqueue(*snapshot, crate::utils::time::now_millis());
                 settle::record(&mut state, payload, &worker_id);
             }
-            settle::RetryOutcome::Failed(error) => {
+            settle::Outcome::Failed(error) => {
                 state.failed += 1;
                 if let Some(error) = error {
                     settle::record_error(&mut state, payload, &worker_id, error);
