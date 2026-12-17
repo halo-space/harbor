@@ -132,6 +132,10 @@ where
     }
 
     pub async fn open(&self) -> Result<(), crate::Error> {
+        self.init.validate()?;
+        for spec in self.middlewares.iter() {
+            middleware::check_spider(spec).map_err(crate::Error::Middleware)?;
+        }
         protect(async {
             self.scheduler
                 .open(self.concurrency)

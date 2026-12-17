@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn claim_uses_trace_snapshot_from_memory_domain() {
     let scheduler = Memory::new();
-    let mut request = net::Request::follow("https://example.com").unwrap();
+    let mut request = net::Request::new("https://example.com").unwrap();
     request.task_id = "task-1".to_string();
     request.trace_id = "trace-1".to_string();
 
@@ -29,10 +29,10 @@ async fn claim_uses_trace_snapshot_from_memory_domain() {
 #[tokio::test]
 async fn init_atomically_stores_trace_and_initial_requests() {
     let scheduler = Memory::new();
-    let mut first = net::Request::follow("https://example.com/one").unwrap();
+    let mut first = net::Request::new("https://example.com/one").unwrap();
     first.task_id = "task-1".to_string();
     first.trace_id = "trace-1".to_string();
-    let mut second = net::Request::follow("https://example.com/two").unwrap();
+    let mut second = net::Request::new("https://example.com/two").unwrap();
     second.task_id = "task-1".to_string();
     second.trace_id = "trace-1".to_string();
 
@@ -51,9 +51,9 @@ async fn init_atomically_stores_trace_and_initial_requests() {
 }
 
 #[tokio::test]
-async fn init_rejects_an_unbound_follow_request_without_mutation() {
+async fn init_rejects_an_unbound_request_without_mutation() {
     let scheduler = Memory::new();
-    let request = net::Request::follow("https://example.com").unwrap();
+    let request = net::Request::new("https://example.com").unwrap();
 
     let error = scheduler
         .init(
@@ -76,11 +76,11 @@ async fn init_rejects_an_unbound_follow_request_without_mutation() {
 #[tokio::test]
 async fn init_rejects_invalid_later_request_without_mutation() {
     let scheduler = Memory::new();
-    let mut first = net::Request::follow("https://example.com/one").unwrap();
+    let mut first = net::Request::new("https://example.com/one").unwrap();
     first.task_id = "task-1".to_string();
     first.trace_id = "trace-1".to_string();
     let first_id = first.id.clone();
-    let mut invalid = net::Request::follow("https://example.com/two").unwrap();
+    let mut invalid = net::Request::new("https://example.com/two").unwrap();
     invalid.task_id = "task-1".to_string();
     invalid.trace_id = "trace-1".to_string();
     invalid.state = net::State::Processing;
@@ -179,7 +179,7 @@ async fn trace_round_trip_preserves_spider_metadata() {
 #[tokio::test]
 async fn init_rejects_partial_trace_mismatch_without_mutation() {
     let scheduler = Memory::new();
-    let mut request = net::Request::follow("https://example.com").unwrap();
+    let mut request = net::Request::new("https://example.com").unwrap();
     request.task_id = "task-1".to_string();
     request.trace_id = "trace-2".to_string();
 

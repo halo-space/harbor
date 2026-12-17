@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn each_main_frame_target_must_be_allowed() {
         let start = Url::parse("https://example.com/start").unwrap();
-        let mut request = net::Request::follow(start.as_str()).unwrap();
+        let mut request = net::Request::new(start.as_str()).unwrap();
         request.set_allowed_domains(vec!["example.com".to_owned()]);
         assert!(
             validate_target(&request, &start, false, &json!("https://example.com/next")).is_ok()

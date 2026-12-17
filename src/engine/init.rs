@@ -8,6 +8,10 @@ pub trait Init<S>: Send + Sync
 where
     S: scheduler::Scheduler + 'static,
 {
+    fn validate(&self) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
     fn init(&self, scheduler: Arc<S>) -> impl Future<Output = Result<Output, crate::Error>> + Send;
 }
 

@@ -196,7 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn bypasses_redis_for_dont_filter_and_disabled_ttl() {
-        let mut bypass = Request::follow("https://example.com").unwrap();
+        let mut bypass = Request::new("https://example.com").unwrap();
         bypass.dont_filter = true;
         assert!(matches!(
             redis()
@@ -206,7 +206,7 @@ mod tests {
             Next::Continue(_)
         ));
 
-        let mut disabled = Request::follow("https://example.com").unwrap();
+        let mut disabled = Request::new("https://example.com").unwrap();
         disabled.task_id = "task".to_string();
         assert!(matches!(
             redis()
@@ -239,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_finite_ttl_before_connecting() {
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         request.task_id = "task".to_string();
         let error = redis()
             .before_scheduler(

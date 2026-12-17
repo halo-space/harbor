@@ -259,7 +259,7 @@ impl Snapshot {
     }
 
     pub(crate) fn into_request(self) -> Result<net::Request, String> {
-        let mut request = net::Request::follow(self.url.clone())
+        let mut request = net::Request::new(self.url.clone())
             .map_err(|error| format!("Request Snapshot URL is invalid: {error}"))?;
         request.assign_id(self.id);
         request.task_id = self.task_id;
@@ -300,7 +300,7 @@ mod tests {
     use super::*;
 
     fn request(url: &str) -> net::Request {
-        let mut request = net::Request::follow(url).unwrap();
+        let mut request = net::Request::new(url).unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request
@@ -445,7 +445,7 @@ graph:
 
     #[test]
     fn rejects_missing_run_identity() {
-        let unbound = net::Request::follow("https://example.com").unwrap();
+        let unbound = net::Request::new("https://example.com").unwrap();
 
         assert_eq!(
             Snapshot::try_from(unbound).unwrap_err(),
@@ -514,7 +514,7 @@ graph:
 
     #[test]
     fn request_rejects_an_invalid_cookie_name_before_snapshotting() {
-        let error = net::Request::follow("https://example.com")
+        let error = net::Request::new("https://example.com")
             .unwrap()
             .with_cookie("bad;name", "value")
             .unwrap_err();

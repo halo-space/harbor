@@ -260,11 +260,11 @@ impl HybridSpider {
     }
 
     async fn start(&self) -> Result<(), Error> {
-        let http = Request::follow(self.http_url.clone())
+        let http = Request::new(self.http_url.clone())
             .map_err(Error::Net)?
             .with_mode(Mode::Http)
             .with_node(Self::index);
-        let browser = Request::follow(self.browser_url.clone())
+        let browser = Request::new(self.browser_url.clone())
             .map_err(Error::Net)?
             .with_mode(Mode::Browser)
             .with_wait_selector("#app")
@@ -292,7 +292,7 @@ async fn browser_returns_rendered_dom_when_enabled() {
     let browser = browser();
     browser.open().await.unwrap();
 
-    let request = Request::follow(url.clone())
+    let request = Request::new(url.clone())
         .unwrap()
         .with_mode(Mode::Browser)
         .with_wait_selector("#app");
@@ -308,7 +308,7 @@ async fn browser_returns_rendered_dom_when_enabled() {
 
     browser.close().await.unwrap();
     let error = browser
-        .fetch(Request::follow(url).unwrap().with_mode(Mode::Browser))
+        .fetch(Request::new(url).unwrap().with_mode(Mode::Browser))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -328,7 +328,7 @@ async fn browser_scrolls_until_the_page_stops_growing() {
     let browser = browser();
     browser.open().await.unwrap();
 
-    let request = Request::follow(url)
+    let request = Request::new(url)
         .unwrap()
         .with_mode(Mode::Browser)
         .with_scroll(Scroll {
@@ -386,15 +386,13 @@ async fn browser_reuses_session_cookies_between_requests() {
     let browser = browser();
     browser.open().await.unwrap();
 
-    let mut first = Request::follow(url.clone())
-        .unwrap()
-        .with_mode(Mode::Browser);
+    let mut first = Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
     first.task_id = "cookie-task".to_string();
     first.trace_id = "cookie-trace".to_string();
     let first_response = browser.fetch(first).await.unwrap();
     assert!(String::from_utf8_lossy(first_response.body()).contains("cookie-set"));
 
-    let mut second = Request::follow(url).unwrap().with_mode(Mode::Browser);
+    let mut second = Request::new(url).unwrap().with_mode(Mode::Browser);
     second.task_id = "cookie-task".to_string();
     second.trace_id = "cookie-trace".to_string();
     let response = browser.fetch(second).await.unwrap();
@@ -414,14 +412,14 @@ async fn browser_request_cookie_does_not_persist_in_session() {
     let browser = browser();
     browser.open().await.unwrap();
 
-    let first = Request::follow(url.clone())
+    let first = Request::new(url.clone())
         .unwrap()
         .with_mode(Mode::Browser)
         .with_cookie("request_only", "one")
         .unwrap();
     browser.fetch(first).await.unwrap();
 
-    let mut second = Request::follow(url.replacen("/cookie", "/cookie2", 1))
+    let mut second = Request::new(url.replacen("/cookie", "/cookie2", 1))
         .unwrap()
         .with_mode(Mode::Browser);
     second.headers.try_set("Cache-Control", "no-cache").unwrap();
@@ -453,15 +451,11 @@ async fn explicit_cookie_temporarily_overrides_an_existing_session_cookie() {
     let (url, requests, stop, server) = test_pages();
     let browser = browser();
     browser.open().await.unwrap();
-    let start = Request::follow(url.replace("/cookie", "/session"))
+    let start = Request::new(url.replace("/cookie", "/session"))
         .unwrap()
         .with_mode(Mode::Browser);
     browser.fetch(start).await.unwrap();
-    let page = || {
-        Request::follow(url.clone())
-            .unwrap()
-            .with_mode(Mode::Browser)
-    };
+    let page = || Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
     browser
         .fetch(page().with_cookie("saved", "temporary").unwrap())
         .await
@@ -492,7 +486,7 @@ async fn main_document_owns_the_redirects_headers_status_and_rendered_dom() {
     let origin = url.strip_suffix("/cookie").unwrap();
     let browser = browser();
     browser.open().await.unwrap();
-    let request = Request::follow(format!("{origin}/start"))
+    let request = Request::new(format!("{origin}/start"))
         .unwrap()
         .with_mode(Mode::Browser)
         .with_timeout(15_000);
@@ -520,11 +514,7 @@ async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_
     let (url, requests, stop, server) = test_pages();
     let browser = browser().with_max_sessions(1).unwrap();
     browser.open().await.unwrap();
-    let page = || {
-        Request::follow(url.clone())
-            .unwrap()
-            .with_mode(Mode::Browser)
-    };
+    let page = || Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
     browser.fetch(page()).await.unwrap();
     let active = page().with_wait_selector("#missing").with_timeout(1_500);
     let next = async {
@@ -567,7 +557,7 @@ async fn browser_does_not_forward_request_cookie_to_cross_origin_redirect() {
     let (source_url, target, source) = cross_origin_redirect_pages();
     let browser = browser();
     browser.open().await.unwrap();
-    let request = Request::follow(source_url)
+    let request = Request::new(source_url)
         .unwrap()
         .with_mode(Mode::Browser)
         .with_cookie("session", "secret")

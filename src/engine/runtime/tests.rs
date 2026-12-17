@@ -451,7 +451,7 @@ impl engine::init::Init<scheduler::Memory> for BlockingInit {
         &self,
         scheduler: Arc<scheduler::Memory>,
     ) -> Result<engine::init::Output, crate::Error> {
-        let mut request = crate::net::Request::follow("https://example.com/pending")
+        let mut request = crate::net::Request::new("https://example.com/pending")
             .map_err(|error| crate::Error::message(error.to_string()))?;
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
@@ -755,7 +755,7 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
     let requests = ["one", "two"]
         .into_iter()
         .map(|id| {
-            let mut request = crate::net::Request::follow(format!("https://example.com/{id}"))
+            let mut request = crate::net::Request::new(format!("https://example.com/{id}"))
                 .unwrap()
                 .with_id(id);
             request.task_id = "task-1".to_string();

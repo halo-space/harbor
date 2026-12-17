@@ -291,7 +291,7 @@ mod tests {
     }
 
     fn claimed_request() -> net::Request {
-        let mut request = net::Request::follow("https://example.com").unwrap();
+        let mut request = net::Request::new("https://example.com").unwrap();
         request.version = 1;
         request.state = net::State::Processing;
         request.leased_by = "worker-1".to_string();

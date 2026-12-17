@@ -25,31 +25,46 @@ impl harbor::Spider for Articles {
         use harbor::Item;
         use serde_json::json;
 
-        let article = |title: &str| {
+        let article = |title: &str, code: &str| {
             let mut item = harbor::item::Map::new(harbor::item::Values::from([
-                ("code".into(), json!(42)),
+                ("code".into(), json!(code)),
                 ("title".into(), json!(title)),
             ]));
             item.middlewares_mut().extend([
                 Spec::new("dedup")
+                    .key("by_code")
                     .hook("before_item")
                     .args(json!({"key": ["$item.code"]})),
+                Spec::new("dedup")
+                    .key("by_title")
+                    .hook("before_item")
+                    .args(json!({"key": ["$item.title"]})),
                 Spec::new("validate")
                     .hook("before_item")
                     .args(json!({"required": ["title"]})),
             ]);
             item
         };
-        self.tx().item(vec![article("")]).await?;
+        self.tx().item(vec![article("", "X")]).await?;
         self.tx()
-            .item(vec![article("corrected"), article("duplicate")])
+            .item(vec![
+                article("A", "X"),
+                article("B", "A"),
+                article("duplicate", "X"),
+            ])
             .await?;
-        self.tx().item(vec![article("later")]).await
+        self.tx()
+            .item(vec![
+                article("A", "Y"),
+                article("C", "A"),
+                article("X", "B"),
+            ])
+            .await
     }
 }
 
 #[tokio::test]
-async fn item_dedup_only_records_successful_submissions() {
+async fn item_dedup_only_records_successful_submissions_per_rule() {
     let Some(url) = redis_url().await else {
         return;
     };
@@ -78,9 +93,12 @@ async fn item_dedup_only_records_successful_submissions() {
         .await
         .unwrap();
     clear(&url, &[&key, &queue]).await;
-    assert_eq!(rows.len(), 1);
-    let record: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
-    assert_eq!(record["data"]["title"], "corrected");
+    assert_eq!(rows.len(), 3);
+    for (row, (title, code)) in rows.iter().zip([("A", "X"), ("B", "A"), ("X", "B")]) {
+        let record: serde_json::Value = serde_json::from_str(row).unwrap();
+        assert_eq!(record["data"]["title"], title);
+        assert_eq!(record["data"]["code"], code);
+    }
 }
 
 #[tokio::test]
@@ -138,7 +156,7 @@ impl harbor::Spider for Page {
     }
 
     async fn start(&self) -> Result<(), harbor::Error> {
-        let request = Request::follow(&self.url)
+        let request = Request::new(&self.url)
             .unwrap()
             .with_middleware(spec().key("first"));
         let mut invalid = request.clone();
@@ -149,21 +167,43 @@ impl harbor::Spider for Page {
         }
         self.tx.request(vec![request]).await
     }
+
+    async fn index(&self, response: harbor::Response) -> Result<(), harbor::Error> {
+        use harbor::Item;
+        let article = || {
+            let mut item = harbor::item::Map::new(harbor::item::Values::from([(
+                "url".into(),
+                serde_json::json!(response.url),
+            )]));
+            item.middlewares_mut().push(
+                Spec::new("dedup")
+                    .hook("before_item")
+                    .args(serde_json::json!({"key": ["$item.url"]})),
+            );
+            item
+        };
+        self.tx.item(vec![article(), article()]).await?;
+        self.tx.item(vec![article()]).await
+    }
 }
 
 #[tokio::test]
-async fn isolates_task_and_node_but_shares_membership_across_traces() {
+async fn isolates_task_node_and_object_but_shares_membership_across_traces() {
     let Some(url) = redis_url().await else {
         return;
     };
     let first_task = unique("task-a");
     let second_task = unique("task-b");
+    let store = halo_harbor_contrib::store::redis::Redis::new(&url).unwrap();
+    let queue = store.topic_key(&first_task);
     let keys = [
+        queue.clone(),
         bucket(&first_task, "index"),
         bucket(&second_task, "index"),
         bucket(&first_task, "page"),
     ];
     let dedup = Dedup::new(&url, Options::new(10_000, 0.001).unwrap()).unwrap();
+    let first = spec().key("first");
     let second = spec().key("second");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let page = format!("http://{}/article", listener.local_addr().unwrap());
@@ -189,6 +229,7 @@ async fn isolates_task_and_node_but_shares_membership_across_traces() {
             let url = page.clone();
             move |tx| Page { tx, task, url }
         })
+        .with_store(store)
         .with_middleware(
             "dedup",
             Dedup::new(&url, Options::new(10_000, 0.001).unwrap()).unwrap(),
@@ -201,18 +242,38 @@ async fn isolates_task_and_node_but_shares_membership_across_traces() {
     .await
     .unwrap();
 
+    let rows: Vec<String> = redis::cmd("LRANGE")
+        .arg(&queue)
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut connection(&url).await)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rows[0]).unwrap()["data"]["url"],
+        page
+    );
+
     let mut same_bucket = request(&first_task, "index");
     same_bucket.url = page.clone();
     same_bucket.trace_id = "trace-b".to_string();
     assert!(matches!(
-        dedup.before_scheduler(same_bucket, &second).await.unwrap(),
+        dedup
+            .before_scheduler(same_bucket.clone(), &first)
+            .await
+            .unwrap(),
         Next::Skip
+    ));
+    assert!(matches!(
+        dedup.before_scheduler(same_bucket, &second).await.unwrap(),
+        Next::Continue(_)
     ));
 
     for mut value in [request(&second_task, "index"), request(&first_task, "page")] {
         value.url = page.clone();
         assert!(matches!(
-            dedup.before_scheduler(value, &spec()).await.unwrap(),
+            dedup.before_scheduler(value, &first).await.unwrap(),
             Next::Continue(_)
         ));
     }
@@ -298,7 +359,7 @@ fn spec() -> Spec {
 }
 
 fn request(task: &str, node: &str) -> Request {
-    let mut request = Request::follow("https://example.com/article")
+    let mut request = Request::new("https://example.com/article")
         .unwrap()
         .with_node(node);
     request.task_id = task.to_string();

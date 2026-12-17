@@ -11,14 +11,19 @@ capability-aware Scheduler claims, and deterministic response charset decoding.
 See the [architecture and feature overview](architecture.md) for the complete runtime model,
 current capabilities, and extension boundaries.
 
-For an external application, use the published crate roots directly:
+In your application's `Cargo.toml`, select the dependencies you need below. Keep the leading
+`=` on each Harbor version to use the exact releases targeted by this guide, rather than
+automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.4.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
-worker = { package = "halo-harbor-worker", version = "0.5.0" }
-macros = { package = "halo-harbor-macros", version = "0.2.0" }
+halo = { package = "halo-harbor", version = "=0.4.1" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
+worker = { package = "halo-harbor-worker", version = "=0.5.1" }
+macros = { package = "halo-harbor-macros", version = "=0.2.0" }
+# Item derives and JSON responses.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Log Worker validation and initialization errors in the application.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 # The custom Load example uses Tokio channels.
@@ -158,7 +163,7 @@ For code mode with the default Memory Scheduler, each start creates one Trace fr
 Scheduler can declare that it consumes an existing run; in that code-mode path Engine neither
 creates a local Trace nor calls `Spider.start()`. Persisted code Requests contain only the stable
 node name, and the Worker resolves that node through its local Spider registry.
-`Request::follow()` only constructs a Request specification, so its `task_id / trace_id` remain empty
+`Request::new()` only constructs a Request specification, so its `task_id / trace_id` remain empty
 until a Trace or current Tx context binds them. `Scheduler::init` and `Scheduler::push` reject an
 unbound Request; queued Snapshots, claims, retries, and recovery always carry both identities and a
 real Trace Snapshot. Code mode uses a Trace Snapshot whose `dsl` is empty rather than omitting Trace.
@@ -173,7 +178,7 @@ Configure a Request with `with_*` methods. The `detail` handler must be register
 ```rust
 use halo::harbor::Request;
 
-let request = Request::follow("https://example.com/detail/1")?
+let request = Request::new("https://example.com/detail/1")?
     .with_node("detail")
     .with_header("Accept", "text/html")?
     .with_timeout(10_000) // Download timeout in milliseconds.
@@ -188,6 +193,17 @@ Stage retries stop on success and do not increase `requeue_count`. Backoff is in
 the last value repeats. Only the Scheduler maintains `requeue_count`. In the DSL, configure
 `requeue_limit` on `spider.start[*]` or `graph.edges[*].request` (default 0, maximum 128).
 The initial execution does not count as a requeue.
+
+Use the final response URL as the base for page links:
+
+```rust
+// Resolve a URL without creating a Request.
+let url = response.url_join("/detail/1")?;
+
+// Follow a link with the current task_id, trace_id, and vals.
+let next = response.follow("/detail/1")?.with_node("detail");
+self.tx.request(vec![next]).await?;
+```
 
 ## Deployment Notes
 
@@ -404,6 +420,214 @@ The MySQL Scheduler connects directly to its DSN database and does not pass thro
 Both Redis and MySQL are replaceable Scheduler assemblies; Items still go to the independently
 configured Worker Store.
 
+## Custom Scheduler
+
+Inject the scheduler with `.with_scheduler(queue)` in code mode, static Rules, or a Worker
+using `Load`. The type must satisfy `Scheduler + Init + Send + Sync + 'static`.
+Implement [`Scheduler`](../src/scheduler/contract.rs) and [`Init`](../src/scheduler/init.rs)
+using native `async fn` without `#[async_trait]`. Returned futures must be `Send`.
+The scheduler manages Traces and Requests. `Load` reads task configurations; `Store` saves Items.
+
+**12 required methods**
+
+The table omits `&self`. Async calls return the indicated value or `()` on success.
+Propagate `scheduler::Error` on failure. A storage error is not an empty queue.
+
+| Method | When to use it and what to return |
+| --- | --- |
+| `open(concurrency)` | Acquire resources at startup. The argument is execution concurrency, not the claim batch size. |
+| `Init::init(trace_id, snapshot, requests)` | Atomically store the immutable Trace snapshot and its initial Requests. Check task and Trace identity. Save the snapshot even when the batch is empty. |
+| `push(payload)` | Enqueue only `payload.requests`. Replaying an ID with the same initial snapshot is a no-op. Reject the entire batch on any conflict. |
+| `trace(trace_id)` | Return `Some(snapshot)`, or `None` only if the record is absent. |
+| `next_requests(limit)` | Atomically claim and restore at most `limit` eligible Requests for this Worker and its download modes. Bind the owner and version. Return an empty `Vec` when none are ready; the Worker keeps waiting. |
+| `has_pending_requests()` | Return `true` for any queued or processing Request in the Worker's modes, even if it cannot be claimed immediately. |
+| `ack(&payload)` | Confirm the Engine accepted the claim. This does not mark the Request successful. |
+| `release(&payload)` | Give up the claim without consuming the requeue budget. |
+| `refresh_lease(&payload)` | Renew only a confirmed claim still owned by this Worker. Implement this method even for a backend without leases. |
+| `success(&payload)` | Settle success and merge statistics once, even if settlement is replayed. |
+| `failure(&payload)` | Settle failure and merge statistics once. Apply `requeue_limit` and Worker eligibility to requeue or fail permanently. Do not repeat middleware retries. |
+| `close()` | Release resources on shutdown without changing settled results. |
+
+When implementing a backend, call the [`Payload` validators](../src/payload/contract.rs) before writing:
+
+- Use `validate_push()` for enqueueing. Use `validate_ack()`, `validate_release()` and
+  `validate_refresh_lease()` respectively for confirming, releasing and renewing a claim.
+  All three claim operations require the `Processing` state.
+- Use `validate_success()` or `validate_failure()` for settlement. Both require
+  `0 <= start_time <= end_time` and empty Request and Item lists. Failure also requires a nonempty `error`.
+- Payload validation alone cannot prove ownership. Check Request ID, Worker and claim version
+  atomically with each claim update to reject writes by a previous owner.
+
+**4 methods with defaults**
+
+| Method | Default | When to override |
+| --- | --- | --- |
+| `Init::initializes_run()` | `false` | Return `true` to start a local Spider in code mode without `Load`. |
+| `lease()` | `None`, no renewal | Return `Some(Lease)` with a timeout and renewal interval for leased claims. |
+| `claim_limit(configured)` | Return the supplied limit | Return the current Worker limit when the backend manages it dynamically. |
+| `recover_worker(worker_id)` | Return an unsupported-operation error | For offline recovery, first verify the Worker is offline. Reclaim its Requests and return the number recovered. Lease expiry alone must not trigger recovery. |
+
+- In code mode, `Memory` returns `true`: the Engine calls `init` with an empty batch before
+  the Spider submits its starting Requests via `push`. Redis, MySQL and PostgreSQL return
+  `false` and consume Requests already initialized.
+- With static `.with_rules(...)` or a valid configuration from `.with_load(...)`, the framework
+  passes the initial Requests and snapshot together to `init`. Do not parse the DSL or
+  generate the starting Requests again inside the scheduler.
+- When wrapping a scheduler, forward all unchanged methods to the same instance, including
+  these four. For example, forwarding `refresh_lease` but omitting `lease` disables renewal.
+  Preserve errors from the underlying implementation.
+
+**Complete example: count actual claims**
+
+Use the dependencies at the top of this guide. Put the following in `src/bin/scheduler.rs`.
+This example uses an in-memory queue and a public book listing. No database is required.
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use halo::harbor::{
+    Memory, Request, Response, Scheduler, item,
+    payload::Payload,
+    scheduler::{Error, Init, Lease},
+    selector::css,
+    trace::Snapshot,
+};
+
+struct Queue {
+    inner: Memory,
+    claimed: AtomicUsize,
+}
+
+impl Init for Queue {
+    // Let Memory decide whether the code-mode Spider starts a run.
+    fn initializes_run(&self) -> bool {
+        self.inner.initializes_run()
+    }
+
+    async fn init(
+        &self,
+        trace_id: String,
+        snapshot: Snapshot,
+        requests: Vec<Request>,
+    ) -> Result<(), Error> {
+        self.inner.init(trace_id, snapshot, requests).await
+    }
+}
+
+impl Scheduler for Queue {
+    async fn open(&self, concurrency: usize) -> Result<(), Error> {
+        self.inner.open(concurrency).await
+    }
+
+    // Print the total after the underlying scheduler closes.
+    async fn close(&self) -> Result<(), Error> {
+        self.inner.close().await?;
+        println!("claimed={}", self.claimed.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    async fn push(&self, payload: Payload) -> Result<(), Error> {
+        self.inner.push(payload).await
+    }
+
+    async fn trace(&self, trace_id: &str) -> Result<Option<Snapshot>, Error> {
+        self.inner.trace(trace_id).await
+    }
+
+    async fn next_requests(&self, limit: usize) -> Result<Vec<Request>, Error> {
+        let requests = self.inner.next_requests(limit).await?;
+        // Count actual claims, not the requested limit or successful completions.
+        self.claimed.fetch_add(requests.len(), Ordering::Relaxed);
+        Ok(requests)
+    }
+
+    async fn has_pending_requests(&self) -> Result<bool, Error> {
+        self.inner.has_pending_requests().await
+    }
+
+    async fn ack(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.ack(payload).await
+    }
+
+    async fn release(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.release(payload).await
+    }
+
+    async fn refresh_lease(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.refresh_lease(payload).await
+    }
+
+    async fn success(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.success(payload).await
+    }
+
+    async fn failure(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.failure(payload).await
+    }
+
+    // Preserve backend policies even when the trait provides defaults.
+    fn lease(&self) -> Option<Lease> {
+        self.inner.lease()
+    }
+
+    fn claim_limit(&self, configured: usize) -> usize {
+        self.inner.claim_limit(configured)
+    }
+
+    async fn recover_worker(&self, worker_id: &str) -> Result<usize, Error> {
+        self.inner.recover_worker(worker_id).await
+    }
+}
+
+#[macros::harbor]
+struct Books;
+
+#[macros::harbor]
+impl Books {
+    fn name(&self) -> &'static str {
+        "books"
+    }
+
+    fn start_urls(&self) -> impl Future<Output = Vec<String>> + Send {
+        std::future::ready(vec!["https://books.toscrape.com/".to_owned()])
+    }
+
+    async fn index(&self, response: Response) -> Result<(), halo::harbor::Error> {
+        // Extract the first book. The Store, not Queue, writes the Item.
+        let title = {
+            let page = response.css()?;
+            css::select(&page, "article.product_pod h3 a", &css::Config::default())?
+                .first()
+                .and_then(|link| link.get("title"))
+                .ok_or_else(|| halo::harbor::Error::message("missing book title"))?
+                .to_string()
+        };
+        println!("title={title}");
+        let fields = item::Values::from([("title".to_owned(), title.into())]);
+        self.tx.item(vec![item::Map::new(fields)]).await
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Inject one scheduler instance for the lifetime of this Worker.
+    let queue = Queue {
+        inner: Memory::new(),
+        claimed: AtomicUsize::new(0),
+    };
+    worker::Engine::new(worker::Config::default())
+        .with_scheduler(queue)
+        .with_spider(Books::new())
+        .run()
+        .await?;
+    Ok(())
+}
+```
+
+Run `cargo run --bin scheduler`. Expect `title=...` and one new JSONL record under
+`data/items/output/books/`. After the write, press Ctrl-C. A successful single claim
+prints `claimed=1` on shutdown. Claiming the same Request again counts as another claim.
+
 ## Selectors
 
 In rules mode, extractor expressions determine result cardinality directly: zero matches produce
@@ -551,9 +775,30 @@ let mut engine = engine::Engine::new()
 
 `spider.start[*]` and request edges use one complete Request Spec. Requests have their node, URL,
 transport, priority, and vals before entering Tx or Scheduler. URL-array expansion writes a reserved
-one-based `vals.idx` before transport templates render. Rules composes parse/bind fields first; only a
-non-empty Item-edge `vals` value overrides the same field. It then constructs the Spider's Rust Item via
-the derived `Item::from_values`, assigns its SchemaKey, and calls the default `item` function or the edge's `fn`.
+one-based `vals.idx` before transport templates render. Dynamic Request URLs that are null, empty
+or whitespace-only are skipped. Empty or entirely blank arrays produce no requests for that edge.
+Array-valued `request.vals` must match the original URL array length. For example, `["/a", "", "/c"]`
+with codes `["A", "B", "C"]` produces A at index 1 and C at index 3. Mismatched lengths and URL
+values other than strings or null still fail.
+
+Use the same CSS row selector for links and their values. For example, pair
+`a.detail::attr(href)` with `a.detail::attr(data-code)`. If only the second of two links has
+code B, the codes are `["", "B"]`. Avoid `a.detail[data-code]`: it removes rows before extraction.
+Missing text or attributes keep their position. A blank URL skips only its own row without
+renumbering later rows. Scalars are shared by all rows. The edge's `when` runs once before expansion.
+
+For both a single Item and `each`, an explicit Item edge `vals` mapping uses only its specified
+source. For example, `title: {from: $item.title}` keeps an empty title even if the page has a title.
+`""`, `0` and `[]` are preserved. A null or missing source omits the field. Only unmapped fields
+use the same name in `binds`, then `fields`. Use `required` in `item.schema` to reject missing values.
+Rules constructs the Spider's Rust Item via the derived `Item::from_values`, assigns its SchemaKey,
+and calls the built-in `item` function or the edge's `fn`.
+
+With `each`, a missing required title filters just that row and increments `items.validate`.
+Other rows can still be submitted, whether you use `item::Map` or a typed Rust Item.
+Match the Rust fields and types to `item.schema`: if the schema accepts a row but Rust cannot
+construct the Item, the Request reports the construction error. Skipping all `before_item.validate`
+instances does not bypass Rust type checks.
 Request and bind templates parse their source once; braces introduced by a resolved value remain data
 and are never interpreted as another template expression.
 When a bind-template variable resolves to an array, the template renders once per array element and
@@ -608,13 +853,17 @@ To write Items to a Redis queue, replace the Store:
 use halo_harbor_contrib::store::redis::Redis;
 use halo::harbor::engine;
 
-let store = Redis::new("redis://127.0.0.1:6379")?.with_namespace("harbor")?;
+let store = Redis::new("redis://127.0.0.1:6379")?.with_namespace("output")?;
 
 let engine = engine::Engine::new()
     .with_spider(ExampleSpider::new())
     .with_store(store)
     .build();
 ```
+
+When sharing a Redis database, use separate namespaces for the Store (`output` by default)
+and Scheduler (`crawler` by default), and a distinct Load queue. For example, topic `traces`
+writes to `output:traces`, separate from `crawler:traces` and `harbor:task-config`.
 
 The Redis Store appends one JSON message per Item to the Redis list key
 `<namespace>:<Payload.vals["topic"]>`. It only produces queue messages; a downstream consumer reads them
@@ -670,6 +919,9 @@ graph:
 
 `Next::Continue(request)` passes the request on. `Next::Skip` skips the current request.
 
+Use `.with_spider_middleware(spec)` for lifecycle callbacks. Set `hook` to `before_spider`
+or `after_spider`, or omit it to run both. Other hook names fail at startup.
+
 `Scheduler::push` treats the same Request ID and initial Snapshot as an idempotent replay, atomically
 adds missing Requests, and rejects the whole collection when any existing Snapshot conflicts.
 For a directly awaited `Tx.request` call inside a Request execution, framework-created child IDs are
@@ -702,7 +954,8 @@ without an internal timeout, and then closes its components.
 An awaited Tx call can use the current Request context. A Tx clone moved into a detached task retains
 only `task_id / trace_id`; it never retains Request ownership, lease identity, node, version, or stats.
 Every emitted Request must match that Tx `task_id / trace_id` before any `before_scheduler` Middleware
-runs, and no such Middleware may rewrite `id`, `task_id`, or `trace_id`.
+runs. Middleware can update business values but must preserve `id`, `task_id`, `trace_id`,
+and `node`. It cannot add, remove, or replace `vals.topic`.
 Request concurrency, the per-call claim limit, and Event capacity are independent startup-frozen
 settings exposed by `with_concurrency`, `with_claim_limit`, and `with_event_limit`.
 Event capacity is released when the Actor starts handling an Event, while the Tx call continues waiting
@@ -710,12 +963,11 @@ for the corresponding Scheduler and Middleware work to finish.
 
 ## Deduplication
 
-One effective `dedup` Spec defines one rule with flat
-`args.key / normalize / ttl`; the old nested `args.rules` shape is invalid. Membership is scoped by
-`task_id + node`, while SHA-256 hashes only the canonical JSON representation of the explicitly
-configured ordered values. `trace_id`, Middleware name, `Spec.key`, Rules names, and an implicit URL
-do not participate. Object keys are sorted recursively; array order, configured path order, JSON
-types, and duplicate values remain significant. `before_scheduler` may not rewrite the node.
+Within a task and node, Request and Item rules are separate. The same rule deduplicates across
+Traces. To apply several `dedup` rules on one hook, give each a distinct instance `key` and list
+its ordered field paths in `args.key`. Changing the instance key, paths, or path order isolates
+the rule. A title of `A` does not suppress a code of `A` under a separate rule.
+Object keys are sorted recursively; array order, JSON types, and duplicate values remain significant.
 
 For `Tx::request`, `before_scheduler` checks existing fingerprints. Within a batch only the first
 Request with that fingerprint to pass all middleware is queued. A skipped Request or failed push
@@ -723,14 +975,21 @@ does not record a fingerprint. After `Scheduler::push` succeeds, a fingerprint w
 logged without resubmitting the accepted Requests. Concurrent Workers may both admit the same
 fingerprint before either write completes. Initial Rules Requests bypass admission.
 
+For a Rules `each` edge, the built-in `item` handler submits the page's accepted rows in order in
+one Store call. An empty batch is skipped. Custom `Spider::item` and named handlers such as
+`fn: save` still run once per row and control their own submissions.
+
 For Items, `before_item` checks membership and only the first matching Item to pass all middleware
 in a batch proceeds. Fingerprints are written only after `Store::submit` succeeds. A skipped Item or
 failed submission leaves no fingerprint. Concurrent batches can both pass the check. A fingerprint
 write failure is logged and does not resubmit stored Items.
+Declare every node-level Item dedup key in `item.schema.fields`. A row missing a key does not
+produce a fingerprint and proceeds to schema validation without affecting the other rows.
 
 `middleware::dedup::Memory` uses exact membership. Omitted TTL or `-1` lasts for the process
 lifetime, `0` bypasses lookup and storage, and a positive integer expires after that many
-milliseconds from insertion. Use `.with_dedup(["$request.url"], None)` for permanent membership.
+milliseconds from insertion. Use `.with_dedup(["$request.url"], None)` for a permanent rule
+without an instance key.
 `halo_harbor_contrib::middleware::dedup::Redis` uses RedisBloom with explicit `capacity / error_rate` options,
 accepts Bloom false positives, has no configurable namespace, and rejects positive finite TTL rather
 than emulating member expiry with Sets or rotating buckets. The first Worker that creates a
@@ -807,7 +1066,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "0.4.0", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.1", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide
@@ -1068,19 +1327,37 @@ with `Memory::with_modes(...)`; it does not register or heartbeat. Redis, MySQL,
 ID, host, and version values on the Scheduler, while `with_modes(...)` freezes their download
 capabilities. Missing metadata or an empty mode set is rejected during Scheduler configuration/open.
 
-Media normalization does not download files by itself. Set `node.fields.<name>.download: true` for
-the media fields that should be downloaded during `before_item.download`. The Spider-level
-`spider.attachment` configuration selects the local default or a registered custom
-`AttachmentDownloader`; its default per-file timeout is 60 seconds and body limit is 64 MiB.
-Exhausted attachment retries are logged and do not fail the current Request.
+Media normalization does not download files by itself. Choose one source of attachment settings:
 
-Enable both `spider.attachment.enabled` and the field's `download` flag. For custom storage,
+- When creating a Code trace, set the policy with `.with_attachment_config(config)`.
+- With `.with_rules(...)` or `.with_load(...)`, use only `spider.attachment` in the task DSL.
+  Enable both `spider.attachment.enabled` and `node.fields.<name>.download` to download the field.
+  Mixing either mode with `.with_attachment_config(...)` fails at startup, even if the DSL
+  omits attachment settings.
+
+Both modes support custom downloaders. By default, each attempt has 60 seconds to process
+all attachments of one Item. The size limit is 64 MiB per file.
+
+Use `.with_middleware("download", ...)` to control the step before downloading.
+Return `Next::Continue(item)` from `before_item` to apply the attachment configuration.
+`Next::Skip` filters out the entire Item. Set `skip: true` on the Item's `download`
+middleware to keep the Item and skip only the download step.
+
+For custom storage,
 import `AttachmentDownloader` and `Config` from `halo::harbor::item::attachment`. Annotate
 the impl with `#[async_trait]`, implement
-`async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), item::Error>`,
-and register it with `.with_attachment_downloader(downloader)`. Honor `timeout` (milliseconds)
-and `max_body_bytes` (bytes), write the actual `size` on success, and leave the Item unchanged
-on failure so it can be retried.
+`async fn download(&self, item: &dyn Item, config: &Config) -> Result<item::Values, item::Error>`,
+and use `.with_attachment_downloader(downloader)`.
+
+Read the media fields selected by `item.state().download_fields()`. Enforce `timeout`
+(milliseconds) and `max_body_bytes` (bytes). Return only the selected media arrays, with the
+same length and order as the input. Report the actual byte count in each object's `size`.
+You may update `url`; omit `src` or keep its original value. For one cover image, return
+for example `{"cover":[{"url":"data/media/cover.jpg","size":1024}]}`.
+
+Harbor merges entries by position and applies the changes only after all results pass
+validation. Failed attempts use the original Item for retries under `spider.attachment.retry`.
+If retries run out, Harbor logs the error and continues submission with the original media.
 
 Backend and API integrations can validate a complete rules document with `Config::validate()` or
 validate one middleware declaration with `middleware::check(&spec)` before saving it.

@@ -9,7 +9,7 @@ pub mod validate;
 
 pub use crate::error::middleware::Error;
 pub use check::check;
-pub(crate) use check::check_request;
+pub(crate) use check::{check_request, check_spider};
 pub use contract::{Middleware, Next};
 pub use registry::Registry;
 pub use spec::Spec;

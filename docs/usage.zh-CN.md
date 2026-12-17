@@ -18,21 +18,22 @@ cargo run -p examples --bin basic
 cargo run -p examples --bin rules
 ```
 
-自己的应用需要依赖 Harbor、过程宏和 Tokio：
+在应用的 `Cargo.toml` 中按需选择以下依赖。Harbor 各包的版本号前保留 `=`，
+锁定本手册使用的版本，避免 Cargo 自动选择其他补丁版本。
 
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "0.4.0" }
+halo = { package = "halo-harbor", version = "=0.4.1" }
 
 # Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "0.5.0" }
+worker = { package = "halo-harbor-worker", version = "=0.5.1" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
-macros = { package = "halo-harbor-macros", version = "0.2.0" }
+macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 
 # 自定义 Load 的通道示例还用到了 sync。
 tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
@@ -40,8 +41,9 @@ tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
 # Worker 示例在应用入口输出配置校验和初始化错误。
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
-# Item 和 Rules 配置使用 Serde。
+# Item 派生宏和 JSON 响应解析需要 Serde 和 serde_json。
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serde-saphyr = "3.0.0-rc.1"
 ```
 
@@ -330,11 +332,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 use halo::harbor::net::Request;
 
-// 在当前页面解析详情链接。
+// 使用独立的绝对地址创建请求。
 let detail_url = "https://example.com/detail/1";
 
-// Request::follow 要求绝对 URL。detail 是当前 Spider 已注册的处理函数。
-let request = Request::follow(detail_url)?
+// detail 是当前 Spider 已注册的处理函数。
+let request = Request::new(detail_url)?
     .with_node("detail")
     .with_header("Accept", "text/html")?
     .with_timeout(10_000) // 单次下载超时，单位毫秒。
@@ -348,6 +350,18 @@ self.tx.request(vec![request]).await?;
 ```
 
 ### 2.3 读取 Response
+
+`response.url_join` 只返回完整地址。需要继续抓取时，直接用 `response.follow`，
+它会基于最终页面地址补全链接，并继承 `task_id`、`trace_id` 和 `vals`。
+
+```rust
+// 只需要保存完整链接。
+let url = response.url_join("/detail/1")?;
+
+// 需要继续抓取详情页。
+let next = response.follow("/detail/1")?.with_node("detail");
+self.tx.request(vec![next]).await?;
+```
 
 ```rust
 // CSS 解析返回页面节点。
@@ -400,7 +414,7 @@ struct Article {
     state: halo::harbor::item::State,
 }
 
-#[macros::harbor(item = Article)]
+#[macros::harbor]
 struct ArticleSpider;
 
 #[macros::harbor(item = Article)]
@@ -480,6 +494,7 @@ spider:
 `spider.topic` 时才使用 `.with_topic(...)`；两者都没有时使用 `name()`。框架会把最终值写入初始
 Request 的 `vals.topic`，后续 Request 自动继承；Item Store 从 Item Payload 的
 `Payload.vals.topic` 读取它进行路由。Payload 只携带这个存储路由值，不会复制其他 Request `vals`。
+`before_scheduler` 可以更新业务字段，但不能新增、删除或改写 `vals.topic`。
 `start` 和 Request edge 不能覆盖这个值。
 
 `start` 中可以配置完整 Request：
@@ -728,6 +743,12 @@ graph:
 
 `request.url` 是数组时会批量生成多条 Request；`request.vals` 的数组按位置对齐，标量会广播到每条 Request。
 
+列表链接和逐行字段要选中同一组节点。例如用 `a.detail::attr(href)` 提取链接，
+用 `a.detail::attr(data-code)` 提取编号。两行中只有第二行有编号 B 时，
+编号为 `["", "B"]`，第一条请求仍会生成。不要用 `a.detail[data-code]` 提取编号，
+它会先排除缺少属性的行，导致原始位置丢失。空链接只跳过对应行，后续行的 `idx` 不变。
+`when` 在展开链接前对整条 Edge 判断一次。
+
 ### 8.2 条件 Edge
 
 ```yaml
@@ -890,6 +911,12 @@ item:
 - `kind` 表示爬虫如何处理字段：`text`、`image`、`video`、`audio`
 - `type` 表示字段数据类型，例如 `string`、`array`
 
+使用 `each` 时，默认按行校验。例如 `title` 声明了 `required`，三行中有一行缺少标题，
+这行计入 `items.validate`，另外两行仍可提交。`item::Map` 和自定义 Rust Item 都适用。
+
+自定义 Rust Item 的字段名和类型要与 `item.schema` 对齐。Schema 接受该行但 Rust 无法构造
+Item 时，当前 Request 报错。跳过全部 `before_item.validate` 实例不会跳过 Rust 类型检查。
+
 ## 10. 媒体字段
 
 媒体字段仍然按照普通字段提取，只需要声明媒体类型：
@@ -931,14 +958,31 @@ item:
 }
 ```
 
-默认只保存媒体信息。下载时同时设置 `spider.attachment.enabled: true` 和字段的
-`download: true`，下载成功可更新 `url`，`src` 始终保留原始地址。
+默认只保存媒体信息。按任务来源选择附件配置：
+
+- 代码模式创建 Trace 时，用 `.with_attachment_config(config)` 设置附件策略。
+- `.with_rules(...)` 和 `.with_load(...)` 只读取任务 DSL 的 `spider.attachment`。
+  下载时同时设置 `spider.attachment.enabled: true` 和字段的 `download: true`。
+  即使 DSL 省略了附件配置，混用 `.with_attachment_config(...)` 也会在启动时报错。
+
+两种模式都可以用 `.with_attachment_downloader(...)` 指定下载器。每次处理一个 Item 的
+全部附件默认超时 60 秒，每个附件的大小上限为 64 MiB。
+
+用 `.with_middleware("download", ...)` 控制下载前的处理。`before_item` 返回
+`Next::Continue(item)` 时按附件配置下载，返回 `Next::Skip` 时过滤整个 Item。
+只想跳过下载并保留 Item 时，在该 Item 的 `download` 中间件上设置 `skip: true`。
 
 自定义下载器时，从 `halo::harbor::item::attachment` 导入 `AttachmentDownloader` 和
 `Config`，在 `#[async_trait]` 标注的实现中编写
-`async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), item::Error>`，
-通过 `.with_attachment_downloader(downloader)` 注册。遵守传入的 `timeout`（毫秒）和
-`max_body_bytes`（字节），成功后写入实际 `size`，失败时保持 Item 不变以便重试。
+`async fn download(&self, item: &dyn Item, config: &Config) -> Result<item::Values, item::Error>`。
+
+读取 `item.state().download_fields()` 选中的媒体字段，按传入的 `timeout`（毫秒）和
+`max_body_bytes`（字节）限制下载。只返回这些字段的媒体数组，数量和顺序与输入一致。
+每个对象必须填写实际字节数 `size`，可更新 `url`，省略 `src` 或保留其原值。例如，
+只有一张封面图时可以返回 `{"cover":[{"url":"data/media/cover.jpg","size":1024}]}`。
+
+框架按位置合并媒体信息，全部通过校验后才一次性写回。失败按 `spider.attachment.retry`
+使用原始 Item 重试。次数耗尽后记录错误，保留原媒体信息，继续提交 Item。
 
 ## 11. Middleware
 
@@ -987,6 +1031,9 @@ graph:
 ```
 
 `Next::Continue(request)` 将请求交给后续处理，`Next::Skip` 跳过当前请求。
+
+用 `.with_spider_middleware(spec)` 挂载爬虫生命周期回调。`hook` 只能指定
+`before_spider` 或 `after_spider`，省略时两者都执行。其他值会在启动时报错。
 
 Middleware 配置在具体对象上：
 
@@ -1067,8 +1114,13 @@ graph:
 ```
 
 上例使用内存去重，指纹保留 7 天。RedisBloom 不支持单条指纹过期，使用时将 `ttl` 改为
-`-1`（永久）。代码模式下对应 `.with_dedup(["$request.url"], None)`。两种实现都可用
-`ttl: 0` 或 `dont_filter: true` 跳过请求去重。
+`-1`（永久）。代码模式下 `.with_dedup(["$request.url"], None)` 使用不带实例 `key` 的永久规则。
+两种实现都可用 `ttl: 0` 或 `dont_filter: true` 跳过请求去重。
+
+同一任务、同一节点内，Request 和 Item 分开去重。同一规则跨 Trace 生效。
+在同一个 hook 挂载多条 `dedup` 时，给每条规则设置不同的实例 `key`，用 `args.key`
+按顺序列出参与去重的字段路径。实例 `key`、字段路径或顺序不同，去重记录就不共用。
+例如分别按 `$item.title` 和 `$item.code` 去重，标题 `A` 不会拦截编号 `A`。
 
 对通过 `Tx::request` 提交的请求，`before_scheduler` 查询已有指纹，同一批中只保留首条
 通过全部中间件的相同请求。`Scheduler::push` 成功后才写入指纹；请求被跳过或入队失败时
@@ -1183,7 +1235,7 @@ use halo::harbor::engine;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 实际 Redis Key 由 namespace 和 Payload.vals["topic"] 组合得到。
-    let store = Redis::new("redis://127.0.0.1:6379")?.with_namespace("harbor")?;
+    let store = Redis::new("redis://127.0.0.1:6379")?.with_namespace("output")?;
 
     let mut engine = engine::Engine::new()
         .with_spider(ExampleSpider::new())
@@ -1194,6 +1246,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Redis Store 默认使用 `output`，Redis Scheduler 默认使用 `crawler`。同库部署时为两者
+设置不同的命名空间，并单独指定 Load 队列。例如 `topic: traces` 的结果写到
+`output:traces`，不会占用调度器的 `crawler:traces` 或配置队列 `harbor:task-config`。
 
 Redis Store 会根据 `Payload.vals["topic"]` 写入 `<namespace>:<topic>`，生产端使用 `RPUSH`，
 业务端使用 `BLPOP` 按先进先出顺序读取；Request 调度仍由 Scheduler 负责。`spider.topic`、Engine 的 `.with_topic(...)` 和代码模式
@@ -1262,15 +1318,232 @@ let postgres = Postgres::new(postgres_url)?
 - SQL 根据 `completions.state = 3` 排除已经失败过的 Worker。未确认就离线不会增加失败记录；
   已确认后离线回收，会记录本次失败并交给其他 Worker。
 
+### 自定义 Scheduler
+
+在代码模式、静态 Rules 或带 `Load` 的 Worker 中，用 `.with_scheduler(queue)` 注入调度器。
+类型必须满足 `Scheduler + Init + Send + Sync + 'static`。直接实现
+[`Scheduler`](../src/scheduler/contract.rs) 和 [`Init`](../src/scheduler/init.rs)，
+异步方法直接写 `async fn`，不加 `#[async_trait]`，返回的 Future 必须是 `Send`。
+调度器只管理 Trace 和 Request。任务配置由 `Load` 读取，Item 由 `Store` 保存。
+
+**必须实现的 12 个方法**
+
+下表省略 `&self`。异步方法成功时返回表中的结果，无返回值时为 `()`；
+失败返回 `scheduler::Error`，不要把存储错误当作空队列。
+
+| 方法 | 调用时机和约束 |
+| --- | --- |
+| `open(concurrency)` | 启动时初始化资源。参数是执行并发数，不是单次领取条数。 |
+| `Init::init(trace_id, snapshot, requests)` | 原子保存不可变的 Trace 快照和首批请求。请求须属于该任务和 Trace；空批次也要保存快照。 |
+| `push(payload)` | 只写入 `payload.requests`。相同 ID 和相同初始快照的重放不重复入队；任一快照冲突则整批失败。 |
+| `trace(trace_id)` | 返回 `Some(snapshot)`，记录不存在才返回 `None`。 |
+| `next_requests(limit)` | 按 Worker 身份和下载能力原子领取并恢复至多 `limit` 条请求，绑定执行者和版本。无可领请求时返回空 `Vec`，Worker 继续等待。 |
+| `has_pending_requests()` | 当前 Worker 能力范围内仍有排队或执行中的请求时返回 `true`，不能只看当前能否立即领取。 |
+| `ack(&payload)` | Engine 接受本次领取时确认执行权，不代表抓取成功。 |
+| `release(&payload)` | 主动归还执行权，允许重新领取，不消耗 `requeue_limit`。 |
+| `refresh_lease(&payload)` | 仅给已确认且仍属于当前 Worker 的请求续租。无租约的实现也要提供该方法。 |
+| `success(&payload)` | 成功结算当前请求，合并统计增量；重复结算不能重复计数。 |
+| `failure(&payload)` | 失败结算并合并统计增量，按 `requeue_limit` 和可用 Worker 决定重新入队或最终失败，不重复执行中间件的重试。 |
+| `close()` | 停机时释放资源，保留已结算结果。 |
+
+自行实现后端时，写入前调用 [`Payload` 的校验方法](../src/payload/contract.rs)：
+
+- 入队用 `validate_push()`；确认、归还、续租分别用 `validate_ack()`、`validate_release()`、
+  `validate_refresh_lease()`。后三种操作的状态都为 `Processing`。
+- 结算用 `validate_success()` 或 `validate_failure()`。两者都要求
+  `0 <= start_time <= end_time`，不携带 Request 或 Item 列表；失败时还要求非空 `error`。
+- 校验 Payload 格式后，还要在同一次存储操作中核对请求 ID、Worker 和领取版本，
+  拒绝旧 Worker 改写已经重新领取的请求。
+
+**按需覆盖的 4 个方法**
+
+| 方法 | 默认行为 | 何时覆盖 |
+| --- | --- | --- |
+| `Init::initializes_run()` | `false` | 不带 `Load` 的代码模式需要从本地 Spider 启动时返回 `true`。 |
+| `lease()` | `None`，Engine 不续租 | 使用租约时返回 `Some(Lease)`，指定超时和续租间隔。 |
+| `claim_limit(configured)` | 使用传入的上限 | 后端动态管理 Worker 领取上限时返回当前生效值。 |
+| `recover_worker(worker_id)` | 返回不支持的错误 | 支持离线回收时先确认 Worker 已离线，再回收其持有的请求并返回数量。不能仅凭租约超时回收。 |
+
+- 代码模式下，`Memory` 返回 `true`：Engine 先用空请求列表调用 `init`，再由 Spider 通过 `push` 提交起始请求。
+  Redis、MySQL、PostgreSQL 返回 `false`，只消费已经初始化的请求。
+- 静态 `.with_rules(...)` 或 `.with_load(...)` 取得有效配置后，框架生成初始请求并随快照一起交给 `init`。
+  不要在调度器中再次解析 DSL 或重复生成请求。
+- 包装已有调度器时，未改动的方法都转发给同一实例，包括上述 4 个方法。例如只转发
+  `refresh_lease` 却遗漏 `lease`，Engine 就不会按底层策略续租。底层错误要原样返回。
+
+**完整示例：统计实际领取数**
+
+使用第 1 节的依赖，将下面的代码放入 `src/bin/scheduler.rs`。示例使用内存队列，
+只需能访问图书列表页，无须配置外部数据库。
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use halo::harbor::{
+    Memory, Request, Response, Scheduler, item,
+    payload::Payload,
+    scheduler::{Error, Init, Lease},
+    selector::css,
+    trace::Snapshot,
+};
+
+struct Queue {
+    inner: Memory,
+    claimed: AtomicUsize,
+}
+
+impl Init for Queue {
+    // 由 Memory 决定代码模式是否启动本轮抓取。
+    fn initializes_run(&self) -> bool {
+        self.inner.initializes_run()
+    }
+
+    async fn init(
+        &self,
+        trace_id: String,
+        snapshot: Snapshot,
+        requests: Vec<Request>,
+    ) -> Result<(), Error> {
+        self.inner.init(trace_id, snapshot, requests).await
+    }
+}
+
+impl Scheduler for Queue {
+    async fn open(&self, concurrency: usize) -> Result<(), Error> {
+        self.inner.open(concurrency).await
+    }
+
+    // 底层调度器正常关闭后打印累计领取数。
+    async fn close(&self) -> Result<(), Error> {
+        self.inner.close().await?;
+        println!("claimed={}", self.claimed.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    async fn push(&self, payload: Payload) -> Result<(), Error> {
+        self.inner.push(payload).await
+    }
+
+    async fn trace(&self, trace_id: &str) -> Result<Option<Snapshot>, Error> {
+        self.inner.trace(trace_id).await
+    }
+
+    async fn next_requests(&self, limit: usize) -> Result<Vec<Request>, Error> {
+        let requests = self.inner.next_requests(limit).await?;
+        // 只累计实际领取的条数，不是领取上限或成功完成数。
+        self.claimed.fetch_add(requests.len(), Ordering::Relaxed);
+        Ok(requests)
+    }
+
+    async fn has_pending_requests(&self) -> Result<bool, Error> {
+        self.inner.has_pending_requests().await
+    }
+
+    async fn ack(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.ack(payload).await
+    }
+
+    async fn release(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.release(payload).await
+    }
+
+    async fn refresh_lease(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.refresh_lease(payload).await
+    }
+
+    async fn success(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.success(payload).await
+    }
+
+    async fn failure(&self, payload: &Payload) -> Result<(), Error> {
+        self.inner.failure(payload).await
+    }
+
+    // 即使 trait 提供默认实现，也要保留底层调度器的策略。
+    fn lease(&self) -> Option<Lease> {
+        self.inner.lease()
+    }
+
+    fn claim_limit(&self, configured: usize) -> usize {
+        self.inner.claim_limit(configured)
+    }
+
+    async fn recover_worker(&self, worker_id: &str) -> Result<usize, Error> {
+        self.inner.recover_worker(worker_id).await
+    }
+}
+
+#[macros::harbor]
+struct Books;
+
+#[macros::harbor]
+impl Books {
+    fn name(&self) -> &'static str {
+        "books"
+    }
+
+    fn start_urls(&self) -> impl Future<Output = Vec<String>> + Send {
+        std::future::ready(vec!["https://books.toscrape.com/".to_owned()])
+    }
+
+    async fn index(&self, response: Response) -> Result<(), halo::harbor::Error> {
+        // 提取第一本书的标题。Item 交给 Store 保存，Queue 不写业务数据。
+        let title = {
+            let page = response.css()?;
+            css::select(&page, "article.product_pod h3 a", &css::Config::default())?
+                .first()
+                .and_then(|link| link.get("title"))
+                .ok_or_else(|| halo::harbor::Error::message("missing book title"))?
+                .to_string()
+        };
+        println!("title={title}");
+        let fields = item::Values::from([("title".to_owned(), title.into())]);
+        self.tx.item(vec![item::Map::new(fields)]).await
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 同一 Worker 的所有操作使用同一个调度器实例。
+    let queue = Queue {
+        inner: Memory::new(),
+        claimed: AtomicUsize::new(0),
+    };
+    worker::Engine::new(worker::Config::default())
+        .with_scheduler(queue)
+        .with_spider(Books::new())
+        .run()
+        .await?;
+    Ok(())
+}
+```
+
+运行 `cargo run --bin scheduler`。正常情况下输出 `title=...`，并在
+`data/items/output/books/` 下写入一条 JSONL。等文件写入后按 Ctrl-C，
+关闭时应输出 `claimed=1`。重新领取同一请求会再次计数。
+
 ## 15. 常见配置问题
 
 - `spider.start[*].node` 必须存在于 `graph.nodes`。
 - Request edge 必须配置 `request.node` 和 `request.url`。
 - Item edge 不能配置 `request`。使用 `each: $fields.rows` 时，空结果跳过、单条执行一次、数组逐条执行。
   例如 CSS 提取的元素可用 `$item.text` 读取当前行文本，不必为单条结果指定 `default: []`。
+  内置 `item` 将同一页通过校验和去重的结果按原顺序一次提交给 Store；全部过滤时不提交。
+  自定义 `Spider::item` 或 `fn: save` 仍逐行调用，提交方式由函数决定。
+- 普通 Item 和 `each` 的取值规则相同。Item edge 的 `vals` 显式配置了
+  `title: {from: $item.title}` 时，只取当前行的标题，不会拿页面标题补空。
+  `""`、`0`、`[]` 保留原值，来源为 `null` 或缺失时省略该字段。没有配置映射的字段
+  先取同名 `binds`，再取同名 `fields`。必填字段在 `item.schema` 中设置 `required`。
+- 节点的 Item 去重键必须在 `item.schema.fields` 中声明。某行缺少去重键时不生成指纹，
+  继续按 Schema 校验，不影响同页其他行。
 - 媒体字段必须在 `item.schema.fields` 中声明为 `type: array`。
 - `headers.Cookie` 不允许配置，Cookie 使用 `cookies`。
 - `when` 使用结构化条件，不使用字符串表达式。
 - `page`、`offset`、`cursor` 等都是用户字段，不是框架保留字段。
-- URL 数组为空时不会生成下一条 Request，也不表示当前 Request 失败。
+- Request edge 的动态 URL 为 `null`、空字符串或纯空白时跳过。数组为空或全为空值时，
+  只结束当前分支，不影响其他分支或本页的 Item。
+- URL 数组和数组型 `request.vals` 按原始位置一一对应，标量由所有行共用。例如
+  `["/a", "", "/c"]` 和 `code: ["A", "B", "C"]` 生成两条请求，分别携带
+  `code=A, idx=1` 和 `code=C, idx=3`。不要提前压缩其中一个数组。
+  数组长度不匹配、URL 为数字或对象等错误类型时仍报错。
 - 没有下一页时让 `when` 返回 false，当前列表 Request 正常结束。

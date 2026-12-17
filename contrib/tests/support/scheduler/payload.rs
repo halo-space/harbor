@@ -8,7 +8,7 @@ pub(crate) fn request(id: &str, url: &str) -> net::Request {
 }
 
 pub(crate) fn owned_request(id: &str, url: &str, task_id: &str, trace_id: &str) -> net::Request {
-    let mut request = net::Request::follow(url).unwrap().with_id(id);
+    let mut request = net::Request::new(url).unwrap().with_id(id);
     request.task_id = task_id.to_string();
     request.trace_id = trace_id.to_string();
     request

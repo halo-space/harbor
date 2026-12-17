@@ -84,7 +84,7 @@ impl Config {
             .start
             .iter()
             .map(|spec| {
-                let mut request = Request::follow(start_url(spec, &vals)?)
+                let mut request = Request::new(start_url(spec, &vals)?)
                     .map_err(|error| Error::Message(error.to_string()))?;
                 request.set_node(spec.node.clone());
                 request.task_id.clone_from(&task_id);
@@ -491,6 +491,19 @@ item:
         let error = Config::from_yaml(&rules).unwrap_err();
 
         assert!(error.to_string().contains("spider.start node"));
+    }
+
+    #[test]
+    fn item_dedup_rejects_unknown_schema_fields() {
+        let mut config = Config::from_yaml(RULES).unwrap();
+        let node = config.graph.nodes.get_mut("index").unwrap();
+        node.middlewares.push(
+            crate::middleware::Spec::new("dedup")
+                .hook("before_item")
+                .args(serde_json::json!({"key": ["$item.tilte"]})),
+        );
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("dedup field tilte"));
     }
 
     #[test]

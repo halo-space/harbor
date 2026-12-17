@@ -6,7 +6,7 @@ use crate::ai::{OpenAI, server};
 
 fn response(body: impl Into<bytes::Bytes>) -> net::Response {
     net::Response::new(
-        net::Request::follow("https://example.com").unwrap(),
+        net::Request::new("https://example.com").unwrap(),
         net::StatusCode(200),
         body,
     )

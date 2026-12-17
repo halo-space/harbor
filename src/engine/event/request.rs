@@ -69,7 +69,7 @@ mod tests {
     }
 
     fn article(id: &str) -> net::Request {
-        let mut request = net::Request::follow("https://example.com/article")
+        let mut request = net::Request::new("https://example.com/article")
             .unwrap()
             .with_id(id)
             .with_dedup(["$request.url"], None);

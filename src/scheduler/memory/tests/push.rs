@@ -16,9 +16,9 @@ async fn push_and_claim_moves_request_to_processing() {
 }
 
 #[tokio::test]
-async fn push_rejects_an_unbound_follow_request() {
+async fn push_rejects_an_unbound_request() {
     let scheduler = Memory::new();
-    let request = net::Request::follow("https://example.com").unwrap();
+    let request = net::Request::new("https://example.com").unwrap();
 
     let error = scheduler
         .push(payload::Payload::new().requests(vec![request]))

@@ -25,7 +25,17 @@ where
             crate::Error::message(format!("rules node does not exist: {node_key}"))
         })?;
 
-    let fields = field::parse(&node.fields, response).await?;
+    let edges = config
+        .graph
+        .edges
+        .iter()
+        .filter(|edge| edge.from == node_key);
+    let url_fields = edges
+        .clone()
+        .filter_map(|edge| edge.request.as_ref())
+        .filter_map(|spec| field::url_field(node, &spec.url))
+        .collect::<Vec<_>>();
+    let fields = field::parse(&node.fields, response, &url_fields).await?;
     let bind = bind::evaluate(node, request, response, &fields)?;
     let context = value::Context {
         request,
@@ -36,13 +46,8 @@ where
     };
 
     let mut requests = Vec::new();
-    let mut output = Vec::new();
-    for edge in config
-        .graph
-        .edges
-        .iter()
-        .filter(|edge| edge.from == node_key)
-    {
+    let mut handler = None;
+    for edge in edges {
         if !condition::matches(edge.when.as_ref(), &context)? {
             continue;
         }
@@ -54,35 +59,14 @@ where
                 let item = config.item.as_ref().ok_or_else(|| {
                     crate::Error::message("item edge requires top-level item config")
                 })?;
-                let schema = schemas.register(&item.schema).map_err(crate::Error::Item)?;
-                if !output.is_empty() {
+                if handler.is_some() {
                     return Err(crate::Error::message(format!(
                         "rules node {node_key} has more than one item edge"
                     )));
                 }
-                if let Some(each) = &edge.each {
-                    let values = value::resolve_path(each, &context)?;
-                    for value in value::each(&values) {
-                        let item_context = value::Context {
-                            request: context.request,
-                            response: context.response,
-                            fields: context.fields,
-                            binds: context.binds,
-                            item: Some(value),
-                        };
-                        output.push((
-                            build::item(&node.fields, item, edge, &item_context)?,
-                            schema,
-                            edge.function.as_deref().unwrap_or("item"),
-                        ));
-                    }
-                } else {
-                    output.push((
-                        build::item(&node.fields, item, edge, &context)?,
-                        schema,
-                        edge.function.as_deref().unwrap_or("item"),
-                    ));
-                }
+                let (items, invalid) =
+                    build::items::<P::Item>(node, item, edge, &context, &schemas).await?;
+                handler = Some((edge.function.as_deref().unwrap_or("item"), items, invalid));
             }
         }
     }
@@ -90,26 +74,24 @@ where
     if !requests.is_empty() {
         spider.tx().request(requests).await?;
     }
-    for (values, schema, function) in output {
-        let mut item =
-            <P::Item as crate::item::Item>::from_values(values).map_err(crate::Error::Item)?;
-        crate::item::Item::state_mut(&mut item)
-            .middlewares_mut()
-            .extend(node.middlewares.clone());
-        let download_fields = node
-            .fields
-            .iter()
-            .filter(|(_, field)| field.download)
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
-        crate::item::Item::state_mut(&mut item).set_download_fields(download_fields);
-        crate::item::Item::state_mut(&mut item).set_schema(Some(schema));
-        let function = spider.item_fn(function).ok_or_else(|| {
+    let Some((name, items, invalid)) = handler else {
+        return Ok(());
+    };
+    if !items.is_empty() {
+        let function = spider.item_fn(name).ok_or_else(|| {
             crate::Error::message(format!(
-                "Rules item function is not registered by current Spider: {function}"
+                "Rules item function is not registered by current Spider: {name}"
             ))
         })?;
-        function.call(spider, item).await?;
+        function.call_many(spider, items).await?;
+    }
+    // These rows never reached before_item. Count them only once after parsing succeeds.
+    if invalid != 0
+        && let Some(context) = spider.tx().context()
+        && let Some(stats) = context.stats()
+    {
+        stats.total("items", invalid);
+        stats.validate("items", invalid);
     }
     Ok(())
 }
@@ -124,26 +106,114 @@ mod tests {
     use crate::graph::rules::ValueRef;
 
     fn response(body: &str) -> net::Response {
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let mut response = net::Response::new(request, net::StatusCode(200), body.to_string());
         response.reason = Some("OK".to_string());
         response
     }
 
     #[test]
-    fn url_array_rejects_invalid_members_instead_of_dropping_them() {
-        let error = build::extract_urls(serde_json::json!(["/one", 2])).unwrap_err();
+    fn url_edges_reject_wrong_types_even_between_valid_links() {
+        use serde_json::json;
 
-        assert!(error.to_string().contains("non-empty strings"));
+        for invalid in [
+            json!(2),
+            json!(false),
+            json!({"url": "/two"}),
+            json!([["/two"]]),
+        ] {
+            assert!(build::extract_urls(&invalid).is_err());
+            let input = json!(["/one", invalid, "/three"]);
+            let error = build::extract_urls(&input).unwrap_err();
+            assert!(error.to_string().contains("row 2 must be a string or null"));
+        }
     }
 
     #[test]
-    fn url_array_accepts_empty() {
-        assert!(
-            build::extract_urls(Value::Array(Vec::new()))
-                .unwrap()
-                .is_empty()
+    fn url_edges_skip_blank_scalars_and_empty_rows() {
+        use serde_json::json;
+
+        for empty in [
+            Value::Null,
+            json!(""),
+            json!("  \t"),
+            json!([]),
+            json!([null, "", " "]),
+        ] {
+            assert!(build::extract_urls(&empty).unwrap().is_empty());
+        }
+        let input = json!([null, "/two", " ", "", "/five"]);
+        assert_eq!(
+            build::extract_urls(&input).unwrap(),
+            [(1, "/two"), (4, "/five")]
         );
+    }
+
+    #[tokio::test]
+    async fn sparse_url_rows_keep_original_vals_and_template_positions() {
+        let config = config::Config::from_yaml(
+            r#"
+spider:
+  name: funds
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        urls:
+          extractors: [{kind: json, expr: "$.data[*].url"}]
+        codes:
+          extractors: [{kind: json, expr: "$.data[*].code"}]
+    detail: {}
+  edges:
+    - from: list
+      kind: request
+      when: {from: $fields.urls, op: present}
+      request:
+        node: detail
+        url: {from: $fields.urls}
+        vals:
+          code: {from: $fields.codes}
+          source: {from: $response.url}
+        headers:
+          X-Row: "{idx}:{code}"
+"#,
+        )
+        .unwrap();
+        let node = &config.graph.nodes["list"];
+        let edge = &config.graph.edges[0];
+        let response = response(
+            r#"{"data":[
+            {"code":"000001","url":"/000001.html"},
+            {"code":"000002","url":"/000002.html"},
+            {"code":"000003","url":""},
+            {"code":"000004","url":"/000004.html"}
+        ]}"#,
+        );
+        let fields = field::parse(&node.fields, &response, &["urls"])
+            .await
+            .unwrap();
+        let context = Context {
+            request: &response.request,
+            response: &response,
+            fields: &fields,
+            binds: &IndexMap::new(),
+            item: None,
+        };
+        assert!(condition::matches(edge.when.as_ref(), &context).unwrap());
+        let requests = build::requests(&config, edge, &context).unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, idx) in requests.iter().zip([1, 2, 4]) {
+            let code = format!("{idx:06}");
+            assert_eq!(request.url, format!("https://example.com/{code}.html"));
+            assert_eq!(request.vals["idx"], idx);
+            assert_eq!(request.vals["code"], code);
+            assert_eq!(request.vals["source"], response.url);
+            assert_eq!(
+                request.headers.get("X-Row").unwrap().to_str().unwrap(),
+                format!("{idx}:{code}")
+            );
+        }
     }
 
     #[test]
@@ -174,7 +244,7 @@ graph:
             )
             .unwrap(),
         );
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::from([
             (
@@ -230,7 +300,7 @@ graph:
             )
             .unwrap(),
         );
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let mut response = response("");
         let response_url = url::Url::parse(&response.url).unwrap();
         response
@@ -298,7 +368,7 @@ graph:
             )
             .unwrap(),
         );
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::from([
             (
@@ -354,12 +424,12 @@ graph:
             )
             .unwrap(),
         );
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::from([
             (
                 "links".to_string(),
-                serde_json::json!(["https://example.com/one", "https://example.com/two"]),
+                serde_json::json!(["https://example.com/one", null]),
             ),
             ("titles".to_string(), serde_json::json!(["One"])),
         ]);
@@ -405,7 +475,7 @@ graph:
             )
             .unwrap(),
         );
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::from([("link".to_string(), Value::from("https://example.com/one"))]);
         let bind = IndexMap::new();
@@ -424,7 +494,7 @@ graph:
     }
 
     #[test]
-    fn empty_item_vals_preserve_parsed_and_bound_values() {
+    fn explicit_item_vals_never_fall_back_to_page_values() {
         let config = serde_json::from_value::<crate::item::Config>(serde_json::json!({
             "schema": {
                 "fields": {
@@ -432,6 +502,7 @@ graph:
                     "empty_string": {},
                     "empty_array": {},
                     "empty_object": {},
+                    "from_bind": {},
                     "from_field": {}
                 }
             }
@@ -448,13 +519,14 @@ graph:
             }
         }))
         .unwrap();
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::from([
             ("null_value".to_string(), Value::from("parsed-null")),
             ("empty_string".to_string(), Value::from("parsed-string")),
             ("empty_array".to_string(), Value::from("parsed-array")),
             ("empty_object".to_string(), Value::from("parsed-object")),
+            ("from_bind".to_string(), Value::from("parsed-bind")),
             ("from_field".to_string(), Value::from("parsed-field")),
         ]);
         let bind = IndexMap::from([
@@ -462,6 +534,7 @@ graph:
             ("empty_string".to_string(), Value::from("bound-string")),
             ("empty_array".to_string(), Value::from("bound-array")),
             ("empty_object".to_string(), Value::from("bound-object")),
+            ("from_bind".to_string(), Value::from("bound-value")),
         ]);
         let context = Context {
             request: &request,
@@ -473,11 +546,18 @@ graph:
 
         let values = build::item(&IndexMap::new(), &config, &edge, &context).unwrap();
 
-        assert_eq!(values["null_value"], Value::from("bound-null"));
-        assert_eq!(values["empty_string"], Value::from("bound-string"));
-        assert_eq!(values["empty_array"], Value::from("bound-array"));
-        assert_eq!(values["empty_object"], Value::from("bound-object"));
+        assert!(!values.contains_key("null_value"));
+        assert_eq!(values["empty_string"], "");
+        assert_eq!(values["empty_array"], serde_json::json!([]));
+        assert_eq!(values["empty_object"], serde_json::json!({}));
+        assert_eq!(values["from_bind"], "bound-value");
         assert_eq!(values["from_field"], Value::from("parsed-field"));
+
+        let restored = serde_json::from_value(serde_json::to_value(&edge).unwrap()).unwrap();
+        assert_eq!(
+            build::item(&IndexMap::new(), &config, &restored, &context).unwrap(),
+            values
+        );
     }
 
     #[test]
@@ -500,7 +580,7 @@ graph:
             }
         }))
         .unwrap();
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::new();
         let bind = IndexMap::from([
@@ -537,7 +617,7 @@ graph:
             }))
             .unwrap();
 
-        let fields = field::parse(&parse.fields, &response("<h1>Rust Book</h1>"))
+        let fields = field::parse(&parse.fields, &response("<h1>Rust Book</h1>"), &[])
             .await
             .unwrap();
 
@@ -559,7 +639,7 @@ graph:
             }))
             .unwrap();
 
-        let error = field::parse(&parse.fields, &response("<h1>Rust Book</h1>"))
+        let error = field::parse(&parse.fields, &response("<h1>Rust Book</h1>"), &[])
             .await
             .unwrap_err();
 
@@ -577,7 +657,9 @@ graph:
             ("<li>A</li>", vec!["A"]),
             ("<li>A</li><li>B</li>", vec!["A", "B"]),
         ] {
-            let fields = field::parse(&spec.fields, &response(html)).await.unwrap();
+            let fields = field::parse(&spec.fields, &response(html), &[])
+                .await
+                .unwrap();
             let rows = super::value::each(&fields["rows"]);
             let titles: Vec<_> = rows
                 .iter()
@@ -604,7 +686,7 @@ graph:
         let response =
             response(r#"<h1>Book</h1><img src="/a.jpg" alt="A"><img src="/b.jpg" alt="B">"#);
 
-        let fields = field::parse(&parse.fields, &response).await.unwrap();
+        let fields = field::parse(&parse.fields, &response, &[]).await.unwrap();
 
         assert_eq!(fields["title"], Value::String("Book".to_string()));
         assert_eq!(fields["images"].as_array().unwrap().len(), 2);
@@ -615,7 +697,7 @@ graph:
 
     #[test]
     fn template_renders_declared_field_and_request_values() {
-        let mut request = net::Request::follow("https://example.com/books").unwrap();
+        let mut request = net::Request::new("https://example.com/books").unwrap();
         request.vals.insert("edition".to_string(), Value::from(2));
         let response = response("");
         let fields = IndexMap::from([("slug".to_string(), Value::String("rust-book".to_string()))]);
@@ -640,7 +722,7 @@ graph:
 
     #[test]
     fn template_expands_array_values_for_batched_requests() {
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields =
             IndexMap::from([("code".to_string(), serde_json::json!(["002910", "003000"]))]);
@@ -671,7 +753,7 @@ graph:
 
     #[test]
     fn template_does_not_reinterpret_resolved_braces() {
-        let request = net::Request::follow("https://example.com/books").unwrap();
+        let request = net::Request::new("https://example.com/books").unwrap();
         let response = response("");
         let fields = IndexMap::new();
         let bind = IndexMap::new();

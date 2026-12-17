@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn present_accepts_false_and_zero_but_rejects_empty_values() {
-        let request = crate::net::Request::follow("https://example.com").unwrap();
+        let request = crate::net::Request::new("https://example.com").unwrap();
         let response =
             crate::net::Response::new(request.clone(), crate::net::StatusCode(200), String::new());
         let binds = IndexMap::new();
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn comparisons_are_strict_and_groups_short_circuit() {
-        let request = crate::net::Request::follow("https://example.com").unwrap();
+        let request = crate::net::Request::new("https://example.com").unwrap();
         let response =
             crate::net::Response::new(request.clone(), crate::net::StatusCode(200), String::new());
         let fields = IndexMap::from([

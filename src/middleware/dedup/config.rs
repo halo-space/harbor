@@ -7,6 +7,7 @@ use super::{Fingerprint, invalid};
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    key: Option<String>,
     paths: Vec<String>,
     normalize: Normalize,
     ttl: Ttl,
@@ -72,6 +73,7 @@ impl Config {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
+            key: spec.key.clone(),
             paths,
             normalize: Normalize::parse(args.get("normalize"))?,
             ttl: Ttl::parse(args.get("ttl"))?,
@@ -95,15 +97,25 @@ impl Config {
         if self.ttl == Ttl::Disabled {
             return Ok(None);
         }
-        super::fingerprint::build_item(self, item).map(Some)
+        super::fingerprint::build_item(self, item)
     }
 
     pub fn ttl(&self) -> Ttl {
         self.ttl
     }
 
+    pub(super) fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
     pub(super) fn paths(&self) -> &[String] {
         &self.paths
+    }
+
+    pub(crate) fn item_fields(&self) -> impl Iterator<Item = &str> {
+        self.paths
+            .iter()
+            .filter_map(|path| path.strip_prefix("$item."))
     }
 
     pub(super) fn normalize(&self) -> &Normalize {

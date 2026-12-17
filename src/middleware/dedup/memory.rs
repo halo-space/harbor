@@ -160,7 +160,7 @@ mod tests {
     }
 
     fn request(task: &str, node: &str, url: &str) -> Request {
-        let mut request = Request::follow(url).unwrap().with_node(node);
+        let mut request = Request::new(url).unwrap().with_node(node);
         request.task_id = task.to_string();
         request
     }
@@ -202,29 +202,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spec_key_does_not_isolate_membership() {
+    async fn spec_key_isolates_membership_for_the_same_paths() {
         let memory = Memory::default();
         let first = spec((-1).into()).key("first");
         let second = spec((-1).into()).key("second");
+        let page = || request("task", "detail", "https://example.com/article");
 
+        for rule in [&first, &second] {
+            assert!(matches!(
+                enqueue(&memory, page(), rule).await,
+                Next::Continue(_)
+            ));
+            assert!(matches!(enqueue(&memory, page(), rule).await, Next::Skip));
+        }
+    }
+
+    #[tokio::test]
+    async fn item_rules_are_independent_within_and_across_batches() {
+        use crate::item::{Item, Map, Values};
+        use crate::middleware::{Registry, dedup::Batch, registry::Output};
+
+        let registry = Registry::new();
+        let check = |title: &str, code: &str| {
+            let mut item = Map::new(Values::from([
+                ("title".into(), title.into()),
+                ("code".into(), code.into()),
+            ]));
+            item.state_mut().set_scope("task", "detail");
+            for field in ["title", "code"] {
+                item.middlewares_mut().push(
+                    Spec::new("dedup")
+                        .key(field)
+                        .hook("before_item")
+                        .args(serde_json::json!({"key": [format!("$item.{field}")]})),
+                );
+            }
+            registry.before_item(Box::new(item), None)
+        };
+
+        let mut batch = Batch::default();
+        for (title, code) in [("A", "X"), ("B", "A")] {
+            assert!(matches!(
+                batch.check(check(title, code)).await.unwrap(),
+                Output::Continue(_)
+            ));
+        }
+        batch.commit().await;
+        for (title, code) in [("A", "Y"), ("C", "A")] {
+            assert!(matches!(
+                check(title, code).await.unwrap(),
+                Output::Skip { .. }
+            ));
+        }
         assert!(matches!(
-            enqueue(
-                &memory,
-                request("task", "detail", "https://example.com/article"),
-                &first
-            )
-            .await,
-            Next::Continue(_)
-        ));
-        assert!(matches!(
-            memory
-                .before_scheduler(
-                    request("task", "detail", "https://example.com/article"),
-                    &second,
-                )
-                .await
-                .unwrap(),
-            Next::Skip
+            check("X", "B").await.unwrap(),
+            Output::Continue(_)
         ));
     }
 
@@ -319,6 +351,30 @@ mod tests {
         assert!(matches!(
             memory.before_scheduler(value(), &spec).await.unwrap(),
             Next::Skip
+        ));
+    }
+
+    #[tokio::test]
+    async fn queued_url_does_not_filter_its_item() {
+        use crate::item::{Item, Map, Values};
+
+        let memory = Memory::default();
+        let url = "https://example.com/article";
+        let page = request("task", "detail", url);
+        let rule = spec((-1).into());
+        assert!(matches!(
+            enqueue(&memory, page.clone(), &rule).await,
+            Next::Continue(_)
+        ));
+        assert!(matches!(enqueue(&memory, page, &rule).await, Next::Skip));
+        let mut article = Map::new(Values::from([("url".into(), url.into())]));
+        article.state_mut().set_scope("task", "detail");
+        let rule = Spec::new("dedup")
+            .hook("before_item")
+            .args(serde_json::json!({"key": ["$item.url"]}));
+        assert!(matches!(
+            memory.before_item(Box::new(article), &rule).await.unwrap(),
+            Next::Continue(_)
         ));
     }
 

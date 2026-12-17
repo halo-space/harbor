@@ -7,11 +7,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
-macros = { package = "halo-harbor-macros", path = "../macros" }
+macros = { package = "halo-harbor-macros", path = "../macros", version = "=0.2.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-halo = { package = "halo-harbor", path = "..", version = "0.4.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "0.7.0" }
+halo = { package = "halo-harbor", path = "..", version = "=0.4.1" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "=0.7.1" }
 tokio = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-worker = { package = "halo-harbor-worker", path = "../worker", version = "0.5.0" }
+worker = { package = "halo-harbor-worker", path = "../worker", version = "=0.5.1" }

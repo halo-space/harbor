@@ -14,7 +14,7 @@ async fn mixed_downloader_accepts_a_redis_cookie_store() {
     let browser = Browser::new().with_cookie_store(RedisCookieStore::new(server.url()).unwrap());
     let downloader = Downloader::new().with_browser(browser);
     downloader.open().await.unwrap();
-    let request = harbor::net::Request::follow("https://example.com/")
+    let request = harbor::net::Request::new("https://example.com/")
         .unwrap()
         .with_mode(harbor::net::Mode::Browser)
         .with_method(harbor::net::Method::Post);

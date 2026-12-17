@@ -2,7 +2,7 @@ use harbor::{item, payload};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-const NAMESPACE: &str = "crawler";
+const NAMESPACE: &str = "output";
 
 /// A Redis-backed Item Store.
 ///
@@ -27,7 +27,7 @@ pub struct Record {
 }
 
 impl Redis {
-    /// Creates a Redis Item Store with the default `crawler` namespace.
+    /// Uses `output:<topic>` so Item lists do not collide with Scheduler keys.
     pub fn new(url: impl Into<String>) -> Result<Self, redis::RedisError> {
         Ok(Self {
             client: redis::Client::open(url.into())?,
@@ -36,6 +36,7 @@ impl Redis {
         })
     }
 
+    /// Keep this prefix separate from Scheduler keys and Load queues in the same Redis database.
     pub fn with_namespace(
         mut self,
         namespace: impl Into<String>,
@@ -150,6 +151,14 @@ fn redis_error(error: redis::RedisError) -> item::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_and_store_use_distinct_namespaces() {
+        let scheduler = crate::scheduler::redis::Redis::new("redis://127.0.0.1/").unwrap();
+        let store = Redis::new("redis://127.0.0.1/").unwrap();
+        assert_ne!(store.namespace(), scheduler.namespace());
+        assert_eq!(store.topic_key("traces"), "output:traces");
+    }
 
     #[test]
     fn topic_key_uses_only_namespace_and_topic() {

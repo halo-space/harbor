@@ -79,13 +79,15 @@ The default runtime uses the in-memory Scheduler and writes Items as JSONL below
 Redis, MySQL, or PostgreSQL replaces only the scheduling dependency; Item persistence remains independently
 replaceable.
 
-For an external application, the core runtime and contrib implementations are separate crates:
+In an external application, select the Harbor crates you need. Keep the leading `=` to
+pin the versions used by the examples in this repository:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.4.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
-worker = { package = "halo-harbor-worker", version = "0.5.0" }
+halo = { package = "halo-harbor", version = "=0.4.1" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
+worker = { package = "halo-harbor-worker", version = "=0.5.1" }
+macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
 
 Use the core and contrib APIs through their respective crate roots:
@@ -147,5 +149,4 @@ cargo test --test x_account -- --ignored --nocapture
 
 Browser tests require `WEBDRIVER_URL`; X API account tests require `X_USERNAME` and `X_BEARER_TOKEN`. A failure in an external acceptance test only reports an issue with that real service or environment; it does not indicate a failure in the default deterministic test suite.
 
-Published versions are `halo-harbor 0.4.0`, `halo-harbor-contrib 0.7.0`,
-`halo-harbor-macros 0.2.0`, and `halo-harbor-worker 0.5.0`. The project uses the MIT license.
+The project uses the MIT license.

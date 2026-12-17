@@ -7,7 +7,7 @@ use crate::net::{Request, Response};
 
 pub struct Registry {
     middlewares: RwLock<HashMap<String, Arc<dyn Middleware>>>,
-    attachment: RwLock<Arc<dyn crate::item::attachment::AttachmentDownloader>>,
+    attachment: Box<dyn crate::item::attachment::AttachmentDownloader>,
     defaults: Vec<Spec>,
 }
 
@@ -44,14 +44,12 @@ impl Registry {
         self.write().insert(name.into(), Arc::new(middleware));
     }
 
-    pub fn register_attachment<D>(&self, downloader: D)
+    pub fn with_attachment_downloader<D>(mut self, downloader: D) -> Self
     where
         D: crate::item::attachment::AttachmentDownloader + 'static,
     {
-        *self
-            .attachment
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(downloader);
+        self.attachment = Box::new(downloader);
+        self
     }
 
     pub(crate) async fn download_item(
@@ -66,20 +64,15 @@ impl Registry {
             tracing::error!(item_id = %item.id(), error, "invalid attachment configuration");
             return item;
         }
-        let downloader = self
-            .attachment
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         for attempt in 0..=config.retry.count {
             let result = tokio::time::timeout(
                 std::time::Duration::from_millis(config.timeout),
-                downloader.download(item.as_mut(), config),
+                self.attachment.download(item.as_ref(), config),
             )
             .await
             .map_err(|_| crate::item::Error::Message("attachment download timed out".to_string()))
             .and_then(|result| result)
-            .and_then(|()| validate_attachment_sizes(item.as_ref(), config));
+            .and_then(|updates| crate::item::attachment::apply(item.as_mut(), updates, config));
             match result {
                 Ok(()) => return item,
                 Err(error) if attempt < config.retry.count => {
@@ -110,6 +103,7 @@ impl Registry {
         let task_id = request.task_id.clone();
         let trace_id = request.trace_id.clone();
         let node = request.node_key().to_string();
+        let topic = request.vals.get("topic").cloned();
         for bind in self.resolve(&request.middlewares, "before_scheduler", true)? {
             request = match bind
                 .middleware
@@ -130,6 +124,7 @@ impl Registry {
                     ("task_id", request.task_id == task_id),
                     ("trace_id", request.trace_id == trace_id),
                     ("node", request.node_key() == node),
+                    ("vals.topic", request.vals.get("topic") == topic.as_ref()),
                 ],
             )?;
         }
@@ -213,12 +208,6 @@ impl Registry {
     ) -> Result<Output<Box<dyn Item>>, Error> {
         let specs = crate::item::middleware_specs(item.as_ref());
         for bind in self.resolve(&specs, "before_item", true)? {
-            if bind.spec.name == "download" {
-                if let Some(config) = attachment {
-                    item = self.download_item(item, config).await;
-                }
-                continue;
-            }
             item = match bind.middleware.before_item(item, &bind.spec).await? {
                 Next::Continue(item) => item,
                 Next::Skip => {
@@ -227,6 +216,11 @@ impl Registry {
                     });
                 }
             };
+            if bind.spec.name == "download"
+                && let Some(config) = attachment
+            {
+                item = self.download_item(item, config).await;
+            }
         }
 
         Ok(Output::Continue(item))
@@ -306,30 +300,12 @@ impl Registry {
         include_defaults: bool,
     ) -> Result<Vec<Bind>, Error> {
         let middlewares = self.read();
-        let mut effective = HashMap::<(String, Option<String>), (usize, Spec)>::new();
-
         let defaults = if include_defaults {
             self.defaults.as_slice()
         } else {
             &[]
         };
-        for (sequence, spec) in defaults.iter().chain(specs).enumerate() {
-            if spec.hook.as_deref().is_some_and(|value| value != hook) {
-                continue;
-            }
-
-            crate::middleware::check(spec)?;
-
-            let key = (spec.name.clone(), spec.key.clone());
-            if spec.skip {
-                effective.remove(&key);
-            } else {
-                effective.insert(key, (sequence, spec.clone()));
-            }
-        }
-
-        let mut resolved = effective
-            .into_values()
+        let mut resolved = effective(defaults.iter().chain(specs), hook)?
             .map(|(sequence, spec)| {
                 let middleware = middlewares
                     .get(&spec.name)
@@ -337,7 +313,7 @@ impl Registry {
                     .ok_or_else(|| Error::NotRegistered(spec.name.clone()))?;
                 let order = spec.order.unwrap_or_else(|| middleware.order(hook));
                 Ok(Bind {
-                    spec,
+                    spec: spec.clone(),
                     middleware,
                     order,
                     sequence,
@@ -362,41 +338,37 @@ impl Registry {
     }
 }
 
-fn validate_attachment_sizes(
-    item: &dyn Item,
-    config: &crate::item::attachment::Config,
-) -> Result<(), crate::item::Error> {
-    let values = item.values()?;
-    for field in item.state().download_fields() {
-        let Some(serde_json::Value::Array(media)) = values.get(field) else {
+fn effective<'a>(
+    specs: impl Iterator<Item = &'a Spec>,
+    hook: &str,
+) -> Result<impl Iterator<Item = (usize, &'a Spec)>, Error> {
+    let mut active = HashMap::new();
+    for (sequence, spec) in specs.enumerate() {
+        if spec.hook.as_deref().is_some_and(|value| value != hook) {
             continue;
-        };
-        for value in media {
-            let Some(object) = value.as_object() else {
-                continue;
-            };
-            let has_source = object
-                .get("src")
-                .or_else(|| object.get("url"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|source| !source.is_empty());
-            if !has_source {
-                continue;
-            }
-            let Some(size) = object.get("size").and_then(serde_json::Value::as_i64) else {
-                return Err(crate::item::Error::Message(format!(
-                    "attachment size for {field} is missing"
-                )));
-            };
-            if size < 0 || size as u64 > config.max_body_bytes {
-                return Err(crate::item::Error::Message(format!(
-                    "attachment size for {field} exceeds {} bytes",
-                    config.max_body_bytes
-                )));
-            }
+        }
+        crate::middleware::check(spec)?;
+        let key = (spec.name.as_str(), spec.key.as_deref());
+        if spec.skip {
+            active.remove(&key);
+        } else {
+            active.insert(key, (sequence, spec));
         }
     }
-    Ok(())
+    Ok(active.into_values())
+}
+
+pub(crate) fn validates_items(specs: &[Spec]) -> Result<bool, Error> {
+    if !specs
+        .iter()
+        .any(|spec| spec.name == "validate" && spec.skip && spec.key.is_none())
+    {
+        return Ok(true);
+    }
+    let validate = Spec::new("validate").hook("before_item");
+    let rules = specs.iter().filter(|spec| spec.name == "validate");
+    let mut active = effective(std::iter::once(&validate).chain(rules), "before_item")?;
+    Ok(active.next().is_some())
 }
 
 fn validate_unchanged<const N: usize>(
@@ -432,7 +404,7 @@ impl Registry {
         defaults.push(Spec::new("download").hook("before_item").order(150));
         let registry = Self {
             middlewares: RwLock::new(HashMap::new()),
-            attachment: RwLock::new(Arc::new(crate::item::attachment::Local)),
+            attachment: Box::new(crate::item::attachment::Local),
             defaults,
         };
         registry.register(
@@ -478,11 +450,11 @@ mod tests {
     impl crate::item::attachment::AttachmentDownloader for AttachmentProbe {
         async fn download(
             &self,
-            _item: &mut dyn Item,
+            item: &dyn Item,
             _config: &crate::item::attachment::Config,
-        ) -> Result<(), crate::item::Error> {
+        ) -> Result<crate::item::Values, crate::item::Error> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            item.values()
         }
     }
 
@@ -490,30 +462,31 @@ mod tests {
     impl crate::item::attachment::AttachmentDownloader for AttachmentConfigProbe {
         async fn download(
             &self,
-            item: &mut dyn Item,
+            item: &dyn Item,
             config: &crate::item::attachment::Config,
-        ) -> Result<(), crate::item::Error> {
+        ) -> Result<crate::item::Values, crate::item::Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.configs
                 .lock()
                 .unwrap()
                 .push((config.timeout, config.max_body_bytes));
             let mut values = item.values()?;
-            if let Some(Value::Array(media)) = values.get_mut("cover") {
-                for value in media {
-                    if let Some(object) = value.as_object_mut() {
-                        object.insert("size".to_string(), Value::from(self.size));
-                    }
-                }
-            }
-            item.replace_values(values)
+            assert_eq!(values["cover"][0]["url"], "https://example.com/cover.jpg");
+            assert_eq!(values["cover"][0]["size"], 0);
+            values["cover"][0]["url"] = Value::from("file:///cover.jpg");
+            values["cover"][0]["size"] = Value::from(self.size);
+            Ok(values)
         }
     }
 
     fn attachment_item() -> crate::item::Map {
         let mut item = crate::item::Map::new(IndexMap::from([(
             "cover".to_string(),
-            serde_json::json!([{"src": "https://example.com/cover.jpg"}]),
+            serde_json::json!([{
+                "src": "https://example.com/cover.jpg",
+                "url": "https://example.com/cover.jpg",
+                "size": 0
+            }]),
         )]));
         item.state_mut().set_download_fields(["cover"]);
         item.state_mut().id_mut().push_str("item-1");
@@ -638,6 +611,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn before_scheduler_preserves_topic_but_allows_business_values() {
+        struct Edit;
+
+        #[async_trait]
+        impl Middleware for Edit {
+            async fn before_scheduler(
+                &self,
+                mut request: Request,
+                spec: &Spec,
+            ) -> Result<Next<Request>, Error> {
+                match &spec.args["topic"] {
+                    Value::Null => {
+                        request.vals.remove("topic");
+                    }
+                    topic => {
+                        request.vals.insert("topic".into(), topic.clone());
+                    }
+                }
+                Ok(Next::Continue(request.with_vals("page", 2)))
+            }
+        }
+
+        let registry = Registry::new();
+        registry.register("edit", Edit);
+        for (original, replacement) in [
+            (None, Some("other")),
+            (Some("feed"), None),
+            (Some("feed"), Some("other")),
+            (Some("feed"), Some("feed")),
+            (None, None),
+        ] {
+            let mut request = Request::new("https://example.com").unwrap();
+            if let Some(topic) = original {
+                request = request.with_vals("topic", topic);
+            }
+            request.middlewares.push(
+                spec("edit", "before_scheduler").args(serde_json::json!({"topic": replacement})),
+            );
+            let result = registry.before_scheduler(request).await;
+            if original == replacement {
+                let Output::Continue(request) = result.unwrap() else {
+                    panic!("ordinary values must not cause a skip");
+                };
+                assert_eq!(request.vals["page"], 2);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("vals.topic"));
+                assert!(!error.contains("other"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn resolves_in_spec_order_and_applies_skip() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let registry = Registry::new();
@@ -658,7 +684,7 @@ mod tests {
 
         let mut skipped = spec("unused", "before_scheduler");
         skipped.skip = true;
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         let mut second = spec("second", "before_scheduler");
         second.order = Some(20);
         second.args = serde_json::json!({"label": "second"});
@@ -691,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn reports_missing_registration_for_active_spec() {
         let registry = Registry::new();
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         request.middlewares = vec![spec("missing", "before_scheduler")];
 
         let error = registry.before_scheduler(request).await.unwrap_err();
@@ -710,7 +736,7 @@ mod tests {
         ] {
             let registry = Registry::new();
             registry.register("change", ChangeRequest(change));
-            let mut request = Request::follow("https://example.com").unwrap();
+            let mut request = Request::new("https://example.com").unwrap();
             request.task_id = "task-1".to_string();
             request.trace_id = "trace-1".to_string();
             request.middlewares = vec![spec("change", "before_download")];
@@ -731,7 +757,7 @@ mod tests {
     async fn before_download_allows_transport_changes() {
         let registry = Registry::new();
         registry.register("transport", ChangeTransport);
-        let mut request = Request::follow("https://example.com/article").unwrap();
+        let mut request = Request::new("https://example.com/article").unwrap();
         let id = request.id.clone();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
@@ -771,43 +797,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn item_download_middleware_can_be_skipped_per_item() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let registry = Registry::new();
-        registry.register_attachment(AttachmentProbe(calls.clone()));
-        let mut item = TestItem {
-            state: crate::item::State::default(),
-            middlewares: Vec::new(),
-        };
-        item.state_mut().set_download_fields(["cover"]);
-        item.state_mut().id_mut().push_str("item-1");
-        item.state_mut().middlewares_mut().push(Spec {
-            hook: Some("before_item".to_string()),
-            name: "download".to_string(),
-            skip: true,
-            ..Spec::default()
-        });
+    async fn download_hook_controls_item_admission_before_calling_the_downloader() {
+        struct Gate {
+            calls: Arc<AtomicUsize>,
+            downloads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Middleware for Gate {
+            async fn before_item(
+                &self,
+                item: Box<dyn Item>,
+                spec: &Spec,
+            ) -> Result<Next<Box<dyn Item>>, Error> {
+                assert_eq!(self.downloads.load(Ordering::SeqCst), 0);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match spec.args["result"].as_str() {
+                    Some("filter") => Ok(Next::Skip),
+                    Some("error") => Err(Error::Message("blocked".into())),
+                    _ => Ok(Next::Continue(item)),
+                }
+            }
+        }
 
         let config = crate::item::attachment::Config {
             enabled: true,
             ..Default::default()
         };
-        let Output::Continue(_) = registry
-            .before_item(Box::new(item), Some(&config))
-            .await
-            .unwrap()
-        else {
-            panic!("item should continue when download is skipped");
-        };
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        for case in ["continue", "filter", "error", "skip"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let registry =
+                Registry::new().with_attachment_downloader(AttachmentProbe(downloads.clone()));
+            registry.register(
+                "download",
+                Gate {
+                    calls: calls.clone(),
+                    downloads: downloads.clone(),
+                },
+            );
+            let mut item = attachment_item();
+            let mut spec =
+                spec("download", "before_item").args(serde_json::json!({"result": case}));
+            spec.skip = case == "skip";
+            item.state_mut().middlewares_mut().push(spec);
+
+            let result = registry.before_item(Box::new(item), Some(&config)).await;
+            match case {
+                "filter" => assert!(
+                    matches!(result, Ok(Output::Skip { middleware }) if middleware == "download")
+                ),
+                "error" => {
+                    assert!(matches!(result, Err(Error::Message(message)) if message == "blocked"))
+                }
+                _ => assert!(matches!(result, Ok(Output::Continue(_)))),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(case != "skip"));
+            assert_eq!(
+                downloads.load(Ordering::SeqCst),
+                usize::from(case == "continue")
+            );
+        }
     }
 
     #[tokio::test]
     async fn custom_attachment_downloader_receives_default_and_overridden_limits() {
         let calls = Arc::new(AtomicUsize::new(0));
         let configs = Arc::new(Mutex::new(Vec::new()));
-        let registry = Registry::new();
-        registry.register_attachment(AttachmentConfigProbe {
+        let registry = Registry::new().with_attachment_downloader(AttachmentConfigProbe {
             calls: calls.clone(),
             configs: configs.clone(),
             size: 1,
@@ -855,8 +912,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_custom_attachment_is_retried_and_then_logged() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let registry = Registry::new();
-        registry.register_attachment(AttachmentConfigProbe {
+        let registry = Registry::new().with_attachment_downloader(AttachmentConfigProbe {
             calls: calls.clone(),
             configs: Arc::new(Mutex::new(Vec::new())),
             size: 5,
@@ -871,7 +927,7 @@ mod tests {
             ..Default::default()
         };
 
-        let Output::Continue(_) = registry
+        let Output::Continue(item) = registry
             .before_item(Box::new(attachment_item()), Some(&config))
             .await
             .unwrap()
@@ -879,6 +935,7 @@ mod tests {
             panic!("attachment failure must not fail the Item lifecycle");
         };
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(item.values().unwrap(), attachment_item().values().unwrap());
     }
 
     #[tokio::test]
@@ -892,7 +949,7 @@ mod tests {
                 calls: calls.clone(),
             },
         );
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         request.middlewares = vec![spec("errors", "error_download")];
 
         registry
@@ -906,7 +963,7 @@ mod tests {
     #[tokio::test]
     async fn default_validate_can_be_skipped_for_one_hook() {
         let registry = Registry::new();
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         request.url = "invalid".to_string();
 
         assert!(matches!(

@@ -134,8 +134,8 @@ mod tests {
         }));
         let started = Instant::now();
         let (first, second) = tokio::join!(
-            memory.before_download(Request::follow("https://example.com/1").unwrap(), &spec,),
-            memory.before_download(Request::follow("https://example.com/2").unwrap(), &spec,)
+            memory.before_download(Request::new("https://example.com/1").unwrap(), &spec,),
+            memory.before_download(Request::new("https://example.com/2").unwrap(), &spec,)
         );
         first.unwrap();
         second.unwrap();
@@ -147,7 +147,7 @@ mod tests {
         let memory = Memory::default();
         let first = Spec::new("rate_limit").args(serde_json::json!({"group": "api", "qps": 1.0}));
         memory
-            .before_download(Request::follow("https://example.com/1").unwrap(), &first)
+            .before_download(Request::new("https://example.com/1").unwrap(), &first)
             .await
             .unwrap();
         let slot = Arc::clone(memory.state().groups.get("api").unwrap());
@@ -155,7 +155,7 @@ mod tests {
         let second = Spec::new("rate_limit").args(serde_json::json!({"group": "api", "qps": 2.0}));
         assert!(
             memory
-                .before_download(Request::follow("https://example.com/2").unwrap(), &second)
+                .before_download(Request::new("https://example.com/2").unwrap(), &second)
                 .await
                 .is_err()
         );

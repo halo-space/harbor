@@ -148,14 +148,16 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         self
     }
 
-    pub fn with_attachment_downloader<A>(self, downloader: A) -> Self
+    pub fn with_attachment_downloader<A>(mut self, downloader: A) -> Self
     where
         A: crate::item::attachment::AttachmentDownloader + 'static,
     {
-        self.registry.register_attachment(downloader);
+        self.registry = self.registry.with_attachment_downloader(downloader);
         self
     }
 
+    /// Sets attachment policy when creating a Code trace. Rules and Load use
+    /// `spider.attachment` in the DSL instead.
     pub fn with_attachment_config(mut self, config: crate::item::attachment::Config) -> Self {
         self.attachment = Some(config);
         self
@@ -186,9 +188,9 @@ where
                 spider
                     .tx()
                     .set_trace(task_id.clone(), trace_id.clone(), topic);
-                (task_id, trace_id, attachment)
+                (task_id, trace_id)
             });
-            engine::code::Init::new(trace)
+            engine::code::Init::new(trace, attachment)
         })
     }
 

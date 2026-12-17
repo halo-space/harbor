@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use url::{Host, Url};
 
-use super::Item;
+use super::{Item, Values};
 
 pub const TIMEOUT_MILLIS: u64 = 60_000;
 pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
@@ -102,13 +102,76 @@ fn default_store_path() -> String {
 ///
 /// Implementations must honor `Config::timeout` and `Config::max_body_bytes` and
 /// write the actual downloaded byte count to each media object's `size` field.
-/// The framework may call this method again with the same Item after an error.
-/// Implementations must stage their changes and leave the Item logically
-/// unchanged when returning `Err`; the framework does not snapshot or roll back
-/// Item values.
+/// Return only the selected media arrays, in their original order. Each object
+/// is merged into the corresponding entry; omit `src` or preserve it verbatim.
+/// The framework applies the results together after validation. A failed
+/// attempt may be retried with the original Item.
 #[async_trait]
 pub trait AttachmentDownloader: Send + Sync {
-    async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), super::Error>;
+    async fn download(&self, item: &dyn Item, config: &Config) -> Result<Values, super::Error>;
+}
+
+pub(crate) fn apply(
+    item: &mut dyn Item,
+    mut updates: Values,
+    config: &Config,
+) -> Result<(), super::Error> {
+    let mut values = item.values()?;
+    let mut changed = false;
+    for field in item.state().download_fields() {
+        let Some(Value::Array(media)) = values.get_mut(field) else {
+            continue;
+        };
+        if media.is_empty() && !updates.contains_key(field) {
+            continue;
+        }
+        let Some(Value::Array(results)) = updates.swap_remove(field) else {
+            return Err(super::Error::Message(format!(
+                "missing attachment array for {field}"
+            )));
+        };
+        if results.len() != media.len() {
+            return Err(super::Error::Message(format!(
+                "attachment count changed for {field}"
+            )));
+        }
+        for (original, result) in media.iter_mut().zip(results) {
+            merge(original, result, field, config.max_body_bytes)?;
+            changed = true;
+        }
+    }
+    if !updates.is_empty() {
+        return Err(super::Error::Message(
+            "unexpected attachment fields".to_string(),
+        ));
+    }
+    if changed {
+        item.replace_values(values)?;
+    }
+    Ok(())
+}
+
+fn merge(original: &mut Value, result: Value, field: &str, limit: u64) -> Result<(), super::Error> {
+    let (Value::Object(media), Value::Object(update)) = (original, result) else {
+        return Err(super::Error::Message(format!(
+            "invalid attachment object for {field}"
+        )));
+    };
+    if update.contains_key("src") && update.get("src") != media.get("src") {
+        return Err(super::Error::Message(format!(
+            "attachment source changed for {field}"
+        )));
+    }
+    let size = update.get("size").and_then(Value::as_u64).ok_or_else(|| {
+        super::Error::Message(format!("missing or invalid attachment size for {field}"))
+    })?;
+    if size > limit {
+        return Err(super::Error::Message(format!(
+            "attachment size for {field} exceeds {limit} bytes"
+        )));
+    }
+    media.extend(update);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -116,7 +179,7 @@ pub struct Local;
 
 #[async_trait]
 impl AttachmentDownloader for Local {
-    async fn download(&self, item: &mut dyn Item, config: &Config) -> Result<(), super::Error> {
+    async fn download(&self, item: &dyn Item, config: &Config) -> Result<Values, super::Error> {
         if config.store.kind != "local" {
             return Err(super::Error::Message(format!(
                 "unsupported attachment store: {}",
@@ -125,14 +188,10 @@ impl AttachmentDownloader for Local {
         }
 
         let mut values = item.values()?;
-        let fields = item
-            .state()
-            .download_fields()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        if fields.is_empty() {
-            return Ok(());
+        let fields = item.state().download_fields();
+        values.retain(|field, value| fields.contains(field) && value.is_array());
+        if values.is_empty() {
+            return Ok(values);
         }
 
         if config.timeout == 0 {
@@ -152,8 +211,8 @@ impl AttachmentDownloader for Local {
             .map_err(|error| super::Error::Message(error.to_string()))?;
         let root = PathBuf::from(&config.store.path);
         tokio::fs::create_dir_all(&root).await?;
-        for field in fields {
-            let Some(Value::Array(media)) = values.get_mut(&field) else {
+        for (field, value) in &mut values {
+            let Value::Array(media) = value else {
                 continue;
             };
             for (index, value) in media.iter_mut().enumerate() {
@@ -184,7 +243,7 @@ impl AttachmentDownloader for Local {
                 let path = root.join(format!(
                     "{}-{}-{index}.{extension}",
                     crate::utils::path::segment(item.id()),
-                    crate::utils::path::segment(&field),
+                    crate::utils::path::segment(field),
                 ));
                 tokio::fs::write(&path, &body).await?;
                 object.insert(
@@ -194,7 +253,7 @@ impl AttachmentDownloader for Local {
                 object.insert("size".to_string(), Value::from(body.len() as i64));
             }
         }
-        item.replace_values(values)
+        Ok(values)
     }
 }
 
@@ -402,8 +461,68 @@ fn safe_extension(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use indexmap::IndexMap;
+    use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn attachment_results_apply_together_and_preserve_original_fields() {
+        let original = Values::from([
+            ("title".to_string(), json!("Article")),
+            (
+                "images".to_string(),
+                json!([
+                    {"src": "a", "url": "https://example.com/a", "size": 0, "alt": "Cover"},
+                    {"src": "b", "url": "https://example.com/b", "size": 0}
+                ]),
+            ),
+        ]);
+        let mut item = crate::item::Map::new(original.clone());
+        item.state_mut().set_download_fields(["images"]);
+        let config = Config {
+            max_body_bytes: 4,
+            ..Config::default()
+        };
+        let valid = json!([
+            {"url": "local/a", "size": 4},
+            {"url": "local/b", "src": "b", "size": 2}
+        ]);
+        for bad_entry in [
+            json!({"url": "local/b", "size": 5}),
+            json!({"url": "local/b", "size": -1}),
+            json!({"url": "local/b"}),
+            json!({"url": "local/b", "src": "a", "size": 2}),
+            Value::Null,
+        ] {
+            let mut images = valid.clone();
+            images[1] = bad_entry;
+            let result = Values::from([("images".to_string(), images)]);
+            assert!(apply(&mut item, result, &config).is_err());
+            assert_eq!(item.values().unwrap(), original);
+        }
+        for invalid in [
+            json!({}),
+            json!({"images": [valid[0]]}),
+            json!({"images": valid, "title": "changed"}),
+        ] {
+            assert!(apply(&mut item, serde_json::from_value(invalid).unwrap(), &config).is_err());
+            assert_eq!(item.values().unwrap(), original);
+        }
+        let results = Values::from([("images".to_string(), valid)]);
+        apply(&mut item, results, &config).unwrap();
+        let stored = item.values().unwrap();
+        assert_eq!(stored["title"], "Article");
+        assert_eq!(
+            stored["images"][0],
+            json!({
+                "url": "local/a", "src": "a", "alt": "Cover", "size": 4
+            })
+        );
+        assert_eq!(
+            stored["images"][1],
+            json!({"url": "local/b", "src": "b", "size": 2})
+        );
+    }
 
     #[tokio::test]
     async fn local_download_rejects_private_address() {
@@ -418,7 +537,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let error = Local.download(&mut item, &config).await.unwrap_err();
+        let error = Local.download(&item, &config).await.unwrap_err();
         assert!(error.to_string().contains("restricted address"));
     }
 

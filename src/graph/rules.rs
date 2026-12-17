@@ -206,8 +206,13 @@ impl<'de> Deserialize<'de> for ValueRef {
         if let Value::Object(object) = &value
             && (object.contains_key("from") || object.contains_key("value"))
         {
-            let reference =
+            let explicit_null = object.get("value").is_some_and(Value::is_null);
+            let mut reference =
                 serde_json::from_value::<Reference>(value).map_err(serde::de::Error::custom)?;
+            // Snapshots also serialize `value: null` for path references.
+            if reference.from.is_none() && explicit_null {
+                reference.value = Some(Value::Null);
+            }
             return Ok(Self {
                 from: reference.from,
                 value: reference.value,

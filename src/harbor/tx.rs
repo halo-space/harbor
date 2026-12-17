@@ -84,7 +84,7 @@ impl Tx {
         }
     }
 
-    fn context(&self) -> Option<Context> {
+    pub(crate) fn context(&self) -> Option<Context> {
         context::current().or_else(|| {
             self.detached
                 .as_ref()
@@ -145,12 +145,15 @@ impl Tx {
     where
         I: item::Item + 'static,
     {
-        let context = self.context();
-        let mut items: Vec<Box<dyn item::Item>> = items
+        let items = items
             .into_iter()
             .map(|item| Box::new(item) as Box<dyn item::Item>)
             .collect();
+        self.submit(items).await
+    }
 
+    pub(crate) async fn submit(&self, mut items: Vec<Box<dyn item::Item>>) -> Result<(), Error> {
+        let context = self.context();
         let ids = context
             .as_ref()
             .map(|context| context.assign_item_ids(&mut items))
@@ -359,7 +362,7 @@ mod tests {
         let (tx, mut accepted, _actor) = test_channel(1, 1);
         tx.set_trace("task-1", "trace-1", "spider-topic");
         let send = tokio::spawn(async move {
-            let mut request = net::Request::follow("https://example.com").unwrap();
+            let mut request = net::Request::new("https://example.com").unwrap();
             request
                 .vals
                 .insert("topic".to_string(), serde_json::json!("request-topic"));
@@ -388,7 +391,7 @@ mod tests {
         let first = tokio::spawn({
             let tx = tx.clone();
             async move {
-                tx.request(vec![net::Request::follow("https://example.com/1").unwrap()])
+                tx.request(vec![net::Request::new("https://example.com/1").unwrap()])
                     .await
             }
         });
@@ -398,7 +401,7 @@ mod tests {
         let second = tokio::spawn({
             let tx = tx.clone();
             async move {
-                tx.request(vec![net::Request::follow("https://example.com/2").unwrap()])
+                tx.request(vec![net::Request::new("https://example.com/2").unwrap()])
                     .await
             }
         });
@@ -422,7 +425,7 @@ mod tests {
         let first = tokio::spawn({
             let tx = tx.clone();
             async move {
-                tx.request(vec![net::Request::follow("https://example.com/1").unwrap()])
+                tx.request(vec![net::Request::new("https://example.com/1").unwrap()])
                     .await
             }
         });
@@ -431,7 +434,7 @@ mod tests {
         let second = tokio::spawn({
             let tx = tx.clone();
             async move {
-                tx.request(vec![net::Request::follow("https://example.com/2").unwrap()])
+                tx.request(vec![net::Request::new("https://example.com/2").unwrap()])
                     .await
             }
         });
@@ -455,7 +458,7 @@ mod tests {
             let tx = tx.clone();
             sends.push(tokio::spawn(async move {
                 tx.request(vec![
-                    net::Request::follow(format!("https://example.com/{index}")).unwrap(),
+                    net::Request::new(format!("https://example.com/{index}")).unwrap(),
                 ])
                 .await
             }));

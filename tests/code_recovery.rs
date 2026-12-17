@@ -57,7 +57,7 @@ async fn traced_request(scheduler: &halo::harbor::Memory, node: &str) -> net::Re
         )
         .await
         .unwrap();
-    let mut request = net::Request::follow("https://example.com/detail").unwrap();
+    let mut request = net::Request::new("https://example.com/detail").unwrap();
     request.task_id = "task-existing".to_string();
     request.trace_id = "trace-existing".to_string();
     request = request.with_node(node.to_string());

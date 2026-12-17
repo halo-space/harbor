@@ -53,6 +53,17 @@ fn apply(
     if value.is_null() {
         return Ok(Value::Null);
     }
+    if matches!(transform.kind.as_str(), "url_join" | "url_normalize") {
+        let Some(url) = value.as_str() else {
+            return Err(crate::Error::message(
+                "URL transform requires a string or null",
+            ));
+        };
+        // Joining a blank reference would turn it into the current page's URL.
+        if url.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+    }
     if transform.kind == "add" {
         let argument = transform
             .args
@@ -196,7 +207,7 @@ mod tests {
 
     #[test]
     fn add_supports_literal_and_reference_integers() {
-        let request = net::Request::follow("https://example.com").unwrap();
+        let request = net::Request::new("https://example.com").unwrap();
         let response = net::Response::new(request.clone(), net::StatusCode(200), String::new());
         let fields = IndexMap::new();
         let binds = IndexMap::from([(String::from("step"), json!(20))]);

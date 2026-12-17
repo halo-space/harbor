@@ -102,19 +102,23 @@ where
             mut engine,
             mut config,
         } = self;
-        let conflict = engine.load.take().is_some();
+        let conflict = if engine.load.take().is_some() {
+            Some("with_rules and with_load cannot be used together")
+        } else if engine.attachment.is_some() {
+            Some("with_attachment_config and with_rules conflict; use spider.attachment in the DSL")
+        } else {
+            None
+        };
         if config.spider.topic.is_none() {
             config.spider.topic = engine.topic.take();
         }
         let ai = engine.ai.clone();
         let schemas = engine.schemas.clone();
         engine.assemble(|spider| {
-            let validation_error = if conflict {
-                Some("with_rules and with_load cannot be used together".to_string())
-            } else {
-                validate_ai(&config, ai.as_deref())
-                    .or_else(|| validate_item_functions(spider, &config))
-            };
+            let validation_error = conflict
+                .map(str::to_owned)
+                .or_else(|| validate_ai(&config, ai.as_deref()))
+                .or_else(|| validate_item_functions(spider, &config));
             Init {
                 trace_id: config.next_trace_id(),
                 config: Arc::new(config),
@@ -199,10 +203,14 @@ impl<S> super::init::Init<S> for Init
 where
     S: scheduler::Scheduler + scheduler::Init + 'static,
 {
-    async fn init(&self, scheduler: Arc<S>) -> Result<super::init::Output, crate::Error> {
+    fn validate(&self) -> Result<(), crate::Error> {
         if let Some(error) = &self.validation_error {
             return Err(crate::Error::message(error.clone()));
         }
+        Ok(())
+    }
+
+    async fn init(&self, scheduler: Arc<S>) -> Result<super::init::Output, crate::Error> {
         if let Some(item) = &self.config.item {
             self.schemas
                 .register(&item.schema)
@@ -258,18 +266,90 @@ mod tests {
         ValidationSpider { tx }
     }
 
+    struct Unread;
+
+    #[async_trait::async_trait]
+    impl crate::load::Load for Unread {
+        async fn load(&self) -> Result<Option<crate::load::Message>, crate::load::Error> {
+            panic!("invalid startup settings must not consume a configuration");
+        }
+    }
+
+    #[tokio::test]
+    async fn rules_reject_code_attachment_config_even_without_dsl_settings() {
+        use crate::engine::load::tests::message;
+        use crate::item::attachment::Config;
+
+        for enabled in [None, Some(false), Some(true)] {
+            let mut rules = message("static").snapshot.dsl.unwrap();
+            rules.spider.attachment = enabled.map(|enabled| Config {
+                enabled,
+                ..Config::default()
+            });
+            let mut runtime = crate::engine::Engine::new()
+                .with_spider(|tx| ValidationSpider { tx })
+                .with_attachment_config(Config::default())
+                .with_rules(rules)
+                .build();
+            let error = runtime.idle().await.unwrap_err().to_string();
+            assert!(error.contains("with_attachment_config"), "{error}");
+            assert!(error.contains("spider.attachment"), "{error}");
+            assert_eq!(runtime.scheduler().trace_len(), 0);
+            assert_eq!(runtime.scheduler().queued_len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn load_rejects_code_attachment_config_before_reading() {
+        let config = crate::item::attachment::Config {
+            enabled: true,
+            ..Default::default()
+        };
+        for load_first in [false, true] {
+            let engine = crate::engine::Engine::new().with_spider(|tx| ValidationSpider { tx });
+            let mut runtime = if load_first {
+                engine
+                    .with_load(Unread)
+                    .with_attachment_config(config.clone())
+            } else {
+                engine
+                    .with_attachment_config(config.clone())
+                    .with_load(Unread)
+            }
+            .build();
+            let error = runtime.idle().await.unwrap_err().to_string();
+            assert!(error.contains("with_attachment_config"), "{error}");
+            assert!(error.contains("with_load"), "{error}");
+            assert_eq!(runtime.scheduler().trace_len(), 0);
+        }
+    }
+
+    #[test]
+    fn loaded_rules_reject_a_second_attachment_source() {
+        let mut message = crate::engine::load::tests::message("mixed");
+        message.snapshot.attachment = Some(serde_json::json!({"enabled": true}));
+        let error = message.validate().unwrap_err().to_string();
+        assert!(error.contains("spider.attachment"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn invalid_spider_hooks_fail_before_consuming_configuration() {
+        for hook in ["before_download", "before_spidr"] {
+            let runtime = crate::engine::Engine::new()
+                .with_spider(|tx| ValidationSpider { tx })
+                .with_spider_middleware(crate::middleware::Spec::new("custom").hook(hook))
+                .with_load(Unread)
+                .build();
+            let error = runtime.open().await.unwrap_err();
+            assert!(matches!(error, crate::Error::Middleware(_)));
+            assert!(error.to_string().contains(hook), "{error}");
+            assert_eq!(runtime.scheduler().trace_len(), 0);
+        }
+    }
+
     #[tokio::test]
     async fn conflicting_sources_fail_before_consuming_either_source() {
         use crate::engine::load::tests::message;
-
-        struct Unread;
-
-        #[async_trait::async_trait]
-        impl crate::load::Load for Unread {
-            async fn load(&self) -> Result<Option<crate::load::Message>, crate::load::Error> {
-                panic!("conflicting sources must not consume a configuration");
-            }
-        }
 
         for rules_first in [false, true] {
             let engine = crate::engine::Engine::new().with_spider(|tx| ValidationSpider { tx });

@@ -221,7 +221,7 @@ mod tests {
     use super::*;
 
     fn request(url: impl Into<String>) -> net::Request {
-        let mut request = net::Request::follow(url).unwrap();
+        let mut request = net::Request::new(url).unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request

@@ -300,7 +300,7 @@ mod tests {
         let tracing = Tracing::sample(0.5).unwrap();
         let mut outcomes = Vec::new();
         for id in 0..64 {
-            let request = crate::net::Request::follow("https://example.com")
+            let request = crate::net::Request::new("https://example.com")
                 .unwrap()
                 .with_id(format!("request-{id}"));
             outcomes.push(tracing.samples(&request, "worker-1"));
@@ -309,7 +309,7 @@ mod tests {
         assert!(outcomes.iter().any(|sampled| *sampled));
         assert!(outcomes.iter().any(|sampled| !sampled));
         for (id, expected) in outcomes.into_iter().enumerate() {
-            let request = crate::net::Request::follow("https://example.com")
+            let request = crate::net::Request::new("https://example.com")
                 .unwrap()
                 .with_id(format!("request-{id}"));
             assert_eq!(tracing.samples(&request, "worker-1"), expected);
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn sampling_honors_exact_boundaries() {
-        let request = crate::net::Request::follow("https://example.com").unwrap();
+        let request = crate::net::Request::new("https://example.com").unwrap();
 
         assert!(!Tracing::sample(0.0).unwrap().samples(&request, "worker-1"));
         assert!(Tracing::all().samples(&request, "worker-1"));
@@ -342,8 +342,8 @@ mod tests {
     #[cfg(feature = "runtime-tracing")]
     #[test]
     fn sampled_requests_receive_independent_runtime_traces() {
-        let first = crate::net::Request::follow("https://example.com/one").unwrap();
-        let second = crate::net::Request::follow("https://example.com/two").unwrap();
+        let first = crate::net::Request::new("https://example.com/one").unwrap();
+        let second = crate::net::Request::new("https://example.com/two").unwrap();
         let first = Tracing::all().request_span(&first, "worker-1");
         let second = Tracing::all().request_span(&second, "worker-1");
         let first = SpanContext::from_span(&first).unwrap();
@@ -385,7 +385,7 @@ mod tests {
         use fastrace::local::LocalCollector;
         use fastrace::prelude::SpanContext;
 
-        let request = crate::net::Request::follow("https://example.com").unwrap();
+        let request = crate::net::Request::new("https://example.com").unwrap();
         let collector = LocalCollector::start();
         let root = Tracing::default().request_span(&request, "worker-1");
         async {

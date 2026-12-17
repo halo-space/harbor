@@ -117,12 +117,13 @@ where
     O: harbor::item::Store + 'static,
 {
     pub async fn run(self) -> Result<(), harbor::Error> {
-        let mut runtime = self
-            .engine
+        // Avoid retaining a partially moved Engine, including space for the Store, across await.
+        let Self { engine, config } = self;
+        let mut runtime = engine
             .build()
-            .with_concurrency(self.config.concurrency)
-            .with_claim_limit(self.config.claim_limit);
-        runtime.start().await
+            .with_concurrency(config.concurrency)
+            .with_claim_limit(config.claim_limit);
+        Box::pin(runtime.start()).await
     }
 }
 
@@ -167,7 +168,7 @@ mod tests {
     async fn rules_worker_does_not_complete_a_code_trace_without_a_handler() {
         let engine = Engine::new(Config::default()).with_downloader(Page);
         let mut runtime = engine.engine.build();
-        let mut request = Request::follow("https://example.com/")
+        let mut request = Request::new("https://example.com/")
             .unwrap()
             .with_requeue_limit(0);
         request.task_id = "code".into();

@@ -59,7 +59,7 @@ async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
 
     let overview_url = format!("https://fundf10.eastmoney.com/jbgk_{}.html", codes[0]);
     let overview_response = http
-        .fetch(Request::follow(overview_url).unwrap())
+        .fetch(Request::new(overview_url).unwrap())
         .await
         .unwrap();
     assert_eq!(overview_response.status.0, 200);
@@ -158,7 +158,7 @@ async fn eastmoney_fund_rules_run_full_graph() {
 #[tokio::test]
 #[ignore = "requires the public httpbin service"]
 async fn real_http_keyword_post_round_trip() {
-    let request = Request::follow("https://httpbin.org/post")
+    let request = Request::new("https://httpbin.org/post")
         .unwrap()
         .with_method(Method::Post)
         .with_header("Content-Type", "application/json")

@@ -13,7 +13,7 @@ const EASTMONEY_URL: &str = concat!(
 #[tokio::test]
 #[ignore = "requires the public EastMoney service"]
 async fn eastmoney_json_selector_smoke() {
-    let mut request = net::Request::follow(EASTMONEY_URL)
+    let mut request = net::Request::new(EASTMONEY_URL)
         .unwrap()
         .with_max_body_bytes(1024 * 1024);
     request.timeout = Some(10_000);

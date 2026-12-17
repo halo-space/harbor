@@ -235,7 +235,7 @@ mod tests {
 
     fn response(url: &str, status: u16) -> Response {
         let mut response = Response::new(
-            Request::follow("https://example.com/article").unwrap(),
+            Request::new("https://example.com/article").unwrap(),
             crate::net::StatusCode(status),
             Bytes::new(),
         );

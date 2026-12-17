@@ -47,6 +47,8 @@ jobs:
       run: cargo fmt --all -- --check
     - name: Check workspace
       run: cargo check --workspace --all-targets
+    - name: Compile usage guide examples
+      run: bash scripts/check-usage.sh
     - name: Build tests
       timeout-minutes: 15
       run: cargo test --locked --workspace --all-targets --features runtime-tracing --no-run

@@ -70,6 +70,11 @@ impl Snapshot {
             return Err("Trace Snapshot task_id must not be empty".to_string());
         }
         if let Some(dsl) = &self.dsl {
+            if self.attachment.is_some() {
+                return Err(
+                    "Rules snapshots must use only spider.attachment in the DSL".to_string()
+                );
+            }
             dsl.validate().map_err(|error| error.to_string())?;
         }
         Ok(())

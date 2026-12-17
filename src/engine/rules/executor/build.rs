@@ -20,9 +20,9 @@ pub(super) fn requests(
             "request edge target does not exist: {target}"
         )));
     }
-    let urls = value::resolve(&spec.url, context)?;
-    let urls_are_array = urls.is_array();
-    let urls = extract_urls(urls)?;
+    let source = value::resolve(&spec.url, context)?;
+    let row_count = source.as_array().map(Vec::len);
+    let urls = extract_urls(&source)?;
     if urls.is_empty() {
         return Ok(Vec::new());
     }
@@ -33,29 +33,28 @@ pub(super) fn requests(
         .map(|(name, value_ref)| value::resolve(value_ref, context).map(|value| (name, value)))
         .collect::<Result<Vec<_>, _>>()?;
 
-    if !urls_are_array && let Some((name, _)) = vals.iter().find(|(_, value)| value.is_array()) {
-        return Err(crate::Error::message(format!(
-            "request edge val {name} is an array but url is scalar"
-        )));
-    }
-    if let Some((name, actual)) = vals.iter().find_map(|(name, value)| {
-        value
-            .as_array()
-            .filter(|value| value.len() != urls.len())
-            .map(|value| ((*name).clone(), value.len()))
-    }) {
-        return Err(crate::Error::message(format!(
-            "request edge val {name} has {actual} values but url has {}",
-            urls.len()
-        )));
+    for (name, value) in &vals {
+        let Some(values) = value.as_array() else {
+            continue;
+        };
+        let Some(count) = row_count else {
+            return Err(crate::Error::message(format!(
+                "request edge val {name} is an array but url is scalar"
+            )));
+        };
+        if values.len() != count {
+            return Err(crate::Error::message(format!(
+                "request edge val {name} has {} values but url has {count}",
+                values.len()
+            )));
+        }
     }
 
     urls.into_iter()
-        .enumerate()
         .map(|(index, url)| {
             let mut request = context
                 .response
-                .follow(&url)
+                .follow(url)
                 .map_err(|error| crate::Error::message(error.to_string()))?;
             request.set_node(target);
             if let Some(snapshot) = context.request.snapshot().cloned() {
@@ -70,7 +69,7 @@ pub(super) fn requests(
                     .map_or_else(|| value.clone(), |values| values[index].clone());
                 request.vals.insert((*name).clone(), value);
             }
-            if urls_are_array {
+            if row_count.is_some() {
                 request
                     .vals
                     .insert("idx".to_string(), Value::from(index + 1));
@@ -110,6 +109,64 @@ pub(super) fn requests(
         .collect()
 }
 
+pub(super) async fn items<I: item::Item>(
+    node: &graph::node::Config,
+    config: &item::Config,
+    edge: &graph::edge::Spec,
+    context: &Context<'_>,
+    schemas: &item::schema::Store,
+) -> Result<(Vec<I>, usize), crate::Error> {
+    let schema = schemas
+        .register(&config.schema)
+        .map_err(crate::Error::Item)?;
+    let source = edge
+        .each
+        .as_deref()
+        .map(|path| value::resolve_path(path, context))
+        .transpose()?;
+    let rows = source.as_ref().map(value::each);
+    let count = rows.map_or(1, <[Value]>::len);
+    let mut items = Vec::with_capacity(count);
+    let downloads = node
+        .fields
+        .iter()
+        .filter(|(_, field)| field.download)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    let validate = crate::middleware::registry::validates_items(&node.middlewares)
+        .map_err(crate::Error::Middleware)?;
+    for index in 0..count {
+        let row = Context {
+            item: rows.map(|rows| &rows[index]),
+            ..*context
+        };
+        let values = || item(&node.fields, config, edge, &row);
+        let mut candidate = match I::from_values(values()?) {
+            Ok(candidate) => candidate,
+            Err(error) if validate => {
+                // from_values takes ownership. Rebuild only rejected rows, never clone a full page.
+                let raw = Value::Object(values()?.into_iter().collect());
+                match schemas
+                    .validate(schema, &raw)
+                    .await
+                    .map_err(crate::Error::Item)?
+                {
+                    item::schema::Output::Invalid(_) => continue,
+                    item::schema::Output::Valid => return Err(crate::Error::Item(error)),
+                }
+            }
+            Err(error) => return Err(crate::Error::Item(error)),
+        };
+        let state = candidate.state_mut();
+        state.middlewares_mut().extend_from_slice(&node.middlewares);
+        state.set_download_fields(downloads.iter().copied());
+        state.set_schema(Some(schema));
+        items.push(candidate);
+    }
+    let invalid = count - items.len();
+    Ok((items, invalid))
+}
+
 /// 根据 item edge 构造候选 Item，最终校验和提交仍走统一 Item 链。
 pub(super) fn item(
     fields_config: &graph::rules::Fields,
@@ -120,21 +177,17 @@ pub(super) fn item(
     let mut fields = IndexMap::new();
     let schema_fields = config.schema_fields().map_err(crate::Error::Item)?;
     for name in schema_fields.keys() {
-        let mut value = context
-            .binds
-            .get(name)
-            .cloned()
-            .or_else(|| context.fields.get(name).cloned())
-            .unwrap_or(Value::Null);
-        if let Some(value_ref) = edge.vals.get(name) {
-            let replacement = value::resolve(value_ref, context)?;
-            if !value::is_empty(&replacement) {
-                value = replacement;
-            }
-        }
-        if value.is_null() {
+        let value = match edge.vals.get(name) {
+            Some(source) => value::resolve_optional(source, context)?,
+            None => context
+                .binds
+                .get(name)
+                .or_else(|| context.fields.get(name))
+                .cloned(),
+        };
+        let Some(value) = value.filter(|v| !v.is_null()) else {
             continue;
-        }
+        };
         let kind = fields_config
             .get(name)
             .map(|field| field.kind)
@@ -145,21 +198,25 @@ pub(super) fn item(
     Ok(fields)
 }
 
-pub(super) fn extract_urls(value: Value) -> Result<Vec<String>, crate::Error> {
-    match value {
-        Value::String(value) if !value.is_empty() => Ok(vec![value]),
-        Value::Array(values) => values
-            .into_iter()
-            .map(|value| match value {
-                Value::String(value) if !value.is_empty() => Ok(value),
-                _ => Err(crate::Error::message(
-                    "request edge url array must contain only non-empty strings",
-                )),
-            })
-            .collect(),
-        Value::Null => Ok(Vec::new()),
-        _ => Err(crate::Error::message(
-            "request edge url must be a string or string array",
-        )),
+pub(super) fn extract_urls(value: &Value) -> Result<Vec<(usize, &str)>, crate::Error> {
+    let rows = match value {
+        Value::Array(rows) => rows.as_slice(),
+        scalar => std::slice::from_ref(scalar),
+    };
+    // Index before skipping blanks: both vals and idx refer to the original row.
+    let mut urls = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        match row {
+            Value::Null => {}
+            Value::String(url) if url.trim().is_empty() => {}
+            Value::String(url) => urls.push((index, url.as_str())),
+            _ => {
+                return Err(crate::Error::message(format!(
+                    "request edge url at row {} must be a string or null",
+                    index + 1
+                )));
+            }
+        }
     }
+    Ok(urls)
 }

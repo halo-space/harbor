@@ -382,7 +382,7 @@ mod tests {
     use super::*;
 
     fn proxied(url: &str) -> net::Request {
-        let mut request = net::Request::follow("https://example.com").unwrap();
+        let mut request = net::Request::new("https://example.com").unwrap();
         request.proxy = Some(net::ProxyConfig {
             url: url.to_string(),
         });

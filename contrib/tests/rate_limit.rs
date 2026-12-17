@@ -19,9 +19,9 @@ async fn workers_share_one_group_schedule_across_tasks() {
     let first = Redis::new(server.url()).unwrap();
     let second = Redis::new(server.url()).unwrap();
     let spec = spec(&group, 10.0);
-    let mut one = Request::follow("https://example.com/one").unwrap();
+    let mut one = Request::new("https://example.com/one").unwrap();
     one.task_id = "task-one".to_string();
-    let mut two = Request::follow("https://example.com/two").unwrap();
+    let mut two = Request::new("https://example.com/two").unwrap();
     two.task_id = "task-two".to_string();
     let started = Instant::now();
 
@@ -47,11 +47,11 @@ async fn different_groups_reserve_independent_schedules() {
     let first_spec = spec(&first_group, 0.5);
     let second_spec = spec(&second_group, 0.5);
     let first = limiter.before_download(
-        Request::follow("https://example.com/one").unwrap(),
+        Request::new("https://example.com/one").unwrap(),
         &first_spec,
     );
     let second = limiter.before_download(
-        Request::follow("https://example.com/two").unwrap(),
+        Request::new("https://example.com/two").unwrap(),
         &second_spec,
     );
 
@@ -74,7 +74,7 @@ async fn active_qps_conflict_does_not_change_the_schedule() {
     };
     let group = server::namespace("rate-limit-conflict");
     let limiter = Redis::new(server.url()).unwrap();
-    let request = || Request::follow("https://example.com/data").unwrap();
+    let request = || Request::new("https://example.com/data").unwrap();
 
     limiter
         .before_download(request(), &spec(&group, 2.0))
@@ -114,7 +114,7 @@ async fn group_state_uses_a_bounded_idle_expiration() {
 
     limiter
         .before_download(
-            Request::follow("https://example.com/data").unwrap(),
+            Request::new("https://example.com/data").unwrap(),
             &spec(&group, 10.0),
         )
         .await
@@ -151,7 +151,7 @@ async fn corrupt_group_state_is_rejected_without_mutation() {
 
     let error = limiter
         .before_download(
-            Request::follow("https://example.com/data").unwrap(),
+            Request::new("https://example.com/data").unwrap(),
             &spec(&group, 1.0),
         )
         .await

@@ -254,8 +254,8 @@ mod tests {
     #[tokio::test]
     async fn transient_retry_keeps_the_first_claim_start_for_the_batch() {
         let requests = vec![
-            net::Request::follow("https://example.com/one").unwrap(),
-            net::Request::follow("https://example.com/two").unwrap(),
+            net::Request::new("https://example.com/one").unwrap(),
+            net::Request::new("https://example.com/two").unwrap(),
         ];
         let expected_ids = requests
             .iter()

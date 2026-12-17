@@ -116,7 +116,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_wrong_owner_before_dedup_observes_the_fingerprint() {
         let registry = middleware::Registry::new();
-        let mut request = net::Request::follow("https://example.com/article").unwrap();
+        let mut request = net::Request::new("https://example.com/article").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request.middlewares.push(
@@ -181,7 +181,7 @@ mod tests {
                 "key": ["$request.url"],
                 "ttl": -1
             }));
-        let mut request = net::Request::follow("https://example.com/article").unwrap();
+        let mut request = net::Request::new("https://example.com/article").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request.middlewares = vec![
@@ -195,7 +195,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, crate::Error::Middleware(_)));
 
-        let mut valid = net::Request::follow("https://example.com/article").unwrap();
+        let mut valid = net::Request::new("https://example.com/article").unwrap();
         valid.task_id = "task-1".to_string();
         valid.trace_id = "trace-1".to_string();
         valid.middlewares = vec![dedup];
@@ -207,7 +207,7 @@ mod tests {
             1
         );
 
-        let mut changed_trace = net::Request::follow("https://example.com/other").unwrap();
+        let mut changed_trace = net::Request::new("https://example.com/other").unwrap();
         changed_trace.task_id = "task-1".to_string();
         changed_trace.trace_id = "trace-1".to_string();
         changed_trace.middlewares = vec![
@@ -242,7 +242,7 @@ mod tests {
                 "key": ["$request.url"],
                 "ttl": -1
             }));
-        let mut request = net::Request::follow("https://example.com/article").unwrap();
+        let mut request = net::Request::new("https://example.com/article").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request.middlewares = vec![
@@ -258,7 +258,7 @@ mod tests {
         assert!(matches!(error, crate::Error::Middleware(_)));
         assert!(error.to_string().contains("Request id"));
 
-        let mut valid = net::Request::follow("https://example.com/article").unwrap();
+        let mut valid = net::Request::new("https://example.com/article").unwrap();
         valid.task_id = "task-1".to_string();
         valid.trace_id = "trace-1".to_string();
         valid.middlewares = vec![dedup];

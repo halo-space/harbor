@@ -166,7 +166,9 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn follow(url: impl Into<String>) -> Result<Self, Error> {
+    /// Creates an independent Request from an absolute HTTP or HTTPS URL.
+    /// Use [`Response::follow`](crate::net::Response::follow) to follow a link from a page.
+    pub fn new(url: impl Into<String>) -> Result<Self, Error> {
         let url = url.into();
         let parsed = Url::parse(&url)?;
 
@@ -397,7 +399,7 @@ impl Request {
 
     /// Validates the execution fields required for a newly scheduled Request.
     ///
-    /// [`Request::follow`] creates an unbound Request. The Engine must attach its task and Trace
+    /// [`Request::new`] creates an unbound Request. The Engine must attach its task and Trace
     /// identities before this scheduling boundary is validated.
     pub fn validate_initial(&self) -> Result<(), String> {
         super::check_node(self.node_key())?;
@@ -558,20 +560,20 @@ mod tests {
     }
 
     #[test]
-    fn follow_requires_absolute_url() {
-        let error = Request::follow("/detail").unwrap_err();
+    fn new_requires_absolute_url() {
+        let error = Request::new("/detail").unwrap_err();
         assert!(matches!(error, Error::UrlParse(_)));
     }
 
     #[test]
-    fn follow_rejects_url_credentials() {
-        let error = Request::follow("https://user:password@example.com/private").unwrap_err();
+    fn new_rejects_url_credentials() {
+        let error = Request::new("https://user:password@example.com/private").unwrap_err();
         assert!(matches!(error, Error::UrlCredentials));
     }
 
     #[test]
-    fn follow_defaults_to_index_node() {
-        let request = Request::follow("https://example.com").unwrap();
+    fn new_defaults_to_index_node() {
+        let request = Request::new("https://example.com").unwrap();
 
         assert_eq!(request.node_key(), "index");
         assert!(request.task_id.is_empty());
@@ -583,8 +585,8 @@ mod tests {
     }
 
     #[test]
-    fn initial_validation_rejects_an_unbound_follow_request() {
-        let request = Request::follow("https://example.com").unwrap();
+    fn initial_validation_rejects_an_unbound_request() {
+        let request = Request::new("https://example.com").unwrap();
 
         assert_eq!(
             request.validate_initial(),
@@ -594,7 +596,7 @@ mod tests {
 
     #[test]
     fn body_limit_builder_sets_the_request_limit() {
-        let request = Request::follow("https://example.com")
+        let request = Request::new("https://example.com")
             .unwrap()
             .with_max_body_bytes(1_024);
 
@@ -603,7 +605,7 @@ mod tests {
 
     #[test]
     fn stage_retries_and_requeues_are_independent() {
-        let request = Request::follow("https://example.com")
+        let request = Request::new("https://example.com")
             .unwrap()
             .with_timeout(10_000)
             .with_retry(3, [1_000, 3_000])
@@ -618,7 +620,7 @@ mod tests {
 
     #[test]
     fn middleware_helpers_write_specs() {
-        let request = Request::follow("https://example.com")
+        let request = Request::new("https://example.com")
             .unwrap()
             .with_retry(2, [10, 20])
             .with_rate_limit("example", 2.0)
@@ -642,7 +644,7 @@ mod tests {
 
     #[test]
     fn initial_validation_accepts_the_complete_boundary() {
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request.requeue_limit = crate::net::request::MAX_REQUEUES;
@@ -755,7 +757,7 @@ mod tests {
         ];
 
         for (name, mutate, expected) in cases {
-            let mut request = Request::follow("https://example.com").unwrap();
+            let mut request = Request::new("https://example.com").unwrap();
             request.task_id = "task-1".to_string();
             request.trace_id = "trace-1".to_string();
             mutate(&mut request);
@@ -770,7 +772,7 @@ mod tests {
 
     #[test]
     fn cookie_header_must_use_the_cookie_api() {
-        let error = Request::follow("https://example.com")
+        let error = Request::new("https://example.com")
             .unwrap()
             .with_header("COOKIE", "sid=one")
             .unwrap_err();
@@ -780,7 +782,7 @@ mod tests {
 
     #[test]
     fn node_is_a_single_stable_key() {
-        let code = Request::follow("https://example.com")
+        let code = Request::new("https://example.com")
             .unwrap()
             .with_node("detail");
         assert_eq!(code.node_key(), "detail");
@@ -792,7 +794,7 @@ mod tests {
 
     #[test]
     fn debug_redacts_request_content_and_url_credentials() {
-        let mut request = Request::follow("https://example.com/private?api_key=url-secret")
+        let mut request = Request::new("https://example.com/private?api_key=url-secret")
             .unwrap()
             .with_header("authorization", "header-secret")
             .unwrap()
@@ -841,7 +843,7 @@ mod tests {
 
     #[test]
     fn allowed_domains_normalize_idn_and_ipv6_hosts() {
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         request.set_allowed_domains(vec![
             "\u{4f8b}\u{5b50}.\u{6d4b}\u{8bd5}".to_string(),
             "::1".to_string(),

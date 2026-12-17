@@ -295,7 +295,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_browser_scroll_configuration() {
-        let request = net::Request::follow("https://example.com")
+        let request = net::Request::new("https://example.com")
             .unwrap()
             .with_scroll(net::Scroll::default());
         let error = Http::new().fetch(request).await.unwrap_err();
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn request_headers_preserve_repeated_values() {
-        let mut request = net::Request::follow("https://example.com").unwrap();
+        let mut request = net::Request::new("https://example.com").unwrap();
         request.headers.try_append("x-value", "one").unwrap();
         request.headers.try_append("X-Value", "two").unwrap();
         let url = url::Url::parse(&request.url).unwrap();
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn request_headers_accept_cookies_only_from_the_cookie_store() {
-        let mut request = net::Request::follow("https://example.com").unwrap();
+        let mut request = net::Request::new("https://example.com").unwrap();
         request.headers.try_set("cookie", "raw=stale").unwrap();
         let url = url::Url::parse(&request.url).unwrap();
 
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn request_headers_strip_entity_headers_only_after_a_body_is_discarded() {
-        let mut request = net::Request::follow("https://example.com").unwrap();
+        let mut request = net::Request::new("https://example.com").unwrap();
         request.headers.try_set("content-length", "4").unwrap();
         request
             .headers
@@ -410,7 +410,7 @@ mod tests {
     }
 
     fn through_proxy(target: &str, proxy: &str) -> net::Request {
-        let mut request = net::Request::follow(target).unwrap();
+        let mut request = net::Request::new(target).unwrap();
         request.proxy = Some(net::ProxyConfig {
             url: proxy.to_string(),
         });
@@ -432,7 +432,7 @@ mod tests {
         });
 
         let request_url = url::Url::parse(&base_url).unwrap();
-        let mut request = net::Request::follow(base_url).unwrap();
+        let mut request = net::Request::new(base_url).unwrap();
         request.headers.try_set("cookie", "manual=old").unwrap();
         request.cookies.insert(&request_url, "sid", "1").unwrap();
 
@@ -463,7 +463,7 @@ mod tests {
         });
 
         let response = Http::new()
-            .fetch(net::Request::follow(base_url).unwrap())
+            .fetch(net::Request::new(base_url).unwrap())
             .await
             .unwrap();
         server.join().unwrap();
@@ -504,7 +504,7 @@ mod tests {
         });
 
         let response = Http::new()
-            .fetch(net::Request::follow(format!("{base_url}/start")).unwrap())
+            .fetch(net::Request::new(format!("{base_url}/start")).unwrap())
             .await
             .unwrap();
         server.join().unwrap();
@@ -528,7 +528,7 @@ mod tests {
         });
 
         let response = Http::new()
-            .fetch(net::Request::follow(format!("{base_url}/cached")).unwrap())
+            .fetch(net::Request::new(format!("{base_url}/cached")).unwrap())
             .await
             .unwrap();
         server.join().unwrap();
@@ -549,7 +549,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .unwrap();
         });
-        let request = net::Request::follow(base_url)
+        let request = net::Request::new(base_url)
             .unwrap()
             .with_header("content-type", "text/plain; charset=utf-8")
             .unwrap()
@@ -585,7 +585,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .unwrap();
         });
-        let request = net::Request::follow(format!("{base_url}/start"))
+        let request = net::Request::new(format!("{base_url}/start"))
             .unwrap()
             .with_method(net::Method::Post)
             .with_header("content-type", "text/plain")
@@ -635,7 +635,7 @@ mod tests {
         });
 
         let response = Http::new()
-            .fetch(net::Request::follow(format!("{base_url}/start")).unwrap())
+            .fetch(net::Request::new(format!("{base_url}/start")).unwrap())
             .await
             .unwrap();
         server.join().unwrap();
@@ -668,7 +668,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        let mut request = net::Request::follow(source_url).unwrap();
+        let mut request = net::Request::new(source_url).unwrap();
         request.set_allowed_domains(vec!["127.0.0.1".to_string()]);
 
         let error = Http::new().fetch(request).await.unwrap_err();
@@ -696,7 +696,7 @@ mod tests {
         });
 
         let error = Http::new()
-            .fetch(net::Request::follow(base_url).unwrap())
+            .fetch(net::Request::new(base_url).unwrap())
             .await
             .unwrap_err();
         server.join().unwrap();
@@ -734,7 +734,7 @@ mod tests {
                 .unwrap();
         });
         let request_url = url::Url::parse(&source_url).unwrap();
-        let mut request = net::Request::follow(source_url).unwrap();
+        let mut request = net::Request::new(source_url).unwrap();
         request.headers.try_set("x-secret", "hidden").unwrap();
         request.cookies.insert(&request_url, "sid", "1").unwrap();
         request.set_allowed_domains(vec!["127.0.0.1".to_string(), "localhost".to_string()]);
@@ -753,7 +753,7 @@ mod tests {
         let (listener, base_url) = listener();
         // Let TCP connect, but never send a response or block the runtime joining a server thread.
         listener.set_nonblocking(true).unwrap();
-        let request = net::Request::follow(base_url).unwrap().with_timeout(500);
+        let request = net::Request::new(base_url).unwrap().with_timeout(500);
 
         let error = tokio::time::timeout(Duration::from_secs(5), Http::new().fetch(request))
             .await
@@ -775,7 +775,7 @@ mod tests {
         });
 
         let error = Http::new()
-            .fetch(net::Request::follow(base_url).unwrap())
+            .fetch(net::Request::new(base_url).unwrap())
             .await
             .unwrap_err();
         server.join().unwrap();

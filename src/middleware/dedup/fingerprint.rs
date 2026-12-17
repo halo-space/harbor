@@ -10,6 +10,26 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
+    fn new(
+        task_id: &str,
+        node: &str,
+        kind: &str,
+        config: &Config,
+        mut values: Vec<serde_json::Value>,
+    ) -> Result<Self, crate::middleware::Error> {
+        for value in &mut values {
+            canonicalize(value);
+        }
+        // The task/node bucket is shared; isolate each rule within it, across traces.
+        let bytes = serde_json::to_vec(&(kind, config.key(), config.paths(), values))
+            .map_err(|error| invalid(format!("fingerprint cannot be serialized: {error}")))?;
+        Ok(Self {
+            task_id: task_id.to_owned(),
+            node: node.to_owned(),
+            value: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
     pub fn task_id(&self) -> &str {
         &self.task_id
     }
@@ -33,29 +53,24 @@ pub(super) fn build(
     if request.node_key().is_empty() {
         return Err(invalid("request node must not be empty"));
     }
-    let mut values = config
+    let values = config
         .paths()
         .iter()
         .map(|path| value(config, request, path))
         .collect::<Result<Vec<_>, _>>()?;
-    for value in &mut values {
-        canonicalize(value);
-    }
-    let bytes = serde_json::to_vec(&values)
-        .map_err(|error| invalid(format!("fingerprint cannot be serialized: {error}")))?;
-    let mut hash = Sha256::new();
-    hash.update(bytes);
-    Ok(Fingerprint {
-        task_id: request.task_id.clone(),
-        node: request.node_key().to_string(),
-        value: format!("{:x}", hash.finalize()),
-    })
+    Fingerprint::new(
+        &request.task_id,
+        request.node_key(),
+        "request",
+        config,
+        values,
+    )
 }
 
 pub(super) fn build_item(
     config: &Config,
     item: &dyn crate::item::Item,
-) -> Result<Fingerprint, crate::middleware::Error> {
+) -> Result<Option<Fingerprint>, crate::middleware::Error> {
     let task_id = item.state().task_id();
     let node = item.state().node();
     if task_id.is_empty() || node.is_empty() {
@@ -64,31 +79,23 @@ pub(super) fn build_item(
     let values = item
         .values()
         .map_err(|error| invalid(format!("Item values cannot be fingerprinted: {error}")))?;
-    let mut values = config
-        .paths()
-        .iter()
-        .map(|path| {
-            let name = path
-                .strip_prefix("$item.")
-                .expect("Config validates every Item fingerprint path");
-            values
-                .get(name)
-                .cloned()
-                .ok_or_else(|| invalid(format!("fingerprint path has no value: {path}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for value in &mut values {
-        canonicalize(value);
+    let mut selected = Vec::with_capacity(config.paths().len());
+    for name in config.item_fields() {
+        let value = values.get(name);
+        // A missing row value is for the schema to validate, not a shared dedup key.
+        if item.state().schema().is_some() && value.is_none_or(serde_json::Value::is_null) {
+            return Ok(None);
+        }
+        selected.push(
+            value
+                .ok_or_else(|| invalid(format!("fingerprint path has no value: $item.{name}")))?
+                .clone(),
+        );
     }
-    let bytes = serde_json::to_vec(&values)
-        .map_err(|error| invalid(format!("fingerprint cannot be serialized: {error}")))?;
-    let mut hash = Sha256::new();
-    hash.update(bytes);
-    Ok(Fingerprint {
-        task_id: task_id.to_string(),
-        node: node.to_string(),
-        value: format!("{:x}", hash.finalize()),
-    })
+    if selected.is_empty() {
+        return Err(invalid("item Dedup requires $item paths"));
+    }
+    Fingerprint::new(task_id, node, "item", config, selected).map(Some)
 }
 
 fn value(
@@ -170,16 +177,15 @@ mod tests {
     }
 
     fn request() -> crate::net::Request {
-        let mut request =
-            crate::net::Request::follow("https://EXAMPLE.com/article?b=2&a=1#section")
-                .unwrap()
-                .with_node("detail");
+        let mut request = crate::net::Request::new("https://EXAMPLE.com/article?b=2&a=1#section")
+            .unwrap()
+            .with_node("detail");
         request.task_id = "task-1".to_string();
         request
     }
 
     #[test]
-    fn normalizes_urls_and_excludes_trace_or_middleware_identity() {
+    fn normalizes_urls_and_excludes_trace_id() {
         let mut first = request();
         first.trace_id = "trace-a".to_string();
         let mut second = request();
@@ -222,6 +228,17 @@ mod tests {
         assert_ne!(
             disabled.fingerprint(&noisy).unwrap(),
             disabled.fingerprint(&normalized).unwrap()
+        );
+    }
+
+    #[test]
+    fn equal_values_do_not_hide_different_paths_or_path_order() {
+        let request = request().with_vals("a", "same").with_vals("b", "same");
+        let fingerprint = |paths: &[&str]| config(paths).fingerprint(&request).unwrap().unwrap();
+        assert_ne!(fingerprint(&["$vals.a"]), fingerprint(&["$vals.b"]));
+        assert_ne!(
+            fingerprint(&["$vals.a", "$vals.b"]),
+            fingerprint(&["$vals.b", "$vals.a"]),
         );
     }
 

@@ -41,17 +41,12 @@ impl Context {
             version: request.version,
             worker_id: request.leased_by.clone(),
             node: request.node_key().to_string(),
-            attachment: request.snapshot().and_then(|snapshot| {
-                snapshot
-                    .dsl
+            attachment: request.snapshot().and_then(|snapshot| match &snapshot.dsl {
+                Some(dsl) => dsl.spider.attachment.clone(),
+                None => snapshot
+                    .attachment
                     .as_ref()
-                    .and_then(|dsl| dsl.spider.attachment.clone())
-                    .or_else(|| {
-                        snapshot
-                            .attachment
-                            .as_ref()
-                            .and_then(|value| serde_json::from_value(value.clone()).ok())
-                    })
+                    .and_then(|value| serde_json::from_value(value.clone()).ok()),
             }),
             stats: Some(stats),
             occurrences: Default::default(),

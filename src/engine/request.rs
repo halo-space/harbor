@@ -305,7 +305,7 @@ mod tests {
             _spec: &middleware::Spec,
         ) -> Result<middleware::Next<net::Request>, middleware::Error> {
             let node = request.node_key().to_string();
-            let mut replacement = net::Request::follow(request.url.clone())
+            let mut replacement = net::Request::new(request.url.clone())
                 .unwrap()
                 .with_id(request.id)
                 .with_node(node);
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn allowed_domains_are_ascii_case_insensitive() {
-        let request = net::Request::follow("https://News.Example.com/article").unwrap();
+        let request = net::Request::new("https://News.Example.com/article").unwrap();
         let mut request = request;
         request.set_allowed_domains(vec!["Example.COM".to_string()]);
 
@@ -398,7 +398,7 @@ mod tests {
     }
 
     fn claimed(url: &str) -> net::Request {
-        let mut request = net::Request::follow(url).unwrap();
+        let mut request = net::Request::new(url).unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request.set_snapshot(Arc::new(crate::trace::Snapshot::code("task-1")));
@@ -505,7 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_trace_snapshot_is_rejected_before_download() {
-        let request = net::Request::follow("https://example.com").unwrap();
+        let request = net::Request::new("https://example.com").unwrap();
         let download = Arc::new(ResponseDownload {
             calls: AtomicUsize::new(0),
         });

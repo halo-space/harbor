@@ -29,7 +29,7 @@ pub trait Spider: Send + Sync {
 
             for url in self.start_urls().await {
                 let request =
-                    net::Request::follow(url).map_err(|error| Error::message(error.to_string()))?;
+                    net::Request::new(url).map_err(|error| Error::message(error.to_string()))?;
                 requests.push(request);
             }
 
@@ -42,7 +42,7 @@ pub trait Spider: Send + Sync {
     }
 
     fn item(&self, item: Self::Item) -> impl Future<Output = Result<(), Error>> + Send {
-        async move { self.tx().item(vec![item]).await }
+        crate::item::function::submit(self.tx(), item)
     }
 
     #[doc(hidden)]

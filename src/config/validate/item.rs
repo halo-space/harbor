@@ -14,6 +14,21 @@ pub(super) fn check(
         .schema_fields()
         .map_err(|error| config::Error::Message(error.to_string()))?;
     for (node_name, node) in &graph.nodes {
+        for spec in &node.middlewares {
+            if spec.name != "dedup" || spec.skip || spec.hook.as_deref() != Some("before_item") {
+                continue;
+            }
+            let dedup = crate::middleware::dedup::Config::from_spec(spec)
+                .map_err(|error| config::Error::Message(error.to_string()))?;
+            if let Some(name) = dedup
+                .item_fields()
+                .find(|name| !schema_fields.contains_key(*name))
+            {
+                return Err(config::Error::Message(format!(
+                    "node {node_name} dedup field {name} is missing from item.schema.fields"
+                )));
+            }
+        }
         for (name, field) in &node.fields {
             if field.download && field.kind == item::config::Kind::Text {
                 return Err(config::Error::Message(format!(

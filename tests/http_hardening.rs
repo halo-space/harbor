@@ -21,7 +21,7 @@ impl RetrySpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let mut request = Request::follow(&self.url)
+        let mut request = Request::new(&self.url)
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
             .with_retry(1, [0]);
         request.timeout = Some(80);
@@ -64,7 +64,7 @@ fn worker_body_limit_must_be_positive() {
 async fn request_cannot_raise_the_worker_body_limit() {
     let (listener, url) = listener();
     listener.set_nonblocking(true).unwrap();
-    let request = Request::follow(url).unwrap().with_max_body_bytes(9);
+    let request = Request::new(url).unwrap().with_max_body_bytes(9);
     let http = downloader::http::Http::new()
         .with_max_body_bytes(8)
         .unwrap();
@@ -90,7 +90,7 @@ async fn request_can_lower_the_worker_body_limit() {
             )
             .unwrap();
     });
-    let request = Request::follow(url).unwrap().with_max_body_bytes(8);
+    let request = Request::new(url).unwrap().with_max_body_bytes(8);
     let http = downloader::http::Http::new()
         .with_max_body_bytes(16)
         .unwrap();
@@ -118,7 +118,7 @@ async fn response_preserves_repeated_and_opaque_header_values() {
     });
 
     let response = downloader::http::Http::new()
-        .fetch(Request::follow(url).unwrap())
+        .fetch(Request::new(url).unwrap())
         .await
         .unwrap();
     server.join().unwrap();
@@ -143,8 +143,7 @@ async fn reqwest_errors_do_not_expose_url_credentials_or_query_values() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let mut request =
-        Request::follow(format!("http://{address}/private?api_key=url-secret")).unwrap();
+    let mut request = Request::new(format!("http://{address}/private?api_key=url-secret")).unwrap();
     request.url =
         format!("http://request-user:request-password@{address}/private?api_key=url-secret");
 
@@ -174,7 +173,7 @@ async fn omitted_request_limit_uses_the_worker_body_limit() {
             )
             .unwrap();
     });
-    let request = Request::follow(url).unwrap();
+    let request = Request::new(url).unwrap();
     let http = downloader::http::Http::new()
         .with_max_body_bytes(8)
         .unwrap();
@@ -206,7 +205,7 @@ async fn redirects_and_body_streaming_share_one_timeout_budget() {
         thread::sleep(Duration::from_millis(150));
         let _ = second.write_all(b"ok");
     });
-    let mut request = Request::follow(format!("{base_url}/start")).unwrap();
+    let mut request = Request::new(format!("{base_url}/start")).unwrap();
     request.timeout = Some(240);
 
     let error = downloader::http::Http::new()
@@ -233,7 +232,7 @@ async fn each_fetch_receives_a_fresh_timeout_budget() {
         let _ = second
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
     });
-    let mut request = Request::follow(url).unwrap();
+    let mut request = Request::new(url).unwrap();
     request.timeout = Some(80);
     let http = downloader::http::Http::new();
 

@@ -71,7 +71,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_non_get_browser_requests_before_starting_a_session() {
-        let request = net::Request::follow("https://example.com")
+        let request = net::Request::new("https://example.com")
             .unwrap()
             .with_mode(Mode::Browser)
             .with_method(net::Method::Post);

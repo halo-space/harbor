@@ -247,7 +247,7 @@ mod tests {
     use super::*;
 
     fn request(url: &str) -> net::Request {
-        let mut request = net::Request::follow(url).unwrap();
+        let mut request = net::Request::new(url).unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         request
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn empty_collections_still_reject_unrelated_fields() {
-        let request = net::Request::follow("https://example.com").unwrap();
+        let request = net::Request::new("https://example.com").unwrap();
         let with_item =
             Payload::new().items(vec![Box::new(crate::item::Map::new(Default::default()))]);
         assert_eq!(

@@ -229,7 +229,7 @@ async fn rejects_requests_and_completion_fields_without_writing() {
     let mut with_request = payload(vec![item("item-1", 1)]);
     with_request
         .requests
-        .push(crate::net::Request::follow("https://example.com").unwrap());
+        .push(crate::net::Request::new("https://example.com").unwrap());
     let error = store.submit(&with_request).await.unwrap_err();
     assert!(error.to_string().contains("unrelated fields"));
 

@@ -18,7 +18,7 @@ const FIXTURE_TASK: &str = "fixture-task";
 const FIXTURE_TRACE: &str = "fixture-trace";
 
 fn bound_request(url: impl Into<String>) -> net::Request {
-    let mut request = net::Request::follow(url).unwrap();
+    let mut request = net::Request::new(url).unwrap();
     request.task_id = FIXTURE_TASK.to_string();
     request.trace_id = FIXTURE_TRACE.to_string();
     request
@@ -151,7 +151,7 @@ impl AiCodeSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com/article")
+        let request = net::Request::new("https://example.com/article")
             .map_err(halo::harbor::Error::Net)?
             .with_middleware(
                 Spec::new("retry")
@@ -685,6 +685,13 @@ impl downloader::Download for RulesDownload {
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         let body = if request.url.ends_with("/list") {
             r#"<a class="detail" href="/detail/1">One</a><a class="detail" href="/detail/2">Two</a>"#
+        } else if request.url.ends_with("/sparse") {
+            r#"<h1>Books</h1>
+               <a class="detail" href="/detail/1">One</a>
+               <a class="detail" href="">Blank</a>
+               <a class="detail">Missing</a>
+               <a class="detail" href="  ">Whitespace</a>
+               <a class="detail" href="/detail/2" data-code=" B "></a>"#
         } else if request.url.ends_with("/detail/1") {
             "<h1> First Book </h1>"
         } else {
@@ -814,7 +821,7 @@ async fn rules_mode_expands_list_requests_and_submits_items() {
         r#"
 spider:
   name: rules-books
-  start: [{node: list, url: https://example.com/list, method: GET}]
+  start: [{node: list, url: https://example.com/sparse, method: GET}]
 
 graph:
   nodes:
@@ -824,7 +831,18 @@ graph:
             required: true
             extractors:
               - {kind: css, expr: "a.detail::attr(href)"}
+          titles:
+            extractors:
+              - {kind: css, expr: "a.detail::text"}
+          codes:
+            extractors: [{kind: css, expr: "a.detail::attr(data-code)"}]
+          category:
+            extractors: [{kind: css, expr: "h1::text"}]
       binds:
+        codes:
+          kind: pipeline
+          from: $fields.codes
+          transforms: [{kind: trim}]
         urls:
           kind: pipeline
           from: $fields.links
@@ -851,6 +869,10 @@ graph:
       request:
         node: detail
         url: {from: $binds.urls}
+        vals:
+          label: {from: $fields.titles}
+          code: {from: $binds.codes}
+          category: {from: $fields.category}
         method: GET
     - from: detail
       kind: item
@@ -874,7 +896,10 @@ item:
 "#,
     )
     .unwrap();
+    let pushed = Arc::new(Mutex::new(Vec::new()));
+    let scheduler = RecordingScheduler::new(pushed.clone(), Default::default());
     let mut engine = engine::Engine::new()
+        .with_scheduler(scheduler)
         .with_rules(config)
         .with_spider(RulesSpider::new())
         .with_downloader(RulesDownload)
@@ -882,8 +907,258 @@ item:
 
     engine.idle().await.unwrap();
 
-    assert_eq!(engine.scheduler().done_len(), 3);
-    assert_eq!(engine.scheduler().failed_len(), 0);
+    assert_eq!(engine.scheduler().inner.done_len(), 3);
+    assert_eq!(engine.scheduler().inner.failed_len(), 0);
+    let batches = pushed.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    let requests = &batches[0].1;
+    let expected = [(1, "/detail/1", "One", ""), (5, "/detail/2", "", "B")];
+    assert_eq!(requests.len(), expected.len());
+    for (request, (idx, path, label, code)) in requests.iter().zip(expected) {
+        assert_eq!(request.url, format!("https://example.com{path}"));
+        assert_eq!(request.vals["idx"], idx);
+        assert_eq!(request.vals["label"], label);
+        assert_eq!(request.vals["code"], code);
+        assert_eq!(request.vals["category"], "Books");
+    }
+}
+
+#[tokio::test]
+async fn rules_each_submits_one_filtered_batch_and_retries_it_unchanged() {
+    assert_filtered_batch(RulesSpider::new()).await;
+    assert_filtered_batch(TypedRulesSpider::new(Default::default())).await;
+}
+
+async fn assert_filtered_batch<P: halo::harbor::Spider + 'static>(
+    spider: impl FnOnce(halo::harbor::Tx) -> P + Send + 'static,
+) {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: batch
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        title:
+          extractors: [{kind: css, expr: "h1.missing"}]
+          default: Page title
+        rows:
+          extractors: [{kind: css, expr: "a.missing"}]
+          default: [{text: One}, {text: One}, {text: x}, {text: ""}, {text: null}, {}, {text: Two}]
+      middlewares:
+        - {hook: before_item, name: dedup, args: {key: ["$item.title"]}}
+        - {hook: error_item, name: retry, args: {count: 1, backoff: [0]}}
+  edges:
+    - from: list
+      kind: item
+      each: $fields.rows
+      vals:
+        title: {from: $item.text}
+item:
+  schema:
+    fields:
+      title: {type: string, rules: [required, {min: 2}]}
+"#,
+    )
+    .unwrap();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = engine::Engine::new()
+        .with_rules(config)
+        .with_spider(spider)
+        .with_downloader(RulesDownload)
+        .with_store(RetryOnceStore::new(attempts.clone()))
+        .build();
+    engine.idle().await.unwrap();
+
+    let scheduler = engine.scheduler();
+    assert_eq!(scheduler.done_len(), 1, "{:?}", scheduler.errors());
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    let counter = &stats["items"];
+    assert_eq!(counter.total, 7);
+    assert_eq!(counter.dedup, 1);
+    assert_eq!(counter.validate, 4);
+    assert_eq!(counter.done, 2);
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
+    let items = &attempts[0].items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].data["title"], "One");
+    assert_eq!(items[1].data["title"], "Two");
+    assert_ne!(items[0].id, items[1].id);
+}
+
+#[tokio::test]
+async fn rules_filters_an_invalid_page_only_when_item_validation_is_active() {
+    let mut config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: missing-titles
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        rows: {default: [{}, {text: null}]}
+  edges:
+    - from: list
+      kind: item
+      each: $fields.rows
+      vals:
+        title: {from: $item.text}
+item:
+  schema:
+    fields:
+      title: {type: string, rules: [required]}
+"#,
+    )
+    .unwrap();
+    let skip = Spec {
+        skip: true,
+        ..Spec::new("validate").hook("before_item")
+    };
+    let named = Spec::new("validate").hook("before_item").key("titles");
+    for (specs, active) in [
+        (vec![], true),
+        (vec![skip.clone()], false),
+        (vec![skip, named], true),
+    ] {
+        config.graph.nodes.get_mut("list").unwrap().middlewares = specs;
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = engine::Engine::new()
+            .with_rules(config.clone())
+            .with_spider(TypedRulesSpider::new(Default::default()))
+            .with_downloader(RulesDownload)
+            .with_store(RecordingStore::new(stored.clone()))
+            .build();
+        engine.idle().await.unwrap();
+        let scheduler = engine.scheduler();
+        let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+        assert!(stored.lock().unwrap().is_empty());
+        if active {
+            assert_eq!(scheduler.done_len(), 1, "{:?}", scheduler.errors());
+            assert_eq!(stats["items"].total, 2);
+            assert_eq!(stats["items"].validate, 2);
+            assert_eq!(stats["items"].done, 0);
+        } else {
+            assert_eq!(scheduler.failed_len(), 1);
+            assert!(
+                scheduler
+                    .errors()
+                    .join("\n")
+                    .contains("missing field `title`")
+            );
+            assert!(!stats.contains_key("items"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rules_reports_incompatible_rust_item_when_schema_accepts_the_row() {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: incompatible
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list: {}
+  edges:
+    - from: list
+      kind: item
+      vals:
+        headline: {value: "Allowed by the schema"}
+item:
+  schema:
+    fields:
+      headline: {type: string, rules: [required]}
+"#,
+    )
+    .unwrap();
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = engine::Engine::new()
+        .with_rules(config)
+        .with_spider(TypedRulesSpider::new(Default::default()))
+        .with_downloader(RulesDownload)
+        .with_store(RecordingStore::new(stored.clone()))
+        .build();
+    engine.idle().await.unwrap();
+
+    let scheduler = engine.scheduler();
+    assert_eq!(scheduler.failed_len(), 1);
+    let errors = scheduler.errors().join("\n");
+    assert!(errors.contains("unknown field `headline`"), "{errors}");
+    assert!(stored.lock().unwrap().is_empty());
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert!(!stats.contains_key("items"));
+}
+
+#[macros::harbor]
+struct RowSpider;
+
+#[macros::harbor(item = RulesItem)]
+impl RowSpider {
+    fn name(&self) -> &str {
+        "rows"
+    }
+
+    async fn item(&self, item: RulesItem) -> Result<(), halo::harbor::Error> {
+        self.tx.item(vec![item]).await
+    }
+
+    #[item]
+    async fn save(&self, item: RulesItem) -> Result<(), halo::harbor::Error> {
+        self.tx.item(vec![item]).await
+    }
+}
+
+#[tokio::test]
+async fn rules_each_keeps_user_item_handlers_per_row() {
+    let mut config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: rows
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        rows:
+          extractors: [{kind: css, expr: "a.missing"}]
+          default: [{text: One}, {}, {text: Two}]
+  edges:
+    - from: list
+      kind: item
+      each: $fields.rows
+      vals:
+        title: {from: $item.text}
+item:
+  schema:
+    fields:
+      title: {type: string, rules: [required]}
+"#,
+    )
+    .unwrap();
+
+    for handler in [None, Some("save".to_string())] {
+        config.graph.edges[0].function = handler;
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = engine::Engine::new()
+            .with_rules(config.clone())
+            .with_spider(RowSpider::new())
+            .with_downloader(RulesDownload)
+            .with_store(RecordingStore::new(stored.clone()))
+            .build();
+        engine.idle().await.unwrap();
+        assert_eq!(engine.scheduler().done_len(), 1);
+        assert_eq!(stored.lock().unwrap().len(), 2);
+        let scheduler = engine.scheduler();
+        let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+        assert_eq!(stats["items"].validate, 1);
+        assert_eq!(stats["items"].total, 3);
+    }
 }
 
 #[tokio::test]
@@ -1190,21 +1465,40 @@ impl downloader::Download for AttachmentPageDownload {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AttachmentFailure {
+    Error,
+    Timeout,
+    Oversize,
+}
+
 struct FailingAttachmentDownloader {
     attempts: Arc<AtomicUsize>,
+    failure: AttachmentFailure,
 }
 
 #[async_trait]
 impl halo::harbor::item::attachment::AttachmentDownloader for FailingAttachmentDownloader {
     async fn download(
         &self,
-        _item: &mut dyn Item,
+        item: &dyn Item,
         _config: &halo::harbor::item::attachment::Config,
-    ) -> Result<(), halo::harbor::item::Error> {
+    ) -> Result<halo::harbor::item::Values, halo::harbor::item::Error> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        Err(halo::harbor::item::Error::Message(
-            "attachment fixture failure".to_string(),
-        ))
+        let mut values = item.values()?;
+        let image = &mut values["images"][0];
+        assert_eq!(image["src"], "../cover.JPG#preview");
+        assert_eq!(image["url"], "https://example.com/cover.JPG");
+        assert_eq!(image["size"], 0);
+        image["url"] = Value::from("file:///oversize");
+        image["size"] = Value::from(5);
+        match self.failure {
+            AttachmentFailure::Error => Err(halo::harbor::item::Error::Message(
+                "attachment fixture failure".to_string(),
+            )),
+            AttachmentFailure::Timeout => std::future::pending().await,
+            AttachmentFailure::Oversize => Ok(values),
+        }
     }
 }
 
@@ -1214,16 +1508,17 @@ struct SuccessfulAttachmentDownloader;
 impl halo::harbor::item::attachment::AttachmentDownloader for SuccessfulAttachmentDownloader {
     async fn download(
         &self,
-        item: &mut dyn Item,
+        item: &dyn Item,
         config: &halo::harbor::item::attachment::Config,
-    ) -> Result<(), halo::harbor::item::Error> {
+    ) -> Result<halo::harbor::item::Values, halo::harbor::item::Error> {
         let path = PathBuf::from(&config.store.path).join("attachment.bin");
         tokio::fs::create_dir_all(&config.store.path).await?;
         tokio::fs::write(&path, b"attachment-bytes").await?;
 
         let mut values = item.values()?;
-        for field in item.state().download_fields().iter() {
-            let Some(Value::Array(media)) = values.get_mut(field) else {
+        values.retain(|field, _| item.state().download_fields().contains(field));
+        for value in values.values_mut() {
+            let Value::Array(media) = value else {
                 continue;
             };
             for value in media {
@@ -1237,7 +1532,7 @@ impl halo::harbor::item::attachment::AttachmentDownloader for SuccessfulAttachme
                 object.insert("size".to_string(), Value::from(16));
             }
         }
-        item.replace_values(values)
+        Ok(values)
     }
 }
 
@@ -1379,6 +1674,29 @@ item:
 }
 
 #[tokio::test]
+async fn code_attachment_config_is_saved_in_the_trace() {
+    let config = halo::harbor::item::attachment::Config {
+        enabled: true,
+        max_body_bytes: 10 * 1024 * 1024,
+        ..Default::default()
+    };
+    let expected = serde_json::to_value(&config).unwrap();
+    let mut engine = engine::Engine::new()
+        .with_spider(RulesSpider::new())
+        .with_attachment_config(config)
+        .with_attachment_downloader(SuccessfulAttachmentDownloader)
+        .build();
+    engine.idle().await.unwrap();
+
+    let scheduler = engine.scheduler();
+    let ids = scheduler.trace_ids();
+    assert_eq!(ids.len(), 1);
+    let snapshot = scheduler.trace(&ids[0]).await.unwrap().unwrap();
+    assert!(snapshot.dsl.is_none());
+    assert_eq!(snapshot.attachment, Some(expected));
+}
+
+#[tokio::test]
 async fn rules_attachment_download_runs_before_store_and_preserves_src() {
     let source = "https://example.com/cover.jpg".to_string();
     let root = std::env::temp_dir().join(format!("crawler-attachment-{}", uuid::Uuid::now_v7()));
@@ -1421,6 +1739,16 @@ async fn rules_attachment_download_runs_before_store_and_preserves_src() {
 
 #[tokio::test]
 async fn exhausted_attachment_download_retries_keep_request_successful() {
+    for failure in [
+        AttachmentFailure::Error,
+        AttachmentFailure::Timeout,
+        AttachmentFailure::Oversize,
+    ] {
+        check_attachment_failure(failure).await;
+    }
+}
+
+async fn check_attachment_failure(failure: AttachmentFailure) {
     let root = std::env::temp_dir().join(format!(
         "crawler-attachment-failure-{}",
         uuid::Uuid::now_v7()
@@ -1428,18 +1756,22 @@ async fn exhausted_attachment_download_retries_keep_request_successful() {
     let output_dir = root.join("output");
     let media_dir = root.join("media");
     let attempts = Arc::new(AtomicUsize::new(0));
-    let config = media_download_rules(
+    let mut config = media_download_rules(
         "rules-attachment-failure",
         &media_dir,
         "https://example.com/cover.jpg",
         2,
     );
+    let attachment = config.spider.attachment.as_mut().unwrap();
+    attachment.max_body_bytes = 4;
+    attachment.timeout = 50;
     let mut engine = engine::Engine::new()
         .with_store(halo::harbor::item::Jsonl::with_dir(&output_dir))
         .with_rules(config)
         .with_spider(RulesSpider::new())
         .with_attachment_downloader(FailingAttachmentDownloader {
             attempts: attempts.clone(),
+            failure,
         })
         .with_downloader(MediaDownload)
         .build();
@@ -1449,6 +1781,10 @@ async fn exhausted_attachment_download_retries_keep_request_successful() {
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_eq!(engine.scheduler().done_len(), 1);
     assert_eq!(engine.scheduler().failed_len(), 0);
+    let scheduler = engine.scheduler();
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert_eq!(stats["items"].done, 1);
+    assert_eq!(stats["items"].download, 0);
     let item_dir = output_dir
         .join("data")
         .join("items")
@@ -1458,10 +1794,10 @@ async fn exhausted_attachment_download_retries_keep_request_successful() {
     let path = files.next_entry().await.unwrap().unwrap().path();
     let line = tokio::fs::read_to_string(path).await.unwrap();
     let item: Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(
-        item["data"]["images"][0]["url"],
-        "https://example.com/cover.JPG"
-    );
+    let image = &item["data"]["images"][0];
+    assert_eq!(image["url"], "https://example.com/cover.JPG");
+    assert_eq!(image["src"], "../cover.JPG#preview");
+    assert_eq!(image["size"], 0);
 
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
@@ -1490,6 +1826,7 @@ async fn rules_node_can_skip_item_download_middleware() {
         .with_spider(RulesSpider::new())
         .with_attachment_downloader(FailingAttachmentDownloader {
             attempts: attempts.clone(),
+            failure: AttachmentFailure::Error,
         })
         .with_downloader(MediaDownload)
         .build();
@@ -2657,7 +2994,7 @@ impl TestSpider {
 
     async fn index(&self, response: net::Response) -> Result<(), halo::harbor::Error> {
         if !response.url.contains("/ok") {
-            let next = net::Request::follow("https://example.com/detail")
+            let next = net::Request::new("https://example.com/detail")
                 .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
                 .with_node(Self::detail);
             self.tx.request(vec![next]).await?;
@@ -2716,7 +3053,7 @@ impl MiddlewareSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let mut request = net::Request::follow("https://example.com/middleware")
+        let mut request = net::Request::new("https://example.com/middleware")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         request.middlewares = vec![lifecycle_spec("before_scheduler")];
         request.middlewares.push(lifecycle_spec("before_download"));
@@ -2829,7 +3166,7 @@ impl StartEmitFailSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com/accepted")
+        let request = net::Request::new("https://example.com/accepted")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         self.tx.request(vec![request]).await?;
         Err(halo::harbor::Error::Message(
@@ -2857,7 +3194,7 @@ impl CancelledOutputSpider {
     async fn start(&self) -> Result<(), halo::harbor::Error> {
         let tx = self.tx.clone();
         let task = tokio::spawn(async move {
-            let request = net::Request::follow("https://example.com/cancelled").unwrap();
+            let request = net::Request::new("https://example.com/cancelled").unwrap();
             let _ = tx.request(vec![request]).await;
         });
         *self.task.lock().unwrap() = Some(task);
@@ -2889,7 +3226,7 @@ impl EventSpider {
 
     async fn index(&self, response: net::Response) -> Result<(), halo::harbor::Error> {
         if response.url.ends_with("/emit") || response.url.ends_with("/push-fail") {
-            let emitted = net::Request::follow("https://example.com/emitted")
+            let emitted = net::Request::new("https://example.com/emitted")
                 .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
             self.tx.request(vec![emitted]).await?;
         }
@@ -2923,7 +3260,7 @@ impl LateEventSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com/source")
+        let request = net::Request::new("https://example.com/source")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         self.tx.request(vec![request]).await?;
         Ok(())
@@ -2934,7 +3271,7 @@ impl LateEventSpider {
             let tx = self.tx.clone();
             let _task = tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let emitted = net::Request::follow("https://example.com/emitted").unwrap();
+                let emitted = net::Request::new("https://example.com/emitted").unwrap();
                 tx.request(vec![emitted]).await.unwrap();
                 tx.item(vec![TestItem::new()]).await.unwrap();
             });
@@ -2962,7 +3299,7 @@ impl DetachedItemSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com/source")
+        let request = net::Request::new("https://example.com/source")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         self.tx.request(vec![request]).await
     }
@@ -3011,7 +3348,7 @@ impl StaleClaimSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com/source")
+        let request = net::Request::new("https://example.com/source")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         self.tx.request(vec![request]).await
     }
@@ -3022,7 +3359,7 @@ impl StaleClaimSpider {
             let sync = self.sync.clone();
             tokio::spawn(async move {
                 ClaimSync::acquire(&sync.empty).await;
-                let request = net::Request::follow("https://example.com/emitted").unwrap();
+                let request = net::Request::new("https://example.com/emitted").unwrap();
                 tx.request(vec![request]).await.unwrap();
                 sync.producer_done.add_permits(1);
             });
@@ -3930,7 +4267,7 @@ async fn tx_events_keep_current_request_context_and_inherit_trace_fields() {
         )
         .await
         .unwrap();
-    let mut request = net::Request::follow("https://example.com/emit").unwrap();
+    let mut request = net::Request::new("https://example.com/emit").unwrap();
     request.id = "source-7".to_string();
     request.task_id = "task-7".to_string();
     request.trace_id = "trace-7".to_string();

@@ -17,7 +17,7 @@ const FIXTURE_TASK: &str = "v1-main-path-fixture";
 const FIXTURE_TRACE: &str = "v1-main-path-trace";
 
 fn bound_request(url: impl Into<String>) -> net::Request {
-    let mut request = net::Request::follow(url).unwrap();
+    let mut request = net::Request::new(url).unwrap();
     request.task_id = FIXTURE_TASK.to_string();
     request.trace_id = FIXTURE_TRACE.to_string();
     request
@@ -392,7 +392,7 @@ impl DedupSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com/list")
+        let request = net::Request::new("https://example.com/list")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         self.tx.request(vec![request]).await
     }
@@ -449,7 +449,7 @@ impl ValidateRequestSpider {
     }
 
     async fn index(&self, _response: net::Response) -> Result<(), halo::harbor::Error> {
-        let mut request = net::Request::follow("https://example.com/invalid")
+        let mut request = net::Request::new("https://example.com/invalid")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         request.url = "not-an-absolute-url".to_string();
         self.tx.request(vec![request]).await
@@ -497,7 +497,7 @@ impl RequeueSpider {
     }
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
-        let request = net::Request::follow("https://example.com")
+        let request = net::Request::new("https://example.com")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
             .with_requeue_limit(2);
         self.tx.request(vec![request]).await
@@ -589,7 +589,7 @@ impl LifecycleSpider {
 
     async fn start(&self) -> Result<(), halo::harbor::Error> {
         self.calls.lock().unwrap().push("start");
-        let request = net::Request::follow("https://example.com")
+        let request = net::Request::new("https://example.com")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?;
         self.tx.request(vec![request]).await
     }
@@ -887,7 +887,7 @@ async fn item_retry_removes_failure_snapshot_after_recovery() {
         )
         .await
         .unwrap();
-    let mut request = net::Request::follow("https://example.com").unwrap();
+    let mut request = net::Request::new("https://example.com").unwrap();
     request.task_id = "task".to_string();
     request.trace_id = "trace-item".to_string();
     scheduler
@@ -925,7 +925,7 @@ async fn final_item_failure_keeps_complete_local_snapshot() {
         )
         .await
         .unwrap();
-    let mut request = net::Request::follow("https://example.com").unwrap();
+    let mut request = net::Request::new("https://example.com").unwrap();
     request.id = "request-1".to_string();
     request.task_id = "task".to_string();
     request.trace_id = "trace-item".to_string();
@@ -977,7 +977,7 @@ async fn snapshot_write_failure_preserves_original_submit_error() {
         )
         .await
         .unwrap();
-    let mut request = net::Request::follow("https://example.com").unwrap();
+    let mut request = net::Request::new("https://example.com").unwrap();
     request.task_id = "task".to_string();
     request.trace_id = "trace-item".to_string();
     scheduler

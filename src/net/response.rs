@@ -115,16 +115,19 @@ impl Response {
         self.ai = openai;
     }
 
-    pub fn urljoin(&self, url: &str) -> Result<String, Error> {
+    /// Resolves a link against the final response URL without creating a Request.
+    pub fn url_join(&self, url: &str) -> Result<String, Error> {
         let base = Url::parse(&self.url)?;
         Ok(base.join(url)?.to_string())
     }
 
+    /// Creates a Request for a link, inheriting the task, trace, and response vals.
+    /// Cross-origin links keep only cookies applicable to the target and no source headers.
     pub fn follow(&self, url: &str) -> Result<Request, Error> {
-        let target = self.urljoin(url)?;
+        let target = self.url_join(url)?;
         let target_url = Url::parse(&target)?;
         let same_origin = Url::parse(&self.url)?.origin() == target_url.origin();
-        let mut request = Request::follow(target)?;
+        let mut request = Request::new(target)?;
         request.task_id = self.request.task_id.clone();
         request.trace_id = self.request.trace_id.clone();
         request.vals = self.vals.clone();
@@ -144,7 +147,7 @@ mod tests {
 
     fn html_response(body: &str) -> Response {
         Response {
-            request: Request::follow("https://example.com/list/").unwrap(),
+            request: Request::new("https://example.com/list/").unwrap(),
             url: "https://example.com/list/".to_string(),
             status: StatusCode(200),
             reason: Some("OK".to_string()),
@@ -172,7 +175,7 @@ mod tests {
 
     #[test]
     fn new_copies_request_parse_context() {
-        let mut request = Request::follow("https://example.com/list/").unwrap();
+        let mut request = Request::new("https://example.com/list/").unwrap();
         request
             .vals
             .insert("category".to_string(), Value::from("books"));
@@ -195,7 +198,7 @@ mod tests {
 
     #[test]
     fn follow_completes_relative_url_and_inherits_selected_fields() {
-        let mut source = Request::follow("https://example.com/list/").unwrap();
+        let mut source = Request::new("https://example.com/list/").unwrap();
         source
             .kwargs
             .insert("arg".to_string(), Value::from("keep-out"));
@@ -461,7 +464,7 @@ mod tests {
     #[test]
     fn debug_redacts_response_content_and_url_credentials() {
         let mut response = html_response("response-body-secret");
-        let mut request = Request::follow("https://example.com/private?api_key=request-secret")
+        let mut request = Request::new("https://example.com/private?api_key=request-secret")
             .unwrap()
             .with_header("authorization", "request-header-secret")
             .unwrap()

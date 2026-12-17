@@ -417,7 +417,7 @@ mod tests {
             .await
             .unwrap();
         let mut request =
-            crate::net::Request::follow("https://example.com/private?api_key=url-secret").unwrap();
+            crate::net::Request::new("https://example.com/private?api_key=url-secret").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         scheduler
@@ -458,7 +458,7 @@ mod tests {
     #[tokio::test]
     async fn acknowledgement_error_remains_primary_when_release_cleanup_fails() {
         let scheduler = Arc::new(FailedAcknowledgement::default());
-        let mut request = crate::net::Request::follow("https://example.com").unwrap();
+        let mut request = crate::net::Request::new("https://example.com").unwrap();
         request.id = "request-1".to_string();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
@@ -532,7 +532,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut request = crate::net::Request::follow("https://example.com").unwrap();
+        let mut request = crate::net::Request::new("https://example.com").unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
         let request_id = request.id.clone();

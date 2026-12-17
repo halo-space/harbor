@@ -40,6 +40,7 @@ pub trait Item: erased_serde::Serialize + Any + Send + Sync {
         ))
     }
 
+    /// Replace all values together. On error the original values must remain intact.
     fn replace_values(&mut self, _values: crate::item::Values) -> Result<(), crate::item::Error> {
         Err(crate::item::Error::Message(
             "Item does not support value replacement".to_string(),

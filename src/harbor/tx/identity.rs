@@ -282,7 +282,7 @@ mod tests {
     use super::*;
 
     fn requests() -> Vec<net::Request> {
-        vec![net::Request::follow("https://example.com/detail").unwrap()]
+        vec![net::Request::new("https://example.com/detail").unwrap()]
     }
 
     #[test]
@@ -301,8 +301,8 @@ mod tests {
     #[test]
     fn identical_outputs_in_one_execution_get_distinct_ids() {
         let mut requests = vec![
-            net::Request::follow("https://example.com/detail").unwrap(),
-            net::Request::follow("https://example.com/detail").unwrap(),
+            net::Request::new("https://example.com/detail").unwrap(),
+            net::Request::new("https://example.com/detail").unwrap(),
         ];
         let allocator = Occurrences::default();
         assign(&mut requests, "req-parent", &allocator).unwrap();
@@ -312,10 +312,10 @@ mod tests {
 
     #[test]
     fn map_insertion_order_does_not_change_the_id() {
-        let mut first = net::Request::follow("https://example.com/detail").unwrap();
+        let mut first = net::Request::new("https://example.com/detail").unwrap();
         first.vals.insert("b".to_string(), Value::from(2));
         first.vals.insert("a".to_string(), Value::from(1));
-        let mut second = net::Request::follow("https://example.com/detail").unwrap();
+        let mut second = net::Request::new("https://example.com/detail").unwrap();
         second.vals.insert("a".to_string(), Value::from(1));
         second.vals.insert("b".to_string(), Value::from(2));
 
@@ -337,10 +337,10 @@ mod tests {
 
     #[test]
     fn explicit_ids_are_preserved() {
-        let mut assigned = net::Request::follow("https://example.com/direct").unwrap();
+        let mut assigned = net::Request::new("https://example.com/direct").unwrap();
         assigned.id = "direct-request".to_string();
         let mut requests = vec![
-            net::Request::follow("https://example.com/detail")
+            net::Request::new("https://example.com/detail")
                 .unwrap()
                 .with_id("business-request"),
             assigned,

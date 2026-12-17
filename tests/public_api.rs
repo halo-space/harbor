@@ -1,4 +1,32 @@
 use halo::harbor::item::{Item as _, Values};
+use halo::harbor::net::StatusCode;
+use halo::harbor::{Request, Response};
+
+#[test]
+fn page_links_resolve_against_the_final_url_and_follow_inherits_context() {
+    let mut request = Request::new("https://example.com/")
+        .unwrap()
+        .with_vals("source", "list");
+    request.task_id = "books".into();
+    request.trace_id = "trace-1".into();
+    let mut response = Response::new(request, StatusCode(200), "");
+    response.url = "https://example.com/books/list/".into();
+
+    let link = "../detail/1";
+    assert!(Request::new(link).is_err());
+    let url = response.url_join(link).unwrap();
+    assert_eq!(url, "https://example.com/books/detail/1");
+    let independent = Request::new(&url).unwrap();
+    assert!(independent.task_id.is_empty());
+    assert!(independent.trace_id.is_empty());
+    assert!(independent.vals.is_empty());
+
+    let next = response.follow(link).unwrap();
+    assert_eq!(next.url, url);
+    assert_eq!(next.task_id, "books");
+    assert_eq!(next.trace_id, "trace-1");
+    assert_eq!(next.vals["source"], "list");
+}
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, macros::Item)]
 #[serde(deny_unknown_fields)]

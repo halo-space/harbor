@@ -20,7 +20,7 @@ mod release;
 mod success;
 
 fn request(url: impl Into<String>) -> net::Request {
-    let mut request = net::Request::follow(url).unwrap();
+    let mut request = net::Request::new(url).unwrap();
     request.task_id = TASK.to_string();
     request.trace_id = TRACE.to_string();
     request

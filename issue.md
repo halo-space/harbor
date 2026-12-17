@@ -575,7 +575,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 
 已确定边界：
 
-- `Request::follow`、DSL 生成 Request、Response 继续生成的 Request 和 Snapshot 恢复都必须拒绝 URL credentials。
+- `Request::new`、DSL 生成 Request、Response 继续生成的 Request 和 Snapshot 恢复都必须拒绝 URL credentials。
 - 账号、密码、Token、Cookie 使用 `vals`、headers、cookies 或 `spider.login` 的 `$vals.xxx` 引用。
 - 代理 URL 的认证信息属于代理配置，不与目标 Request URL 混用。
 
@@ -635,10 +635,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 
 问题：
 
-- `Registry` 会使用同一个 Item 重试附件下载。
-- 自定义 `AttachmentDownloader` 如果已经修改 Item，再返回错误，下一次重试会继续使用这份部分修改后的 Item。
-- `AttachmentDownloader` 没有快照、回滚或失败后状态恢复接口。
-- 内置 `Local` 实现会先修改临时值，全部成功后才写回 Item；本问题主要针对自定义实现。
+- 自定义下载器曾能在成功确认前修改 Item，导致重试使用部分修改后的媒体信息。
 
 相关代码：
 
@@ -648,20 +645,18 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 
 已确定边界：
 
-- `AttachmentDownloader` 返回 `Err` 时不得修改 Item。
-- 只有返回 `Ok(())` 后，下载器对 Item 的修改才算生效。
+- `AttachmentDownloader` 只读 Item，返回选中媒体字段的 `item::Values`。
+- 下载成功且整批校验通过后，框架才一次性写入 Item。
 - 框架不增加 Item 快照、回滚或新的 Item 类型。
 - 内置和自定义下载器都遵守同一条失败状态约束。
 
 实现结果：
 
-- `AttachmentDownloader` 公共 trait 已明确失败时不得修改 Item。
-- 内置 `Local` 先处理临时值，全部成功后才写回 Item。
-- 框架不增加 Item 快照、回滚或新的 Item 类型。
+- 内置 `Local` 和自定义下载器均由框架校验、合并下载结果，详见第 68 项。
 
 验收要求：
 
-- 自定义下载器实现必须保证失败后下一次重试看到的 Item 仍是失败前状态。
+- 失败后的下一次重试仍使用原始 Item。
 - 自定义下载器成功后，修改后的媒体信息可以继续进入 Item Store。
 
 ### 23. 附件下载最终失败的统计口径
@@ -861,6 +856,111 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - [x] 53. Rules 复用 Engine 的配置、执行器和运行时装配。Worker 继续通过同一个 Engine 注入能力。
 - [x] 54. 使用手册：Redis Store 用 RPUSH，FIFO 消费应为 BLPOP；补充持久调度的任务来源、
   Worker 示例的运行依赖以及各自职责。
+
+## 外部接入与数据一致性复查
+
+### P1
+
+- [x] 55. 同一任务、同一节点按 URL 分别对 Request 和 Item 去重，首次 Item 被误过滤。
+  指纹纳入对象类型，保留同类跨 Trace 去重与成功后记录。Memory、RedisBloom 回归通过。
+- [x] 56. Redis Scheduler 和 Store 共用命名空间，合法 topic `traces` 与调度哈希冲突。
+  调度默认使用 `crawler`，结果默认使用 `output`，保留自定义 `<namespace>:<topic>`。
+  同库实测 `crawler:traces` 为哈希，`output:traces` 为列表，读写互不影响。
+- [x] 57. 补齐手册依赖 `serde_json`，Rules 的宏参数只放在 impl 上。
+  CI 直接编译两份手册的 Worker 和中文手册的最小代码、Rules 示例。
+
+### P2
+
+- [x] 58. Rules 的 `each` 使用内置处理时按页提交，保留逐行校验、去重和自定义函数。
+  真实 HTTP 验证 8 条结果只提交 1 次。回归覆盖失败后按原批次、原 ID 重试。
+- [x] 59. 动态 URL 跳过 `null`、空字符串和纯空白；空数组或全空时正常结束该分支。
+  保留原始下标对齐 `vals` 和 `idx`，长度不符或类型错误仍报错。已覆盖 JSON、CSS 和
+  URL 拼接场景，验证第 3 条为空时第 4 条仍携带原值和 `idx=4`。
+- [x] 60. 普通 Item 与 `each` 的显式 `vals` 只取指定来源。空字符串、零和空数组保留，
+  `null` 或缺失时省略字段；仅未映射的字段按同名 `binds`、`fields` 顺序取值。
+  覆盖快照往返、逐行必填校验和批量重试。节点去重键拼写错误在配置校验时报错，
+  单行缺少已声明的键时不生成指纹，继续交给 Schema 校验。
+- [x] 61. 仅代码模式创建 Trace 时使用 `with_attachment_config`。`with_rules` 和
+  `with_load` 只读取 DSL 的 `spider.attachment`，混用在启动时、读取任务前报错。
+  Rules 快照不接受顶层 `attachment`。两种模式都可用 `with_attachment_downloader`
+  注册自定义下载器。已验证配置冲突、快照校验和代码模式自定义大小上限。
+
+### P3
+
+- [x] 62. `Request::new` 用绝对地址独立创建请求；`response.url_join` 只补全链接；
+  `response.follow` 从当前响应派生请求，继承任务、Trace 和 `vals`。公开 API 测试已覆盖
+  相对链接、最终页面地址和上下文继承。
+- [x] 63. 保留 `with_*` 命名。Engine / Worker 的 `with_middleware(name, implementation)`
+  提供实现，Request 的 `with_middleware(spec)` 挂载配置；附件下载器使用
+  `with_attachment_downloader`。底层命名统一见第 72 项。
+
+## 数据流与中间件复查
+
+### P1
+
+- [x] 64. 同一 `task_id + node` 内按对象类型、实例 `key`、有序字段路径和有序取值计算指纹。
+  同一规则跨 Trace 去重，省略实例 `key` 时仍按字段路径区分。Redis 键结构不变。
+  Memory 和 RedisBloom 已验证标题 A 不会拦截编号 A，批内、跨批次均能过滤同规则的重复值。
+- [x] 65. 修复 `before_scheduler` 改写 `vals.topic` 导致 Redis 投错队列的问题。
+  每个回调放行时检查路由，拒绝增删或覆盖，错误不输出实际值。已验证同值放行及普通业务字段可改。
+- [x] 66. CSS 匹配多行时，缺失的普通文本属性或空文本用 `""` 保留行位置，不再把唯一
+  有值的编号当作公共标量。全空时仍尝试后续提取规则并遵守必填校验和默认值。
+  已验证详情 Request 的 `vals`、公共标量和原始 `idx`，空 URL 只跳过对应行。
+  `when` 仍在展开 URL 数组前判断整条 Edge，数组长度不一致仍报错。
+
+### P2
+
+- [x] 67. Rust Item 构造失败时，用该行映射后的原始字段核对 `item.schema`。
+  不合规的行只计入 `items.total` 和 `items.validate`，其他行继续提交。Schema 通过或
+  所有 Item 校验实例均已跳过时，保留构造错误。正常行仍走原有中间件。
+  Map 与强类型 Item 同批 7 行均为 2 条落库、1 条去重、4 条校验过滤；已覆盖 Store 重试、
+  自定义逐行处理、整页无有效行和 Rust 模型不匹配。
+- [x] 68. 下载器只读 Item，框架按媒体字段和数组位置合并结果。只有所有字段的数量、
+  原始 `src` 和实际 `size` 校验通过才统一写回。已验证第二个附件超限时整批不生效；
+  报错、超时、返回 5 字节但上限为 4 字节时，重试输入和最终 JSONL 均保留原媒体，
+  Request 正常完成，`items.done` 为 1，`items.download` 为 0。
+- [x] 69. URL 提取结果全为 null、空串或空白时继续尝试下一条规则。部分非空时按
+  第 59 项保留原始行号。已验证 CSS 回退、JSON 默认值、必填校验、非法类型和普通字段不受影响。
+- [x] 70. `with_spider_middleware` 在启动时校验 hook，错误配置在领取配置前报错。
+  已验证省略 hook、显式指定 `before_spider` / `after_spider` 和跳过的用法。
+- [x] 71. `download` 先执行绑定的 `before_item` 回调，放行后按配置调用下载器。
+  已验证 `Next::Skip` 过滤 Item、错误向上传递、`skip: true` 只跳过下载步骤。
+
+### P3
+
+- [x] 72. Registry、Engine、Rules 和 Worker 统一使用 `with_attachment_downloader`。
+  下载器随 Registry 构建，移除额外的读写锁，内部调用与测试均使用同一个入口。
+
+## 独立项目接入复查
+
+### P2
+
+- [x] 73. 自定义调度器遵守现有 `Scheduler + Init` 契约，由实现者负责转发。
+  [中文手册](docs/usage.zh-CN.md#自定义-scheduler) 和 [英文手册](docs/usage.md#custom-scheduler)
+  列出 12 个必选方法、4 个带默认行为的方法及完整示例。包装已有后端时要保留
+  `lease` 等策略，不能遗漏转发而关闭续租。两个示例已纳入手册编译检查。
+  已对比包装前后的初始化、租约、领取上限、离线回收、领取和归还、结算与错误传播，
+  并实跑公开列表页抓取、JSONL 写入和 Ctrl-C 停机计数。
+
+### P3
+
+- [x] 74. `worker::Engine::run()` 先取出 Engine 和配置，再对 `runtime.start()`
+  使用一次 `Box::pin`。调用方直接 `service.run().await?`，无需自行装箱。
+  同一独立项目实测，默认 Worker 的 Future 从 28,648 降到 8,016 字节；
+  Redis Load、Scheduler、自定义 Store 和附件下载器组合从 22,136 降到 2,912 字节。
+  手册的 Redis 调度与默认 JSONL 组合为 9,040 字节。以上是本次构建的 Future
+  大小，不是进程内存占用。已实测空闲等待、抓取、附件重试、写入和 Ctrl-C 停机。
+  手册检查对 Worker 和自定义调度器示例启用 Clippy `large_futures` 检查。
+
+### P1
+
+- [x] 75. 1.0 前允许调整公共接口，版本按末位递增，不保留旧接口或兼容别名。
+  同一份旧调用代码在已发布的核心包 0.4.0 上可编译，在当前源码上有 4 处预期错误。
+  现行接口为 `Request::new`、`Response::url_join`、`Registry::with_attachment_downloader`
+  和只读 Item、返回 `item::Values` 的 `AttachmentDownloader::download`。
+  两份使用手册和 README 中的 Harbor 依赖均以 `=` 锁定：核心 0.4.1、contrib 0.7.1、
+  Worker 0.5.1、宏 0.2.0。已核对 Cargo 解析结果，并用本地打包产物编译独立项目的
+  代码模式、Rules、Worker 和自定义调度器示例。已有项目的宽松版本约束不会因此自动收紧。
 
 ## 外部验收测试
 

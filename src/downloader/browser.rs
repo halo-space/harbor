@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn browser_uses_a_default_user_agent_only_when_request_does_not_specify_one() {
-        let request = net::Request::follow("https://example.com").unwrap();
+        let request = net::Request::new("https://example.com").unwrap();
         let actual = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.8103.38 Safari/537.36";
         let headers = browser_headers(&request, Some(actual));
         assert!(headers["user-agent"].contains("HeadlessChrome/157.0."));
@@ -395,10 +395,10 @@ mod tests {
 
     #[test]
     fn session_key_uses_origin_not_path() {
-        let mut first = net::Request::follow("https://example.com/index").unwrap();
+        let mut first = net::Request::new("https://example.com/index").unwrap();
         first.task_id = "task".to_string();
         first.trace_id = "trace".to_string();
-        let mut second = net::Request::follow("https://example.com/detail").unwrap();
+        let mut second = net::Request::new("https://example.com/detail").unwrap();
         second.task_id = first.task_id.clone();
         second.trace_id = first.trace_id.clone();
 
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn session_key_separates_trace_and_origin() {
-        let mut first = net::Request::follow("https://example.com/index").unwrap();
+        let mut first = net::Request::new("https://example.com/index").unwrap();
         first.task_id = "task".to_string();
         first.trace_id = "trace-a".to_string();
 
@@ -450,7 +450,7 @@ graph:
         )
         .unwrap();
         let snapshot = Arc::new(crate::trace::Snapshot::rules("task", config));
-        let mut request = net::Request::follow("https://example.com").unwrap();
+        let mut request = net::Request::new("https://example.com").unwrap();
         request.task_id = "task".to_string();
         request.trace_id = "trace".to_string();
         request.set_snapshot(snapshot);

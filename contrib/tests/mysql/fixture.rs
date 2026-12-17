@@ -47,7 +47,7 @@ pub(super) async fn init(scheduler: &MySql) {
 }
 
 pub(super) fn request(id: &str) -> net::Request {
-    let mut request = net::Request::follow(format!("https://example.com/{id}"))
+    let mut request = net::Request::new(format!("https://example.com/{id}"))
         .unwrap()
         .with_id(id);
     request.task_id = TASK_ID.to_string();

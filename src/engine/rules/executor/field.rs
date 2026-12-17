@@ -4,16 +4,34 @@ use serde_json::Value;
 use super::value;
 use crate::{graph, net, selector};
 
+pub(super) fn url_field<'a>(
+    node: &'a graph::node::Config,
+    url: &'a graph::rules::ValueRef,
+) -> Option<&'a str> {
+    let mut source = url.from.as_deref()?;
+    // Validation only permits references to earlier binds.
+    while let Some(name) = source.strip_prefix("$binds.") {
+        let graph::rules::Bind::Pipeline { from, .. } = node.binds.get(name)? else {
+            return None;
+        };
+        source = from;
+    }
+    source.strip_prefix("$fields.")
+}
+
 /// 按字段声明依次尝试 extractor，并生成当前 node 的字段值。
 pub(super) async fn parse(
     fields_config: &graph::rules::Fields,
     response: &net::Response,
+    url_fields: &[&str],
 ) -> Result<IndexMap<String, Value>, crate::Error> {
     let mut soup = None;
     let mut document = None;
     let mut fields = IndexMap::new();
     for (name, field) in fields_config {
+        let is_url = url_fields.contains(&name.as_str());
         let mut field_value = None;
+        let mut empty_rows = None;
         for extractor in &field.extractors {
             let selection = match extractor {
                 graph::rules::Extractor::Css { expr, args } => {
@@ -28,6 +46,24 @@ pub(super) async fn parse(
                         args,
                     )
                     .map(|nodes| {
+                        // Align by matched node, not by the number of non-empty values.
+                        if nodes.len() > 1
+                            && (is_url || field.kind == crate::item::config::Kind::Text)
+                        {
+                            let missing = if is_url { Value::Null } else { Value::from("") };
+                            let rows: Vec<_> = nodes
+                                .into_iter()
+                                .map(|node| {
+                                    css_value(node, output).unwrap_or_else(|| missing.clone())
+                                })
+                                .collect();
+                            if !is_url && rows.iter().all(value::is_empty) {
+                                // Try other extractors before using the empty row placeholders.
+                                empty_rows.get_or_insert(Value::Array(rows));
+                                return Vec::new();
+                            }
+                            return rows;
+                        }
                         nodes
                             .into_iter()
                             .filter_map(|node| css_value(node, output))
@@ -50,7 +86,7 @@ pub(super) async fn parse(
                     .map(|values| values.into_iter().cloned().collect())
                 }
                 graph::rules::Extractor::Ai { expr } => response.ai(expr).await.map(|value| {
-                    if value::is_empty(&value) {
+                    if !is_url && value::is_empty(&value) {
                         Vec::new()
                     } else {
                         vec![value]
@@ -60,7 +96,12 @@ pub(super) async fn parse(
             match selection {
                 Ok(values) if !values.is_empty() => {
                     let selected = collapse(values, field.default.as_ref());
-                    if value::is_empty(&selected) {
+                    let empty = if is_url {
+                        empty_urls(&selected)
+                    } else {
+                        value::is_empty(&selected)
+                    };
+                    if empty {
                         continue;
                     }
                     field_value = Some(selected);
@@ -72,17 +113,26 @@ pub(super) async fn parse(
         }
 
         let value = match field_value {
-            Some(value) if !value::is_empty(&value) => value,
+            Some(value) => value,
             _ if field.required => {
                 return Err(crate::Error::message(format!(
                     "required field is empty: {name}"
                 )));
             }
-            _ => field.default.clone().unwrap_or(Value::Null),
+            _ => field.default.clone().or(empty_rows).unwrap_or(Value::Null),
         };
         fields.insert(name.clone(), value);
     }
     Ok(fields)
+}
+
+fn empty_urls(value: &Value) -> bool {
+    let rows = match value {
+        Value::Array(rows) => rows.as_slice(),
+        scalar => std::slice::from_ref(scalar),
+    };
+    rows.iter()
+        .all(|row| row.is_null() || row.as_str().is_some_and(|url| url.trim().is_empty()))
 }
 
 fn css_value(node: scrape_core::Tag<'_>, output: graph::rules::CssOutput<'_>) -> Option<Value> {
@@ -121,7 +171,7 @@ mod tests {
 
     fn response(body: &str) -> net::Response {
         net::Response {
-            request: net::Request::follow("https://example.com").unwrap(),
+            request: net::Request::new("https://example.com").unwrap(),
             url: "https://example.com".to_string(),
             status: net::StatusCode(200),
             reason: None,
@@ -185,6 +235,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn css_attributes_do_not_broadcast_one_surviving_value() {
+        let fields = serde_json::from_value(serde_json::json!({
+            "codes": {"extractors": [{"kind":"css", "expr":"a::attr(data-code)"}]}
+        }))
+        .unwrap();
+        let page = response(r#"<a>One</a><a data-code="B">Two</a>"#);
+        let selected = parse(&fields, &page, &[]).await.unwrap();
+        assert_eq!(selected["codes"], serde_json::json!(["", "B"]));
+    }
+
+    #[tokio::test]
+    async fn empty_css_rows_preserve_fallbacks_defaults_and_required_checks() {
+        let mut fields: graph::rules::Fields = serde_json::from_value(serde_json::json!({
+            "codes": {"extractors": [{"kind":"css", "expr":"a::attr(data-code)"}]},
+            "category": {
+                "default":"other",
+                "extractors": [{"kind":"css", "expr":"a::attr(data-category)"}]
+            },
+            "labels": {"extractors": [
+                {"kind":"css", "expr":"a::attr(title)"},
+                {"kind":"css", "expr":"a::text"}
+            ]}
+        }))
+        .unwrap();
+        let page = response("<a>One</a><a>Two</a>");
+        let selected = parse(&fields, &page, &[]).await.unwrap();
+        assert_eq!(selected["codes"], serde_json::json!(["", ""]));
+        assert_eq!(selected["category"], "other");
+        assert_eq!(selected["labels"], serde_json::json!(["One", "Two"]));
+        fields["codes"].required = true;
+        let error = parse(&fields, &page, &[]).await.unwrap_err();
+        assert!(error.to_string().contains("required field is empty: codes"));
+    }
+
+    #[tokio::test]
+    async fn url_fallback_only_replaces_an_entirely_blank_selection() {
+        let fields = serde_json::from_value(serde_json::json!({
+            "links": {"required": true, "extractors": [
+                {"kind":"css", "expr":"a::attr(href)"},
+                {"kind":"css", "expr":"a::attr(data-id)"}
+            ]}
+        }))
+        .unwrap();
+        let blank = response(r#"<a data-id="a">A</a><a data-id="b" href=" ">B</a>"#);
+        let selected = parse(&fields, &blank, &["links"]).await.unwrap();
+        assert_eq!(selected["links"], serde_json::json!(["a", "b"]));
+        let sparse = response(r#"<a data-id="a">A</a><a data-id="b" href="/b">B</a>"#);
+        let selected = parse(&fields, &sparse, &["links"]).await.unwrap();
+        assert_eq!(selected["links"], serde_json::json!([null, "/b"]));
+        let missing = response("<a>A</a><a>B</a>");
+        assert!(parse(&fields, &missing, &["links"]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn url_fallback_respects_json_types_and_non_url_fields() {
+        let fields = serde_json::from_value(serde_json::json!({
+            "links": {"default": ["fallback"], "extractors": [{"kind":"json", "expr":"$.links"}]}
+        }))
+        .unwrap();
+        let blank = response(r#"{"links":[null," "]}"#);
+        let selected = parse(&fields, &blank, &["links"]).await.unwrap();
+        assert_eq!(selected["links"], serde_json::json!(["fallback"]));
+        let ordinary = parse(&fields, &blank, &[]).await.unwrap();
+        assert_eq!(ordinary["links"], serde_json::json!([null, " "]));
+        let invalid = response(r#"{"links":[null,0]}"#);
+        let selected = parse(&fields, &invalid, &["links"]).await.unwrap();
+        assert!(super::super::build::extract_urls(&selected["links"]).is_err());
+    }
+
+    #[tokio::test]
     async fn rules_css_uses_public_healing_and_preserves_output_semantics() {
         let spec = graph::rules::FieldsConfig {
             fields: IndexMap::from([(
@@ -198,9 +318,13 @@ mod tests {
                 },
             )]),
         };
-        let fields = parse(&spec.fields, &response("<h2 class='titles'>Recovered</h2>"))
-            .await
-            .unwrap();
+        let fields = parse(
+            &spec.fields,
+            &response("<h2 class='titles'>Recovered</h2>"),
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(fields["title"], Value::from("Recovered"));
     }
 
@@ -218,7 +342,7 @@ mod tests {
                 },
             )]),
         };
-        let fields = parse(&spec.fields, &response("002910")).await.unwrap();
+        let fields = parse(&spec.fields, &response("002910"), &[]).await.unwrap();
 
         assert_eq!(fields["codes"], serde_json::json!(["002910"]));
     }
@@ -255,6 +379,7 @@ mod tests {
         let fields = parse(
             &spec.fields,
             &response("<a class='entries' href='/one'>One</a>"),
+            &[],
         )
         .await
         .unwrap();
@@ -280,7 +405,7 @@ mod tests {
                 },
             )]),
         };
-        let fields = parse(&spec.fields, &response("<h2>Fallback</h2>"))
+        let fields = parse(&spec.fields, &response("<h2>Fallback</h2>"), &[])
             .await
             .unwrap();
         assert_eq!(fields["title"], Value::from("Fallback"));
@@ -333,7 +458,7 @@ mod tests {
             ]),
         };
 
-        let fields = parse(&spec.fields, &eastmoney()).await.unwrap();
+        let fields = parse(&spec.fields, &eastmoney(), &[]).await.unwrap();
 
         assert_eq!(fields["total"], Value::from(3));
         assert_eq!(fields["first"]["f14"], Value::from("工商银行"));
@@ -362,7 +487,7 @@ mod tests {
             )]),
         };
 
-        let fields = parse(&spec.fields, &eastmoney()).await.unwrap();
+        let fields = parse(&spec.fields, &eastmoney(), &[]).await.unwrap();
 
         assert_eq!(fields["code"], Value::from("601398"));
     }
@@ -395,13 +520,15 @@ mod tests {
         };
 
         assert!(matches!(
-            parse(&valid_path.fields, &response("not-json"))
+            parse(&valid_path.fields, &response("not-json"), &[])
                 .await
                 .unwrap_err(),
             crate::Error::Net(net::Error::Json(_))
         ));
         assert!(matches!(
-            parse(&invalid_path.fields, &eastmoney()).await.unwrap_err(),
+            parse(&invalid_path.fields, &eastmoney(), &[])
+                .await
+                .unwrap_err(),
             crate::Error::Selector(selector::Error::Json(_))
         ));
     }
@@ -424,7 +551,7 @@ mod tests {
             "<article>Rust</article>",
             r#"{"title":"Rust","author":"Ferris"}"#,
         );
-        let fields = parse(&spec.fields, &response).await.unwrap();
+        let fields = parse(&spec.fields, &response, &[]).await.unwrap();
         assert_eq!(fields["article"]["title"], Value::from("Rust"));
         assert_eq!(fields["article"]["author"], Value::from("Ferris"));
     }
@@ -447,7 +574,7 @@ mod tests {
             )]),
         };
         let response = response_with_ai("<h1>Fallback</h1>", "{}");
-        let fields = parse(&spec.fields, &response).await.unwrap();
+        let fields = parse(&spec.fields, &response, &[]).await.unwrap();
         assert_eq!(fields["title"], Value::from("Fallback"));
     }
 
@@ -466,7 +593,7 @@ mod tests {
             )]),
         };
 
-        let error = parse(&spec.fields, &response("<h1>Rust</h1>"))
+        let error = parse(&spec.fields, &response("<h1>Rust</h1>"), &[])
             .await
             .unwrap_err();
 

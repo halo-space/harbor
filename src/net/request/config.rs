@@ -342,7 +342,7 @@ mod tests {
             "max_body_bytes": 4_096
         }))
         .unwrap();
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
 
         config.apply_with(&mut request, |_| None).unwrap();
 
@@ -357,7 +357,7 @@ mod tests {
         .unwrap();
         config.validate("detail").unwrap();
 
-        let mut request = Request::follow("https://example.com").unwrap();
+        let mut request = Request::new("https://example.com").unwrap();
         config.apply_with(&mut request, |_| None).unwrap();
 
         assert_eq!(request.requeue_limit, 2);
@@ -406,7 +406,7 @@ mod tests {
             "headers": {"authorization": "new"}
         }))
         .unwrap();
-        let mut request = Request::follow("https://example.com")
+        let mut request = Request::new("https://example.com")
             .unwrap()
             .with_header("Authorization", "old")
             .unwrap();

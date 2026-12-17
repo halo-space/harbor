@@ -235,7 +235,7 @@ const FIXTURE_TASK: &str = "runtime-limits-fixture";
 const FIXTURE_TRACE: &str = "runtime-limits-trace";
 
 fn bound_request(url: impl Into<String>) -> net::Request {
-    let mut request = net::Request::follow(url).unwrap();
+    let mut request = net::Request::new(url).unwrap();
     request.task_id = FIXTURE_TASK.to_string();
     request.trace_id = FIXTURE_TRACE.to_string();
     request

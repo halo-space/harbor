@@ -50,6 +50,16 @@ pub fn check(spec: &Spec) -> Result<(), Error> {
     }
 }
 
+pub(crate) fn check_spider(spec: &Spec) -> Result<(), Error> {
+    check(spec)?;
+    if let Some(hook) = spec.hook.as_deref()
+        && !matches!(hook, "before_spider" | "after_spider")
+    {
+        return Err(invalid(spec, &format!("Spider cannot use hook: {hook}")));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_request(spec: &Spec) -> Result<(), Error> {
     check(spec)?;
     if let Some(hook) = spec.hook.as_deref()
@@ -76,6 +86,22 @@ fn invalid(spec: &Spec, message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spider_specs_accept_implicit_or_explicit_lifecycle_hooks() {
+        let spec = Spec::new("custom");
+        assert!(check_spider(&spec).is_ok());
+        for hook in ["before_spider", "after_spider"] {
+            assert!(check_spider(&spec.clone().hook(hook)).is_ok());
+        }
+        assert!(
+            check_spider(&Spec {
+                skip: true,
+                ..spec.hook("after_spider")
+            })
+            .is_ok()
+        );
+    }
 
     #[test]
     fn request_hooks_exclude_spider_and_item_hooks() {

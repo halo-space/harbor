@@ -72,16 +72,17 @@ engine.start().await?;
 默认运行时使用 Memory Scheduler，并把 Item 以 JSONL 写入 `./data/items/`。Redis/MySQL/PostgreSQL Scheduler
 只替换调度依赖，Item 持久化仍可独立替换。
 
-外部项目使用时，核心运行时与 contrib 实现是两个独立 crate：
+外部应用按需选择 Harbor 包，保留版本号前的 `=`，锁定与本仓库示例一致的版本：
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "0.4.0" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "0.7.0" }
-worker = { package = "halo-harbor-worker", version = "0.5.0" }
+halo = { package = "halo-harbor", version = "=0.4.1" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
+worker = { package = "halo-harbor-worker", version = "=0.5.1" }
+macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
 
-分别从两个 crate 根使用核心和 contrib API：
+分别从各自的 crate 根使用核心和 contrib API：
 
 ```rust
 use halo::harbor::Request;
@@ -140,5 +141,4 @@ cargo test --test x_account -- --ignored --nocapture
 
 其中 Browser 测试需要 `WEBDRIVER_URL`，X 账号接口测试需要 `X_USERNAME` 和 `X_BEARER_TOKEN`。外部测试失败只表示对应真实服务或运行环境未通过验收，不代表默认确定性测试失败。
 
-当前已发布版本为：`halo-harbor 0.4.0`、`halo-harbor-contrib 0.7.0`、
-`halo-harbor-macros 0.2.0`、`halo-harbor-worker 0.5.0`。项目使用 MIT License。
+项目使用 MIT License。

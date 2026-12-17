@@ -86,7 +86,7 @@ mod tests {
         assert_eq!(config.interval(), Duration::from_millis(500));
         assert_eq!(
             config
-                .group(&crate::net::Request::follow("https://example.com").unwrap())
+                .group(&crate::net::Request::new("https://example.com").unwrap())
                 .unwrap(),
             "api"
         );
@@ -99,7 +99,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             config
-                .group(&crate::net::Request::follow("https://EXAMPLE.com/path").unwrap())
+                .group(&crate::net::Request::new("https://EXAMPLE.com/path").unwrap())
                 .unwrap(),
             "example.com"
         );
