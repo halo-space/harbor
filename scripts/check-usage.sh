@@ -37,8 +37,9 @@ for guide in docs/usage.md docs/usage.zh-CN.md; do
         block rust 'struct ExampleSpider;' > "$dir/src/bin/basic.rs"
         block rust 'struct ArticleSpider;' > "$dir/src/bin/rules.rs"
     fi
-    cargo check --offline --manifest-path "$dir/Cargo.toml" --bins
+    # The standalone guide may need crates that the workspace feature checks never fetched.
+    cargo check --manifest-path "$dir/Cargo.toml" --bins
     # Check the public run().await call with both Redis and wrapped Memory schedulers.
-    cargo clippy --offline --manifest-path "$dir/Cargo.toml" --no-deps --bin worker --bin scheduler \
+    cargo clippy --frozen --manifest-path "$dir/Cargo.toml" --no-deps --bin worker --bin scheduler \
         -- -D clippy::large_futures
 done
