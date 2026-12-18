@@ -8,6 +8,7 @@ pub struct Config {
     pub claim_limit: usize,
     pub store_dir: PathBuf,
     pub download_modes: Vec<Mode>,
+    #[cfg(feature = "browser")]
     pub browser: BrowserConfig,
 }
 
@@ -18,6 +19,7 @@ impl Default for Config {
             claim_limit: 5,
             store_dir: PathBuf::from("."),
             download_modes: vec![Mode::Http],
+            #[cfg(feature = "browser")]
             browser: BrowserConfig::default(),
         }
     }
@@ -36,6 +38,7 @@ impl Config {
     }
 }
 
+#[cfg(feature = "browser")]
 #[derive(Clone, Debug)]
 pub struct BrowserConfig {
     pub webdriver_url: Option<String>,
@@ -43,6 +46,7 @@ pub struct BrowserConfig {
     pub headless: bool,
 }
 
+#[cfg(feature = "browser")]
 impl Default for BrowserConfig {
     fn default() -> Self {
         Self {

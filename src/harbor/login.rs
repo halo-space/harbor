@@ -215,10 +215,12 @@ pub(crate) fn parse_match_url(value: &str, field: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+#[cfg(any(feature = "browser", test))]
 pub(crate) fn matches_url(expected: &Url, current: &Url) -> bool {
     expected.origin() == current.origin() && normalized_path(expected) == normalized_path(current)
 }
 
+#[cfg(any(feature = "browser", test))]
 fn normalized_path(url: &Url) -> &str {
     if url.path().is_empty() {
         "/"

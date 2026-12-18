@@ -3,6 +3,48 @@ use harbor::{Scheduler, net, trace};
 
 use super::conformance::payload;
 
+pub(super) async fn failed_worker_stays_excluded<S: Scheduler + Init>(worker: impl Fn(&str) -> S) {
+    let first = worker("worker-a");
+    first.open(1).await.unwrap();
+    let request = payload::request("requeue", "https://example.com/requeue").with_requeue_limit(1);
+    first
+        .init(
+            request.trace_id.clone(),
+            trace::Snapshot::code(&request.task_id),
+            vec![request],
+        )
+        .await
+        .unwrap();
+    let claimed = first.next_requests(1).await.unwrap().pop().unwrap();
+    first.ack(&payload::processing(&claimed)).await.unwrap();
+    first
+        .failure(&payload::failure(&claimed, "failed"))
+        .await
+        .unwrap();
+    assert!(first.next_requests(1).await.unwrap().is_empty());
+    assert!(!first.has_pending_requests().await.unwrap());
+    first.close().await.unwrap();
+
+    // The exclusion belongs to the Worker ID, not this process or its registration.
+    let replacement = worker("worker-a");
+    replacement.open(1).await.unwrap();
+    assert!(replacement.next_requests(1).await.unwrap().is_empty());
+    assert!(!replacement.has_pending_requests().await.unwrap());
+
+    let other = worker("worker-b");
+    other.open(1).await.unwrap();
+    assert!(other.has_pending_requests().await.unwrap());
+    let next = other.next_requests(1).await.unwrap().pop().unwrap();
+    assert_eq!(next.id, claimed.id);
+    assert_eq!(next.leased_by, "worker-b");
+    assert_eq!(next.requeue_count, 1);
+    assert_eq!(next.failed_workers, ["worker-a"]);
+    other.ack(&payload::processing(&next)).await.unwrap();
+    other.success(&payload::success(&next)).await.unwrap();
+    replacement.close().await.unwrap();
+    other.close().await.unwrap();
+}
+
 pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: S) {
     first.open(2).await.unwrap();
     assert_eq!(first.claim_limit(16), 2);

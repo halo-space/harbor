@@ -2,12 +2,15 @@ use bytes::Bytes;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(feature = "ai")]
 use std::sync::Arc;
 use url::Url;
 
+#[cfg(feature = "ai")]
+use crate::ai;
+use crate::middleware;
 use crate::net::{Cookies, Error, Headers, Request, StatusCode};
 use crate::selector;
-use crate::{ai, middleware};
 
 mod encoding;
 
@@ -34,6 +37,7 @@ pub struct Response {
     pub vals: HashMap<String, Value>,
     pub kwargs: HashMap<String, Value>,
     pub middlewares: Vec<middleware::Spec>,
+    #[cfg(feature = "ai")]
     pub(crate) ai: Option<Arc<ai::OpenAI>>,
 }
 
@@ -79,6 +83,7 @@ impl Response {
             headers: Headers::new(),
             cookies: Cookies::new(),
             body: body.into(),
+            #[cfg(feature = "ai")]
             ai: None,
         }
     }
@@ -106,11 +111,13 @@ impl Response {
         selector::css::parse(self)
     }
 
+    #[cfg(feature = "ai")]
     /// Extracts one JSON object through the OpenAI provider selected by the Engine.
     pub async fn ai(&self, expr: &str) -> Result<Value, selector::Error> {
         selector::ai::select(self.ai.as_deref(), self, expr).await
     }
 
+    #[cfg(feature = "ai")]
     pub(crate) fn attach_ai(&mut self, openai: Option<Arc<ai::OpenAI>>) {
         self.ai = openai;
     }
@@ -159,6 +166,7 @@ mod tests {
             vals: HashMap::new(),
             kwargs: HashMap::new(),
             middlewares: Vec::new(),
+            #[cfg(feature = "ai")]
             ai: None,
         }
     }
@@ -193,6 +201,7 @@ mod tests {
         assert_eq!(response.version, HttpVersion::Http11);
         assert!(response.headers.is_empty());
         assert!(response.cookies.is_empty());
+        #[cfg(feature = "ai")]
         assert!(response.ai.is_none());
     }
 
@@ -232,6 +241,7 @@ mod tests {
             vals,
             kwargs: HashMap::new(),
             middlewares: Vec::new(),
+            #[cfg(feature = "ai")]
             ai: None,
         };
 
@@ -447,6 +457,7 @@ mod tests {
         assert_eq!(response.body().as_ref(), BODY);
     }
 
+    #[cfg(feature = "ai")]
     #[tokio::test]
     async fn ai_validates_the_prompt_and_requires_a_client() {
         let response = html_response("body");
@@ -503,6 +514,7 @@ mod tests {
             middleware::Spec::new("custom")
                 .args(serde_json::json!({"api_key": "middleware-secret"})),
         );
+        #[cfg(feature = "ai")]
         response.attach_ai(Some(Arc::new(
             ai::OpenAI::new(
                 "https://provider.example/v1",

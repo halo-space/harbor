@@ -188,6 +188,78 @@ item:
     fields: {}
 "#;
 
+    #[cfg(not(feature = "browser"))]
+    #[test]
+    fn login_requires_browser_support() {
+        let rules = r#"
+spider:
+  name: books
+  login: {login_key: reader, url: https://example.com/login, check: {cookie: session}}
+  start: [{node: index, url: https://example.com/}]
+graph:
+  nodes: {index: {}}
+  edges: []
+"#;
+        let error = Config::from_yaml(rules).unwrap_err().to_string();
+        assert!(
+            error.contains("spider.login requires the `browser` feature"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn download_options_are_checked_on_start_and_follow_up_requests() {
+        let rules = r#"
+spider:
+  name: books
+  start: [{node: index, url: https://example.com/, START}]
+graph:
+  nodes: {index: {}, detail: {}}
+  edges:
+    - from: index
+      kind: request
+      request: {node: detail, url: https://example.com/book, NEXT}
+"#;
+        let browser = "download_mode: Browser, method: get, wait_selector: '.book', scroll: {}";
+        let valid = if cfg!(feature = "browser") {
+            browser
+        } else {
+            for (start, next, location) in [
+                (browser, "method: get", "spider.start node index"),
+                ("method: get", browser, "request edge from index to detail"),
+            ] {
+                let error = Config::from_yaml(&rules.replace("START", start).replace("NEXT", next))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(location) && error.contains("`browser` feature"),
+                    "{error}"
+                );
+            }
+            "method: get"
+        };
+        Config::from_yaml(&rules.replace("START", valid).replace("NEXT", valid)).unwrap();
+        for (invalid, expected) in [
+            ("wait_selector: '.book'", "wait_selector"),
+            ("download_mode: http, scroll: {}", "scroll"),
+            ("download_mode: browser, method: POST", "only supports GET"),
+            ("download_mode: browser, body: {data: 1}", "request.body"),
+        ] {
+            for (start, next, location) in [
+                (invalid, valid, "spider.start node index"),
+                (valid, invalid, "request edge from index to detail"),
+            ] {
+                let error = Config::from_yaml(&rules.replace("START", start).replace("NEXT", next))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(location) && error.contains(expected),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unknown_dsl_fields_are_rejected() {
         let rules = RULES.replace("name: books", "name: books\n  allow_domains: [example.com]");
@@ -261,7 +333,15 @@ graph:
                 expr: 提取文章并返回 JSON
   edges: []
 "#;
-        assert!(Config::from_yaml(rules).is_ok());
+        if cfg!(feature = "ai") {
+            Config::from_yaml(rules).unwrap();
+        } else {
+            let error = Config::from_yaml(rules).unwrap_err().to_string();
+            assert!(
+                error.contains("node index field article") && error.contains("`ai` feature"),
+                "{error}"
+            );
+        }
 
         let old_args = rules.replace(
             "                expr: 提取文章并返回 JSON",
@@ -309,6 +389,7 @@ graph:
         assert!(error.to_string().contains("extractor expr is empty"));
     }
 
+    #[cfg(feature = "ai")]
     #[test]
     fn extractors_survive_snapshot_round_trip() {
         let rules = r#"

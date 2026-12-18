@@ -13,6 +13,7 @@ pub struct Engine<S = scheduler::Memory, D = downloader::Downloader, P = (), O =
     pub(super) store: O,
     pub(super) registry: middleware::Registry,
     pub(super) schemas: Arc<crate::item::schema::Store>,
+    #[cfg(feature = "ai")]
     pub(super) ai: Option<Arc<crate::ai::OpenAI>>,
     pub(super) middlewares: Vec<middleware::Spec>,
     pub(super) attachment: Option<crate::item::attachment::Config>,
@@ -30,6 +31,7 @@ impl Engine<scheduler::Memory, downloader::Downloader, (), crate::item::Jsonl> {
             store: crate::item::Jsonl::new(),
             registry: middleware::Registry::with_schemas(schemas.clone()),
             schemas,
+            #[cfg(feature = "ai")]
             ai: None,
             middlewares: Vec::new(),
             attachment: None,
@@ -54,6 +56,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             store: self.store,
             registry: self.registry,
             schemas: self.schemas,
+            #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
             attachment: self.attachment,
@@ -70,6 +73,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             store: self.store,
             registry: self.registry,
             schemas: self.schemas,
+            #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
             attachment: self.attachment,
@@ -89,6 +93,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             store: self.store,
             registry: self.registry,
             schemas: self.schemas,
+            #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
             attachment: self.attachment,
@@ -112,6 +117,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             store,
             registry: self.registry,
             schemas: self.schemas,
+            #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
             attachment: self.attachment,
@@ -134,10 +140,22 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         self
     }
 
+    #[cfg(feature = "ai")]
     /// Selects the Worker-local OpenAI provider used by every parsed Response.
     pub fn with_ai(mut self, openai: crate::ai::OpenAI) -> Self {
         self.ai = Some(Arc::new(openai));
         self
+    }
+
+    pub(super) fn has_ai(&self) -> bool {
+        #[cfg(feature = "ai")]
+        {
+            self.ai.is_some()
+        }
+        #[cfg(not(feature = "ai"))]
+        {
+            false
+        }
     }
 
     pub fn with_middleware<M>(self, name: impl Into<String>, value: M) -> Self
@@ -199,16 +217,16 @@ where
         init: impl FnOnce(&P) -> I,
     ) -> Runtime<S, D, engine::executor::Executor<P>, I, O> {
         let (tx, events) = tx::channel(EVENT_LIMIT);
+        let has_ai = self.has_ai();
         let spider = Arc::new((self.spider)(tx));
         let init = init(&spider);
-        let load = super::load::bind(
-            self.load,
-            self.topic,
-            &spider,
-            &self.schemas,
-            self.ai.as_ref(),
+        let load = super::load::bind(self.load, self.topic, &spider, &self.schemas, has_ai);
+        let executor = engine::executor::Executor::new(
+            spider,
+            self.schemas,
+            #[cfg(feature = "ai")]
+            self.ai,
         );
-        let executor = engine::executor::Executor::new(spider, self.schemas, self.ai);
 
         Runtime::new(super::runtime::Setup {
             scheduler: self.scheduler,

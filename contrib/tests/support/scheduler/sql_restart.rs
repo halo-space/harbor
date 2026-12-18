@@ -5,6 +5,16 @@ use harbor::Scheduler as _;
 use super::{fixture, server};
 
 #[tokio::test]
+async fn lone_failed_worker_stays_excluded_after_restart() {
+    let Some(server) = server::Server::connect().await else {
+        return;
+    };
+    let database = server.database("requeue").await;
+    super::restart::failed_worker_stays_excluded(|id| fixture::scheduler(database.url(), id)).await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn restart_requires_recovery() {
     let Some(server) = server::Server::connect().await else {
         return;

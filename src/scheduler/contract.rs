@@ -42,13 +42,15 @@ pub trait Scheduler: Send + Sync {
     ) -> impl Future<Output = Result<Option<trace::Snapshot>, crate::scheduler::Error>> + Send;
 
     /// 按 Scheduler 自己持有的 Worker 身份和能力领取并恢复下一批可执行 Request。
+    /// 持久化调度排除该 Request 失败过的 Worker ID，只有一个 Worker 时也不例外。
+    /// 进程内 Memory 只有 `local` 一个执行者，允许它重新领取。
     /// `limit` 是本次最多领取条数。
     fn next_requests(
         &self,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<crate::net::Request>, crate::scheduler::Error>> + Send;
 
-    /// 判断 Scheduler 自己持有的 Worker 能力范围内是否仍有排队中或执行中的 Request。
+    /// 判断能力范围内是否仍有执行中的请求，或当前 Worker 有资格处理的排队请求（含延迟请求）。
     fn has_pending_requests(
         &self,
     ) -> impl Future<Output = Result<bool, crate::scheduler::Error>> + Send;
@@ -59,7 +61,7 @@ pub trait Scheduler: Send + Sync {
         payload: &payload::Payload,
     ) -> impl Future<Output = Result<(), crate::scheduler::Error>> + Send;
 
-    /// 主动归还当前 Request 执行权，不消费队列层重试次数。
+    /// 主动归还当前 Request 执行权，不记录执行失败，也不增加 `requeue_count`。
     fn release(
         &self,
         payload: &payload::Payload,
@@ -93,7 +95,7 @@ pub trait Scheduler: Send + Sync {
         payload: &payload::Payload,
     ) -> impl Future<Output = Result<(), crate::scheduler::Error>> + Send;
 
-    /// 失败结算当前 Request、统计和队列层重试。
+    /// 按 `requeue_limit` 结算失败。仍有额度时重新入队，不因暂时没有合适的 Worker 提前终止。
     fn failure(
         &self,
         payload: &payload::Payload,

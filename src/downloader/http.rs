@@ -1,4 +1,4 @@
-use http::header::HeaderMap;
+use http::header::{HeaderMap, USER_AGENT};
 use std::time::Duration;
 
 use crate::{downloader, net};
@@ -75,6 +75,7 @@ impl Http {
         let mut strip_body_headers = false;
         let mut cookies = request.cookies.clone();
         let mut redirects = Vec::new();
+        let mut agent = None;
 
         let response = loop {
             let headers = request_headers(
@@ -84,7 +85,19 @@ impl Http {
                 &cookies,
                 &url,
             )?;
-            let builder = client.request(method.clone(), url.clone()).headers(headers);
+            // Keep the generated UA on the wire, not in snapshots or subsequent follow() calls.
+            let mut builder = client.request(method.clone(), url.clone());
+            if !headers.contains_key(USER_AGENT) {
+                let value = agent.get_or_insert_with(|| {
+                    format!(
+                        "halo-harbor/{} ({:08x})",
+                        env!("CARGO_PKG_VERSION"),
+                        fastrand::u32(..)
+                    )
+                });
+                builder = builder.header(USER_AGENT, value.as_str());
+            }
+            let builder = builder.headers(headers);
             let response = with_body(builder, &request_body).send().await?;
             let response_headers = net::Headers::from(response.headers().clone());
             cookies.store_response(response.url(), &response_headers);
@@ -151,11 +164,14 @@ impl downloader::Download for Http {
     }
 
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        if request.scroll.is_some() {
+        if request.mode == net::Mode::Browser {
             return Err(downloader::Error::InvalidConfig(
-                "HTTP Downloader does not support scroll; use browser mode".to_string(),
+                "HTTP Downloader cannot navigate a browser request; enable the `browser` feature and use the Browser Downloader".into(),
             ));
         }
+        net::Mode::Http
+            .validate_request(&request)
+            .map_err(downloader::Error::InvalidConfig)?;
         let body_limit = self.body_limit(&request)?;
         let timeout = request.timeout.unwrap_or(net::TIMEOUT_MILLIS);
         let deadline = tokio::time::Instant::now()
@@ -291,6 +307,16 @@ mod tests {
         }
 
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_wait_selector_before_connecting() {
+        let request = net::Request::new("https://example.com")
+            .unwrap()
+            .with_wait_selector("#app");
+        let error = Http::new().fetch(request).await.unwrap_err();
+        assert!(matches!(error, downloader::Error::InvalidConfig(message)
+            if message.contains("wait_selector")));
     }
 
     #[tokio::test]
@@ -489,6 +515,8 @@ mod tests {
             let (mut first, _) = listener.accept().unwrap();
             let first_request = read_request(&mut first);
             assert!(first_request.starts_with("GET /start "));
+            let ua = header(&first_request, "user-agent").unwrap();
+            assert!(ua.starts_with("halo-harbor/"));
             first
                 .write_all(
                     b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -498,6 +526,7 @@ mod tests {
             let (mut second, _) = listener.accept().unwrap();
             let second_request = read_request(&mut second);
             assert!(second_request.starts_with("GET /final "));
+            assert_eq!(header(&second_request, "user-agent"), Some(ua));
             second
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone")
                 .unwrap();
@@ -511,6 +540,7 @@ mod tests {
 
         assert_eq!(response.url, format!("{base_url}/final"));
         assert_eq!(response.redirects, [format!("{base_url}/final")]);
+        assert!(response.request.headers.get(USER_AGENT).is_none());
     }
 
     #[tokio::test]
@@ -716,7 +746,9 @@ mod tests {
         let (request_tx, request_rx) = mpsc::channel();
         let source_server = thread::spawn(move || {
             let (mut stream, _) = source.accept().unwrap();
-            let _ = read_request(&mut stream);
+            let raw = read_request(&mut stream);
+            assert_eq!(header(&raw, "user-agent"), Some("my-client"));
+            assert_eq!(raw.to_ascii_lowercase().matches("user-agent:").count(), 1);
             stream
                 .write_all(
                     format!(
@@ -735,6 +767,7 @@ mod tests {
         });
         let request_url = url::Url::parse(&source_url).unwrap();
         let mut request = net::Request::new(source_url).unwrap();
+        request.headers.try_set("User-Agent", "my-client").unwrap();
         request.headers.try_set("x-secret", "hidden").unwrap();
         request.cookies.insert(&request_url, "sid", "1").unwrap();
         request.set_allowed_domains(vec!["127.0.0.1".to_string(), "localhost".to_string()]);
@@ -745,6 +778,11 @@ mod tests {
         let redirected = request_rx.recv().unwrap().to_ascii_lowercase();
 
         assert!(!redirected.contains("x-secret:"));
+        assert!(
+            header(&redirected, "user-agent")
+                .unwrap()
+                .starts_with("halo-harbor/")
+        );
         assert!(!redirected.contains("cookie:"));
     }
 

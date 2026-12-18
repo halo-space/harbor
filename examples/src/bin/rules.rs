@@ -62,14 +62,18 @@ mod tests {
     }
 
     #[test]
-    fn eastmoney_fund_rules_are_valid() {
-        halo::harbor::config::Config::from_yaml(include_str!(
-            "../../rules-eastmoney-funds-daily.yaml"
-        ))
-        .unwrap();
-        halo::harbor::config::Config::from_yaml(include_str!(
-            "../../rules-eastmoney-funds-history.yaml"
-        ))
-        .unwrap();
+    fn eastmoney_fund_rules_require_browser_details() {
+        for rules in [
+            include_str!("../../rules-eastmoney-funds-daily.yaml"),
+            include_str!("../../rules-eastmoney-funds-history.yaml"),
+        ] {
+            let config = halo::harbor::config::Config::from_yaml(rules);
+            if cfg!(feature = "browser") {
+                config.unwrap();
+            } else {
+                let error = config.unwrap_err().to_string();
+                assert!(error.contains("`browser` feature"), "{error}");
+            }
+        }
     }
 }

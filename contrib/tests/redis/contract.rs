@@ -15,6 +15,16 @@ const TIMING: conformance::Timing = conformance::Timing::new(
 );
 
 #[tokio::test]
+async fn lone_failed_worker_stays_excluded_after_restart() {
+    let Some(server) = Handle::connect().await else {
+        return;
+    };
+    let namespace = super::server::namespace("requeue");
+    super::restart::failed_worker_stays_excluded(|id| server.redis_as(&namespace, id)).await;
+    server.clear(&namespace).await;
+}
+
+#[tokio::test]
 async fn restart_requires_recovery() {
     let Some(server) = Handle::connect().await else {
         return;

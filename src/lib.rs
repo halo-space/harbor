@@ -1,5 +1,6 @@
 #![allow(clippy::module_inception)]
 
+#[cfg(feature = "ai")]
 pub mod ai;
 pub mod config;
 pub mod downloader;

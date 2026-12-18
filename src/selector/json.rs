@@ -19,6 +19,49 @@ pub(crate) fn compile(expr: &str) -> Result<JsonPath, selector::Error> {
     JsonPath::parse(expr).map_err(|error| selector::Error::Json(error.to_string()))
 }
 
+/// Split a Rules path at its last list selection. An empty suffix selects the rows themselves.
+/// JSONPath still evaluates both parts. Ignore punctuation in quoted keys and nested filters.
+pub(crate) fn rows(expr: &str) -> Option<(&str, &str)> {
+    let mut end = None;
+    let mut depth = 0usize;
+    let mut multiple = false;
+    let mut bytes = expr.bytes().enumerate();
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'\'' | b'"' => {
+                while let Some((_, ch)) = bytes.next() {
+                    if ch == byte {
+                        break;
+                    }
+                    if ch == b'\\' {
+                        bytes.next();
+                    }
+                }
+            }
+            b'[' => {
+                if depth == 0 {
+                    multiple = false;
+                }
+                depth += 1;
+            }
+            b'*' | b':' | b',' | b'?' if depth == 1 => multiple = true,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && multiple {
+                    end = Some(i + 1);
+                }
+            }
+            b'*' if depth == 0 => end = Some(i + 1),
+            // A descendant search is not a single field per row.
+            b'.' if depth == 0 && expr[i..].starts_with("..") => end = None,
+            _ => {}
+        }
+    }
+    let (rows, field) = expr.split_at(end?);
+    let field = field.trim_start();
+    (field.is_empty() || field.starts_with(['.', '['])).then_some((rows, field))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +80,24 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn split_only_the_final_row_projection() {
+        assert_eq!(
+            rows("$.rows[*].info.title"),
+            Some(("$.rows[*]", ".info.title"))
+        );
+        assert_eq!(
+            rows(r#"$.rows[?@.fields[0] == "[*]"]["a.b:*"][0]"#),
+            Some((r#"$.rows[?@.fields[0] == "[*]"]"#, r#"["a.b:*"][0]"#))
+        );
+        assert_eq!(rows("$.rows[0,2].title"), Some(("$.rows[0,2]", ".title")));
+        assert_eq!(rows("$.rows.*.title"), Some(("$.rows.*", ".title")));
+        assert_eq!(rows("$.links[*]"), Some(("$.links[*]", "")));
+        for expr in ["$.rows[0].name", "$['a:b'].name", "$.rows[*]..name"] {
+            assert_eq!(rows(expr), None, "{expr}");
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub(super) fn bind<S, P>(
     topic: Option<String>,
     spider: &Arc<P>,
     schemas: &Arc<crate::item::schema::Store>,
-    ai: Option<&Arc<crate::ai::OpenAI>>,
+    has_ai: bool,
 ) -> Option<Loader<S>>
 where
     S: scheduler::Init + 'static,
@@ -30,14 +30,9 @@ where
     let source = source?;
     let spider = Arc::clone(spider);
     let schemas = Arc::clone(schemas);
-    let ai = ai.cloned();
     let prepare = move |message: &Message| {
-        let config = super::rules::validate_loaded_message(
-            message,
-            spider.as_ref(),
-            ai.as_deref(),
-            &schemas,
-        )?;
+        let config =
+            super::rules::validate_loaded_message(message, spider.as_ref(), has_ai, &schemas)?;
         config
             .initial_requests_with_topic(
                 &message.task_id,

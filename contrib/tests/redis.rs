@@ -2,6 +2,7 @@ mod redis {
     #[path = "../support/scheduler/conformance.rs"]
     mod conformance;
     mod contract;
+    #[cfg(feature = "browser")]
     mod cookies;
     mod coordination;
     mod eligibility;

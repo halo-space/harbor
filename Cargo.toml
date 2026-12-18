@@ -14,6 +14,9 @@ exclude = [
     "issue.md",
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [lib]
 name = "halo"
 
@@ -25,7 +28,7 @@ resolver = "3"
 edition = "2024"
 license = "MIT"
 rust-version = "1.97.0"
-version = "0.4.1"
+version = "0.4.2"
 
 [workspace.dependencies]
 async-openai = { version = "0.41.1", default-features = false, features = ["chat-completion", "middleware", "rustls"] }
@@ -53,7 +56,7 @@ serde_json_path = "0.7.2"
 serde_saphyr = { package = "serde-saphyr", version = "3.0.0-rc.1", default-features = false, features = ["deserialize"] }
 jiff = "0.2.43"
 # Match the HTTP and Browser clients so rustls can infer a single crypto provider.
-sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "json"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "json"] }
 sha2 = "0.10"
 thirtyfour = { version = "0.38.1", default-features = false, features = ["rustls", "manager", "component", "cdp-events"] }
 thiserror = "2"
@@ -76,10 +79,12 @@ syn = { version = "2", features = ["full", "visit-mut"] }
 
 [features]
 default = []
+ai = ["dep:async-openai", "dep:secrecy", "dep:tower"]
+browser = ["dep:thirtyfour"]
 runtime-tracing = ["dep:fastrace", "fastrace/enable"]
 
 [dependencies]
-async-openai = { workspace = true }
+async-openai = { workspace = true, optional = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 jiff = { workspace = true }
@@ -98,19 +103,19 @@ psl = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 scrape-core = { workspace = true }
-secrecy = { workspace = true }
+secrecy = { workspace = true, optional = true }
 selectors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_json_path = { workspace = true }
 serde_saphyr = { workspace = true }
 sha2 = { workspace = true }
-thirtyfour = { workspace = true }
+thirtyfour = { workspace = true, optional = true }
 strsim = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-tower = { workspace = true }
+tower = { workspace = true, optional = true }
 url = { workspace = true }
 uuid = { workspace = true }
 halo_validator = { workspace = true }
@@ -118,3 +123,11 @@ halo_validator = { workspace = true }
 [dev-dependencies]
 flate2 = { workspace = true }
 macros = { package = "halo-harbor-macros", path = "macros", version = "0.2.0" }
+
+[[test]]
+name = "browser_downloader"
+required-features = ["browser"]
+
+[[test]]
+name = "x_profile"
+required-features = ["browser"]

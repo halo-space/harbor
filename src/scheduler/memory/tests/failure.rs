@@ -88,10 +88,9 @@ async fn repeated_requeued_failure_does_not_duplicate_the_queue() {
 }
 
 #[tokio::test]
-async fn failure_requeues_when_requeue_budget_remains() {
+async fn local_worker_can_reclaim_its_requeued_request() {
     let scheduler = memory();
-    let mut request = request("https://example.com");
-    request.requeue_limit = 2;
+    let request = request("https://example.com").with_requeue_limit(1);
 
     scheduler
         .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
@@ -110,7 +109,11 @@ async fn failure_requeues_when_requeue_budget_remains() {
 
     assert_eq!(scheduler.queued_len(), 1);
     assert_eq!(scheduler.failed_len(), 0);
+    assert!(scheduler.has_pending_requests().await.unwrap());
     let retried = scheduler.next_requests(1).await.unwrap().pop().unwrap();
+    assert_eq!(retried.id, claimed[0].id);
+    assert_eq!(retried.leased_by, WORKER);
+    assert_eq!(retried.requeue_count, 1);
     assert_eq!(retried.failed_workers, [WORKER]);
 }
 

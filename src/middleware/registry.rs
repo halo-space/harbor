@@ -119,6 +119,7 @@ impl Registry {
             };
             validate_unchanged(
                 "before_scheduler",
+                "Request",
                 [
                     ("id", request.id == id),
                     ("task_id", request.task_id == task_id),
@@ -141,6 +142,7 @@ impl Registry {
         let trace_id = request.trace_id.clone();
         let node = request.node_key().to_string();
         let mode = request.mode.clone();
+        let topic = request.vals.get("topic").cloned();
         for bind in self.resolve(&request.middlewares, "before_download", true)? {
             request = match bind.middleware.before_download(request, &bind.spec).await? {
                 Next::Continue(request) => request,
@@ -152,12 +154,14 @@ impl Registry {
             };
             validate_unchanged(
                 "before_download",
+                "Request",
                 [
                     ("id", request.id == id),
                     ("task_id", request.task_id == task_id),
                     ("trace_id", request.trace_id == trace_id),
                     ("node", request.node_key() == node),
                     ("mode", request.mode == mode),
+                    ("vals.topic", request.vals.get("topic") == topic.as_ref()),
                 ],
             )?;
         }
@@ -169,6 +173,7 @@ impl Registry {
         &self,
         mut response: Response,
     ) -> Result<Output<Response>, Error> {
+        let topic = response.vals.get("topic").cloned();
         for bind in self.resolve(&response.middlewares, "after_download", true)? {
             response = match bind.middleware.after_download(response, &bind.spec).await? {
                 Next::Continue(response) => response,
@@ -178,6 +183,11 @@ impl Registry {
                     });
                 }
             };
+            validate_unchanged(
+                "after_download",
+                "Response",
+                [("vals.topic", response.vals.get("topic") == topic.as_ref())],
+            )?;
         }
 
         Ok(Output::Continue(response))
@@ -187,6 +197,7 @@ impl Registry {
         &self,
         mut response: Response,
     ) -> Result<Output<Response>, Error> {
+        let topic = response.vals.get("topic").cloned();
         for bind in self.resolve(&response.middlewares, "before_parse", true)? {
             response = match bind.middleware.before_parse(response, &bind.spec).await? {
                 Next::Continue(response) => response,
@@ -196,6 +207,11 @@ impl Registry {
                     });
                 }
             };
+            validate_unchanged(
+                "before_parse",
+                "Response",
+                [("vals.topic", response.vals.get("topic") == topic.as_ref())],
+            )?;
         }
 
         Ok(Output::Continue(response))
@@ -373,11 +389,12 @@ pub(crate) fn validates_items(specs: &[Spec]) -> Result<bool, Error> {
 
 fn validate_unchanged<const N: usize>(
     hook: &str,
+    object: &str,
     fields: [(&'static str, bool); N],
 ) -> Result<(), Error> {
     if let Some((field, _)) = fields.into_iter().find(|(_, unchanged)| !unchanged) {
         return Err(Error::Message(format!(
-            "{hook} middleware must not change Request {field}"
+            "{hook} middleware must not change {object} {field}"
         )));
     }
     Ok(())
@@ -660,6 +677,69 @@ mod tests {
                 assert!(error.contains("vals.topic"));
                 assert!(!error.contains("other"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn download_and_parse_hooks_cannot_reroute_items() {
+        struct Reroute;
+
+        #[async_trait]
+        impl Middleware for Reroute {
+            async fn before_download(
+                &self,
+                request: Request,
+                _: &Spec,
+            ) -> Result<Next<Request>, Error> {
+                Ok(Next::Continue(request.with_vals("topic", "untrusted")))
+            }
+
+            async fn after_download(
+                &self,
+                mut response: Response,
+                _: &Spec,
+            ) -> Result<Next<Response>, Error> {
+                response.vals.remove("topic");
+                Ok(Next::Continue(response))
+            }
+
+            async fn before_parse(
+                &self,
+                mut response: Response,
+                _: &Spec,
+            ) -> Result<Next<Response>, Error> {
+                response
+                    .vals
+                    .insert("topic".into(), Value::from("untrusted"));
+                Ok(Next::Continue(response))
+            }
+        }
+
+        let registry = Registry::new();
+        registry.register("reroute", Reroute);
+        for hook in ["before_download", "after_download", "before_parse"] {
+            let mut request = Request::new("https://example.com")
+                .unwrap()
+                .with_middleware(spec("reroute", hook));
+            if hook != "before_download" {
+                request = request.with_vals("topic", "original");
+            }
+            let error = if hook == "before_download" {
+                registry.before_download(request).await.unwrap_err()
+            } else {
+                let response = Response::new(request, crate::net::StatusCode(200), "ok");
+                if hook == "after_download" {
+                    registry.after_download(response).await.unwrap_err()
+                } else {
+                    registry.before_parse(response).await.unwrap_err()
+                }
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains(hook) && message.contains("vals.topic"),
+                "{message}"
+            );
+            assert!(!message.contains("original") && !message.contains("untrusted"));
         }
     }
 

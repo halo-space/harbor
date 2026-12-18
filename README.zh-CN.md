@@ -43,10 +43,10 @@ Worker 示例位于 [examples/src/bin/worker.rs](examples/src/bin/worker.rs)。�
 ```bash
 HARBOR_REDIS_URL=redis://127.0.0.1:6379 \
 HARBOR_WORKER_ID=worker-01 \
-cargo run -p examples --bin worker
+cargo run -p examples --features redis --bin worker
 
 # 另开终端，向同一 Redis 实例提交一次任务配置。
-HARBOR_REDIS_URL=redis://127.0.0.1:6379 cargo run -p examples --bin submit
+HARBOR_REDIS_URL=redis://127.0.0.1:6379 cargo run -p examples --features redis --bin submit
 ```
 
 Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `harbor:task-config`。Worker
@@ -76,11 +76,15 @@ engine.start().await?;
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.1" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
-worker = { package = "halo-harbor-worker", version = "=0.5.1" }
+halo = { package = "halo-harbor", version = "=0.4.2" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.2", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.2" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
+
+HTTP、Memory、Rules 和 JSONL 默认可用。按需在 `halo` 或 `worker` 上启用 `browser`、`ai`。
+在 `halo_harbor_contrib` 上分别选择 `redis`、`mysql`、`postgres`。通过 Redis 共享浏览器
+Cookie 时，contrib 同时启用 `redis` 和 `browser`。
 
 分别从各自的 crate 根使用核心和 contrib API：
 
@@ -125,17 +129,17 @@ let scheduler = Postgres::new("postgres://user:password@127.0.0.1:5432/harbor")?
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace --all-targets
-cargo test --workspace --all-targets --features runtime-tracing
+cargo test --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets -- -D warnings
-cargo doc --workspace --no-deps
+cargo doc --workspace --all-features --no-deps
 ```
 
 真实网络、浏览器和外部服务验收测试不会进入默认测试流程。确认对应依赖已经准备好后，使用 `--ignored` 显式执行，例如：
 
 ```bash
-cargo test --test eastmoney_funds -- --ignored --nocapture
+cargo test --features browser --test eastmoney_funds -- --ignored --nocapture
 cargo test --test json_selector -- --ignored --nocapture
-cargo test --test x_profile -- --ignored --nocapture
+cargo test --features browser --test x_profile -- --ignored --nocapture
 cargo test --test x_account -- --ignored --nocapture
 ```
 

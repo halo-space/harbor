@@ -277,12 +277,9 @@ impl<C: CookieStore> downloader::Download for Browser<C> {
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         let timeout = Duration::from_millis(request.timeout.unwrap_or(net::TIMEOUT_MILLIS));
         let deadline = tokio::time::Instant::now() + timeout;
-        if !matches!(request.method, net::Method::Get) {
-            return Err(downloader::Error::InvalidConfig(format!(
-                "Browser Downloader only supports GET, received {:?}",
-                request.method
-            )));
-        }
+        net::Mode::Browser
+            .validate_request(&request)
+            .map_err(downloader::Error::InvalidConfig)?;
         navigation::reject_sensitive_headers(&request)?;
         let key = SessionKey::from_request(
             &request,

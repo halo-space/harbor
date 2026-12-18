@@ -9,6 +9,7 @@ use crate::{harbor, net};
 pub struct Executor<P> {
     spider: Arc<P>,
     schemas: Arc<crate::item::schema::Store>,
+    #[cfg(feature = "ai")]
     ai: Option<Arc<crate::ai::OpenAI>>,
 }
 
@@ -16,11 +17,12 @@ impl<P> Executor<P> {
     pub(crate) fn new(
         spider: Arc<P>,
         schemas: Arc<crate::item::schema::Store>,
-        ai: Option<Arc<crate::ai::OpenAI>>,
+        #[cfg(feature = "ai")] ai: Option<Arc<crate::ai::OpenAI>>,
     ) -> Self {
         Self {
             spider,
             schemas,
+            #[cfg(feature = "ai")]
             ai,
         }
     }
@@ -67,9 +69,14 @@ where
     fn parse(
         &self,
         request: net::Request,
-        mut response: net::Response,
+        response: net::Response,
     ) -> impl Future<Output = Result<(), crate::Error>> + Send {
-        response.attach_ai(self.ai.clone());
+        #[cfg(feature = "ai")]
+        let response = {
+            let mut response = response;
+            response.attach_ai(self.ai.clone());
+            response
+        };
         let spider = self.spider.clone();
         let schemas = self.schemas.clone();
         async move {

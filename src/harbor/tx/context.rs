@@ -28,6 +28,7 @@ pub(crate) struct Context {
 impl Context {
     fn new(
         request: &net::Request,
+        response: &net::Response,
         stats: Arc<stats::Delta>,
         accepted_items: Arc<Mutex<HashSet<String>>>,
     ) -> Self {
@@ -35,7 +36,7 @@ impl Context {
             trace: Trace {
                 task_id: request.task_id.clone(),
                 trace_id: request.trace_id.clone(),
-                vals: request.vals.clone(),
+                vals: response.vals.clone(),
             },
             id: request.id.clone(),
             version: request.version,
@@ -158,15 +159,19 @@ impl Context {
     }
 }
 
-/// Runs one parse execution with its Request context available to Tx.
+/// Keep the claim identity, but inherit business values after response middleware.
 pub(crate) async fn scope<T>(
     request: &net::Request,
+    response: &net::Response,
     stats: Arc<stats::Delta>,
     accepted_items: Arc<Mutex<HashSet<String>>>,
     execution: impl Future<Output = T>,
 ) -> T {
     CURRENT
-        .scope(Context::new(request, stats, accepted_items), execution)
+        .scope(
+            Context::new(request, response, stats, accepted_items),
+            execution,
+        )
         .await
 }
 

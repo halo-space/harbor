@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(feature = "ai")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use halo::harbor::async_trait;
@@ -11,6 +13,7 @@ use halo::harbor::scheduler::{Init, Scheduler};
 use halo::harbor::{downloader, engine, net, payload};
 use serde_json::Value;
 
+#[cfg(feature = "ai")]
 #[path = "support/ai.rs"]
 mod ai;
 
@@ -139,11 +142,13 @@ struct RetryingRulesSpider {
 #[macros::harbor]
 struct RetryingRulesStoreSpider;
 
+#[cfg(feature = "ai")]
 #[macros::harbor]
 struct AiCodeSpider {
     value: Arc<Mutex<Option<Value>>>,
 }
 
+#[cfg(feature = "ai")]
 #[macros::harbor]
 impl AiCodeSpider {
     fn name(&self) -> &str {
@@ -311,6 +316,39 @@ struct FailingErrorItemMiddleware {
 
 struct RejectSeedAdmission;
 
+struct UpdatePage;
+
+#[async_trait]
+impl Middleware for UpdatePage {
+    async fn before_download(
+        &self,
+        request: net::Request,
+        _: &Spec,
+    ) -> Result<Next<net::Request>, middleware::Error> {
+        Ok(Next::Continue(request.with_vals("region", "cn")))
+    }
+
+    async fn after_download(
+        &self,
+        mut response: net::Response,
+        _: &Spec,
+    ) -> Result<Next<net::Response>, middleware::Error> {
+        response.vals.insert("source".into(), Value::from("list"));
+        Ok(Next::Continue(response))
+    }
+
+    async fn before_parse(
+        &self,
+        mut response: net::Response,
+        _: &Spec,
+    ) -> Result<Next<net::Response>, middleware::Error> {
+        assert_eq!(response.request.vals["page"], 1);
+        response.vals.insert("page".into(), Value::from(2));
+        response.vals.remove("obsolete");
+        Ok(Next::Continue(response))
+    }
+}
+
 #[async_trait]
 impl Middleware for RejectSeedAdmission {
     async fn before_scheduler(
@@ -431,6 +469,7 @@ impl downloader::Download for TestDownload {
     }
 }
 
+#[cfg(feature = "ai")]
 fn ai_rules() -> halo::harbor::config::Config {
     halo::harbor::config::Config::from_yaml(
         r#"
@@ -451,6 +490,7 @@ graph:
     .unwrap()
 }
 
+#[cfg(feature = "ai")]
 fn assert_ai_request(request: &ai::Request) {
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/v1/chat/completions");
@@ -461,12 +501,14 @@ fn assert_ai_request(request: &ai::Request) {
     assert_eq!(request.body["model"], Value::from("engine-model"));
 }
 
+#[cfg(feature = "ai")]
 fn ai_test_lock() -> &'static tokio::sync::Mutex<()> {
     // Keep the blocking mock providers from contending inside this test binary.
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+#[cfg(feature = "ai")]
 fn ai_test_lease() -> halo::harbor::scheduler::Lease {
     halo::harbor::scheduler::Lease::new(
         std::time::Duration::from_secs(5),
@@ -475,6 +517,7 @@ fn ai_test_lease() -> halo::harbor::scheduler::Lease {
     .unwrap()
 }
 
+#[cfg(feature = "ai")]
 #[tokio::test]
 async fn rules_ai_without_a_provider_returns_a_startup_error() {
     let mut engine = engine::Engine::new()
@@ -489,6 +532,7 @@ async fn rules_ai_without_a_provider_returns_a_startup_error() {
     );
 }
 
+#[cfg(feature = "ai")]
 #[test]
 fn rules_trace_does_not_persist_ai_provider_configuration() {
     let encoded = serde_json::to_string(&halo::harbor::trace::Snapshot::rules(
@@ -502,6 +546,7 @@ fn rules_trace_does_not_persist_ai_provider_configuration() {
     }
 }
 
+#[cfg(feature = "ai")]
 #[tokio::test]
 async fn code_parse_retry_keeps_openai_after_scheduler_replacement() {
     let _guard = ai_test_lock().lock().await;
@@ -531,6 +576,7 @@ async fn code_parse_retry_keeps_openai_after_scheduler_replacement() {
     requests.iter().for_each(assert_ai_request);
 }
 
+#[cfg(feature = "ai")]
 #[tokio::test]
 async fn rules_declarative_parser_uses_engine_openai() {
     let _guard = ai_test_lock().lock().await;
@@ -553,6 +599,7 @@ async fn rules_declarative_parser_uses_engine_openai() {
     requests.iter().for_each(assert_ai_request);
 }
 
+#[cfg(feature = "ai")]
 #[tokio::test]
 async fn rules_builder_keeps_openai_after_scheduler_replacement() {
     let _guard = ai_test_lock().lock().await;
@@ -685,6 +732,12 @@ impl downloader::Download for RulesDownload {
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         let body = if request.url.ends_with("/list") {
             r#"<a class="detail" href="/detail/1">One</a><a class="detail" href="/detail/2">Two</a>"#
+        } else if request.url.ends_with("/funds") {
+            r#"[
+                {"url":"/detail/1","code":"001","title":"基金A"},
+                {"url":"/detail/2","code":"002"},
+                {"url":"/detail/3","code":"003","title":"基金C"}
+            ]"#
         } else if request.url.ends_with("/sparse") {
             r#"<h1>Books</h1>
                <a class="detail" href="/detail/1">One</a>
@@ -813,6 +866,139 @@ item:
     );
     assert_eq!(stored.lock().unwrap().len(), 2);
     assert_eq!(engine.scheduler().done_len(), 2);
+}
+
+#[tokio::test]
+async fn rules_use_response_vals_for_conditions_binds_and_request_inheritance() {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: books
+  topic: catalog
+  start:
+    - node: list
+      url: https://example.com/list
+      vals: {page: 1, obsolete: old}
+      middlewares:
+        - {hook: before_download, name: update_page}
+        - {hook: after_download, name: update_page}
+        - {hook: before_parse, name: update_page}
+graph:
+  nodes:
+    list:
+      binds:
+        page: {kind: pipeline, from: $vals.page}
+    detail: {}
+  edges:
+    - from: list
+      when: {from: $vals.page, op: eq, value: 2}
+      kind: request
+      request:
+        node: detail
+        url: https://example.com/detail
+        vals:
+          page: 3
+          original: {from: $binds.page}
+          current: {from: $vals.page}
+        headers: {X-Page: "{vals.page}"}
+"#,
+    )
+    .unwrap();
+    let pushed = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = engine::Engine::new()
+        .with_scheduler(RecordingScheduler::new(pushed.clone(), Default::default()))
+        .with_middleware("update_page", UpdatePage)
+        .with_rules(config)
+        .with_spider(RulesSpider::new())
+        .with_downloader(TestDownload)
+        .build();
+    engine.idle().await.unwrap();
+    let scheduler = &engine.scheduler().inner;
+    assert_eq!(scheduler.done_len(), 2, "{:?}", scheduler.errors());
+    let batches = pushed.lock().unwrap();
+    let (payload, requests) = &batches[0];
+    assert_eq!(payload.vals.len(), 1);
+    assert_eq!(payload.vals["topic"], "catalog");
+    let child = &requests[0];
+    assert_eq!(child.vals["topic"], "catalog");
+    assert_eq!(child.vals["region"], "cn");
+    assert_eq!(child.vals["source"], "list");
+    assert_eq!(child.vals["page"], 3);
+    assert_eq!(child.vals["original"], 2);
+    assert_eq!(child.vals["current"], 2);
+    assert!(!child.vals.contains_key("obsolete"));
+    assert_eq!(child.headers.get("X-Page").unwrap(), "3");
+}
+
+#[tokio::test]
+async fn rules_keep_missing_json_titles_aligned_through_item_storage() {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: funds
+  start: [{node: list, url: https://example.com/funds}]
+graph:
+  nodes:
+    list:
+      fields:
+        links: {extractors: [{kind: json, expr: "$[*].url"}]}
+        codes: {extractors: [{kind: json, expr: "$[*].code"}]}
+        titles: {extractors: [{kind: json, expr: "$[*].title"}]}
+    detail: {}
+  edges:
+    - from: list
+      kind: request
+      request:
+        node: detail
+        url: {from: $fields.links}
+        vals:
+          code: {from: $fields.codes}
+          title: {from: $fields.titles}
+    - from: detail
+      kind: item
+      vals:
+        code: {from: $vals.code}
+        title: {from: $vals.title}
+item:
+  schema:
+    fields:
+      code: {type: string, rules: [required]}
+      title: {type: string}
+"#,
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("harbor-funds-{}", uuid::Uuid::now_v7()));
+    let mut engine = engine::Engine::new()
+        .with_rules(config)
+        .with_spider(RulesSpider::new())
+        .with_downloader(RulesDownload)
+        .with_store(halo::harbor::item::Jsonl::with_dir(&dir))
+        .build();
+    engine.idle().await.unwrap();
+    let scheduler = engine.scheduler();
+    assert_eq!(scheduler.done_len(), 4, "{:?}", scheduler.errors());
+
+    let mut files = tokio::fs::read_dir(dir.join("data/items/output/funds"))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    while let Some(file) = files.next_entry().await.unwrap() {
+        let records = tokio::fs::read_to_string(file.path()).await.unwrap();
+        for line in records.lines() {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            rows.push(record["data"].take());
+        }
+    }
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+    rows.sort_by(|a, b| a["code"].as_str().cmp(&b["code"].as_str()));
+    assert_eq!(
+        Value::Array(rows),
+        serde_json::json!([
+            {"code": "001", "title": "基金A"},
+            {"code": "002", "title": ""},
+            {"code": "003", "title": "基金C"}
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1289,7 +1475,11 @@ async fn code_parse_retry_reuses_the_emitted_request_id() {
     let scheduler = RecordingScheduler::new(pushed_requests.clone(), records);
     let attempts = Arc::new(AtomicUsize::new(0));
     init_run(&scheduler.inner).await;
-    let request = bound_request("https://example.com/source").with_retry(1, [0]);
+    let request = bound_request("https://example.com/source")
+        .with_vals("page", 1)
+        .with_vals("obsolete", "old")
+        .with_middleware(Spec::new("update_page").hook("before_parse"))
+        .with_retry(1, [0]);
     scheduler
         .inner
         .push(payload::Payload::new().requests(vec![request]))
@@ -1298,6 +1488,7 @@ async fn code_parse_retry_reuses_the_emitted_request_id() {
     let mut engine = engine::Engine::new()
         .with_scheduler(scheduler)
         .with_downloader(TestDownload)
+        .with_middleware("update_page", UpdatePage)
         .with_spider(RetryingRequestSpider::new(attempts.clone()))
         .build();
 
@@ -1309,7 +1500,11 @@ async fn code_parse_retry_reuses_the_emitted_request_id() {
         .iter()
         .flat_map(|(_, requests)| requests)
         .filter(|request| request.url.ends_with("/child"))
-        .map(|request| request.id.as_str())
+        .map(|request| {
+            assert_eq!(request.vals["page"], 2);
+            assert!(!request.vals.contains_key("obsolete"));
+            request.id.as_str()
+        })
         .collect::<Vec<_>>();
     assert_eq!(child_ids.len(), 2);
     assert_eq!(child_ids[0], child_ids[1]);
@@ -2339,6 +2534,7 @@ impl LifecycleScheduler {
         self
     }
 
+    #[cfg(feature = "ai")]
     fn with_lease(mut self, lease: halo::harbor::scheduler::Lease) -> Self {
         self.inner = halo::harbor::Memory::new().with_lease(lease);
         self
@@ -4267,7 +4463,11 @@ async fn tx_events_keep_current_request_context_and_inherit_trace_fields() {
         )
         .await
         .unwrap();
-    let mut request = net::Request::new("https://example.com/emit").unwrap();
+    let mut request = net::Request::new("https://example.com/emit")
+        .unwrap()
+        .with_vals("page", 1)
+        .with_vals("obsolete", "old")
+        .with_middleware(Spec::new("update_page").hook("before_parse"));
     request.id = "source-7".to_string();
     request.task_id = "task-7".to_string();
     request.trace_id = "trace-7".to_string();
@@ -4280,6 +4480,7 @@ async fn tx_events_keep_current_request_context_and_inherit_trace_fields() {
         .with_scheduler(scheduler)
         .with_store(store)
         .with_downloader(TestDownload)
+        .with_middleware("update_page", UpdatePage)
         .with_spider(EventSpider::new())
         .build()
         .with_concurrency(2);
@@ -4314,6 +4515,8 @@ async fn tx_events_keep_current_request_context_and_inherit_trace_fields() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].task_id, "task-7");
     assert_eq!(requests[0].trace_id, "trace-7");
+    assert_eq!(requests[0].vals["page"], 2);
+    assert!(!requests[0].vals.contains_key("obsolete"));
     drop(pushed_requests);
 
     assert_eq!(pushed_items.lock().unwrap().as_slice(), [payload]);

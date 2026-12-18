@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.1" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
-worker = { package = "halo-harbor-worker", version = "=0.5.1" }
+halo = { package = "halo-harbor", version = "=0.4.2" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.2", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.2" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +29,22 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # The custom Load example uses Tokio channels.
 tokio = { version = "1", features = ["macros", "rt", "fs", "signal", "sync"] }
 ```
+
+HTTP, Memory, Rules and local JSONL need no extra features on `halo` or `worker`.
+The Worker example above selects Redis. Combine the features you need in one array per dependency:
+
+| Use case | Dependency | Features |
+|---|---|---|
+| Browser navigation, waiting, scrolling or login | `halo` locally or `worker` for the Worker | `["browser"]` |
+| AI extraction | `halo` locally or `worker` for the Worker | `["ai"]` and inject a provider with `.with_ai(openai)` |
+| Redis queues, storage, deduplication or rate limiting | `halo_harbor_contrib` | `["redis"]` |
+| Shared browser cookies in Redis | `halo_harbor_contrib` | `["redis", "browser"]` and `browser` on the Worker |
+| MySQL or PostgreSQL scheduler | `halo_harbor_contrib` | `["mysql"]` or `["postgres"]` |
+
+`worker` forwards `browser` and `ai` to the core. A producer that validates the DSL also needs
+the features used by the entire graph. For example, the EastMoney rules need `browser` for detail
+pages even though the list uses HTTP. Validation rejects missing features before execution.
+Enable Browser mode on the scheduler as well to claim Browser Requests.
 
 Use `halo::harbor::...` for core APIs, `halo_harbor_contrib::...` for contrib implementations,
 and `worker::...` for the Worker wrapper. The crates are independent; contrib and Worker are not
@@ -104,10 +120,10 @@ Run these commands in separate terminals from the workspace root using the same 
 
 ```bash
 # Terminal 1: leave the Worker running.
-cargo run -p examples --bin worker
+cargo run -p examples --features redis --bin worker
 
 # Terminal 2: submit one configuration with a fresh trace ID.
-cargo run -p examples --bin submit
+cargo run -p examples --features redis --bin submit
 ```
 
 The [producer](../examples/src/bin/submit.rs) loads [rules-worker.yaml](../examples/rules-worker.yaml).
@@ -129,10 +145,11 @@ configuration reads, but the Worker keeps claiming Requests. Returning `Ok(Some(
 the message; validation or initialization failures do not reinsert it. On shutdown, the Worker stops
 reading new configurations and waits for any configuration already returned to finish initialization.
 
-If the application already uses a Tokio channel, replace the Redis Load above with:
+If the application already uses a Tokio channel, send configurations through it and schedule
+Requests with Memory:
 
 ```rust
-use halo::harbor::async_trait;
+use halo::harbor::{Memory, async_trait};
 use halo::harbor::load::{Error, Load, Message};
 use tokio::sync::{Mutex, mpsc};
 
@@ -148,9 +165,19 @@ impl Load for Queue {
 
 // Keep the sender to submit validated messages.
 let (sender, receiver) = mpsc::channel(16);
+// Share the queue with the Worker and keep a handle for cleanup.
+let scheduler = Memory::new();
 let engine = worker::Engine::new(worker::Config::default())
+    .with_scheduler(scheduler.clone())
     .with_load(Queue(Mutex::new(receiver)));
 ```
+
+Choose the cleanup interval in your application. For two days of retention, call
+`scheduler.cleanup(now_millis - 2 * 86_400_000)` from your periodic task, where `now_millis` is
+the current Unix timestamp in milliseconds. Cleanup skips queued and processing Requests and
+removes a Request only if every version completed strictly before the cutoff. It returns the
+number of distinct Requests removed without resetting cumulative done or failed counts.
+Calling `Memory::new()` again creates an independent queue.
 
 Before restarting a Redis, MySQL or PostgreSQL Worker with the same ID, confirm that the old
 Worker is offline. Registration is blocked while it still owns processing Requests, even if the new
@@ -193,6 +220,22 @@ Stage retries stop on success and do not increase `requeue_count`. Backoff is in
 the last value repeats. Only the Scheduler maintains `requeue_count`. In the DSL, configure
 `requeue_limit` on `spider.start[*]` or `graph.edges[*].request` (default 0, maximum 128).
 The initial execution does not count as a requeue.
+
+With `requeue_limit: 1`, the first settled failure requeues the Request with `requeue_count=1`:
+
+- Memory allows its only Worker, `local`, to claim it again.
+- Redis, MySQL and PostgreSQL exclude every Worker ID that failed this Request. If A is the
+  only Worker, the Request stays `pending` until B joins the same queue with a matching download
+  mode. Restarting A with the same ID does not restore eligibility. Waiting consumes no further
+  budget. If B fails, the Request becomes `failed`.
+
+For a persistent queue with only one Worker, use `with_retry(...)` for local stage retries and
+leave `requeue_limit` at 0 unless another Worker can take over.
+
+Use `Request.vals` before downloading. `Response::new` inherits these values. The
+`after_download` and `before_parse` hooks can update or remove business fields in
+`Response.vals`. Both `response.follow()` and Rules `$vals` use the updated values.
+Tx does not restore fields removed by these hooks.
 
 Use the final response URL as the base for page links:
 
@@ -440,12 +483,12 @@ Propagate `scheduler::Error` on failure. A storage error is not an empty queue.
 | `push(payload)` | Enqueue only `payload.requests`. Replaying an ID with the same initial snapshot is a no-op. Reject the entire batch on any conflict. |
 | `trace(trace_id)` | Return `Some(snapshot)`, or `None` only if the record is absent. |
 | `next_requests(limit)` | Atomically claim and restore at most `limit` eligible Requests for this Worker and its download modes. Bind the owner and version. Return an empty `Vec` when none are ready; the Worker keeps waiting. |
-| `has_pending_requests()` | Return `true` for any queued or processing Request in the Worker's modes, even if it cannot be claimed immediately. |
+| `has_pending_requests()` | Count processing Requests in the Worker's modes and eligible queued Requests, including delayed ones. Return `false` if only queued Requests excluding this Worker remain. |
 | `ack(&payload)` | Confirm the Engine accepted the claim. This does not mark the Request successful. |
 | `release(&payload)` | Give up the claim without consuming the requeue budget. |
 | `refresh_lease(&payload)` | Renew only a confirmed claim still owned by this Worker. Implement this method even for a backend without leases. |
 | `success(&payload)` | Settle success and merge statistics once, even if settlement is replayed. |
-| `failure(&payload)` | Settle failure and merge statistics once. Apply `requeue_limit` and Worker eligibility to requeue or fail permanently. Do not repeat middleware retries. |
+| `failure(&payload)` | Settle failure and merge statistics once. The remaining requeue budget decides whether to requeue or fail permanently. A requeued Request waits if no Worker is eligible. |
 | `close()` | Release resources on shutdown without changing settled results. |
 
 When implementing a backend, call the [`Payload` validators](../src/payload/contract.rs) before writing:
@@ -710,8 +753,13 @@ The Item edge passes the parsed values to the Rust Spider Item handler registere
 `fn` is omitted, the framework calls the handler named `item`. `item.schema` remains the per-Rules
 field-validation contract.
 
+Use the same row selector for related columns. For example, `$.data.items[*].code` and
+`$.data.items[*].title` stay aligned. If the second title is missing or null, the three
+titles are `["Fund A", "", "Fund C"]`. A page-level value such as `$.data.total` remains a
+shared scalar. An entirely empty column tries the next extractor before required checks or defaults.
+
 For example, `$.data.diff[*].f12` selects security codes from the EastMoney quote response. A valid miss
-continues to the next extractor. One match remains its JSON value and multiple matches become an
+continues to the next extractor. One row keeps its field value and multiple rows become an
 array under the existing Rules cardinality contract. Invalid JSON and invalid JSONPath expressions
 are errors. There is no generic Healing stage: JSON selection has no Healing or AI fallback.
 
@@ -781,6 +829,17 @@ Array-valued `request.vals` must match the original URL array length. For exampl
 with codes `["A", "B", "C"]` produces A at index 1 and C at index 3. Mismatched lengths and URL
 values other than strings or null still fail.
 
+Each child inherits `Response.vals` before applying `edge.request.vals`. If `before_parse`
+changes `page` from 1 to 2, `$vals.page` in `when`, `binds` and Item mappings reads 2.
+Setting `vals: {page: 3}` on one child makes its request template `{vals.page}` read 3
+without changing the current node or sibling edges.
+
+Use `$.rows[*].url` for detail links or `$.rows[*].code` to build URLs in `binds`. A one-row
+last page still gets `idx=1` without `default: []`. No matches produce no requests. A scalar
+link such as `$.next_url` does not automatically add `idx`. For dynamic CSS or regex links,
+use `{idx}` or `{vals.idx}` in the request template (e.g. `headers: {X-Row: "{idx}"}`)
+to number even a single match.
+
 Use the same CSS row selector for links and their values. For example, pair
 `a.detail::attr(href)` with `a.detail::attr(data-code)`. If only the second of two links has
 code B, the codes are `["", "B"]`. Avoid `a.detail[data-code]`: it removes rows before extraction.
@@ -811,6 +870,7 @@ effective topic precedence is `DSL spider.topic`, then `Engine::with_topic(...)`
 `name()`. Harbor writes the effective value to the initial Request's `vals.topic`, carries it through
 descendant Requests, and exposes it as the routing value `Payload.vals["topic"]` to the Item Store. Other
 Request `vals` are not copied into the Payload. `start` and Request edges cannot override this reserved value.
+Custom downloaders and middleware must not add, remove or replace `vals.topic`.
 For every Rules Request, the shared Executor directly interprets the DSL node selected by `Request.node`;
 it does not call the Rust Spider's Code-mode `index` entry. The same Executor path handles both modes,
 with the Trace Snapshot deciding whether the Request is Code or Rules.
@@ -951,8 +1011,9 @@ An empty claim waits one second and retries by default; `with_idle_interval(dura
 positive startup-frozen interval. Empty queues never stop the Worker. `Runtime::start()` listens for
 SIGINT/SIGTERM, stops new claims, lets an active claim return, drains accepted Request and Tx work
 without an internal timeout, and then closes its components.
-An awaited Tx call can use the current Request context. A Tx clone moved into a detached task retains
-only `task_id / trace_id`; it never retains Request ownership, lease identity, node, version, or stats.
+An awaited Tx call can use the current Request context. A Tx cloned during parsing and moved into a
+detached task retains `task_id`, `trace_id` and the current business values. It never retains Request
+ownership, lease identity, node, version, or stats.
 Every emitted Request must match that Tx `task_id / trace_id` before any `before_scheduler` Middleware
 runs. Middleware can update business values but must preserve `id`, `task_id`, `trace_id`,
 and `node`. It cannot add, remove, or replace `vals.topic`.
@@ -997,6 +1058,11 @@ than emulating member expiry with Sets or rotating buckets. The first Worker tha
 options.
 
 ## HTTP Downloader
+
+Set `User-Agent` in `headers` to identify your client. If omitted, each download uses a
+Harbor UA with a version and a random suffix. It is not stored in the snapshot. Same-origin
+redirects keep the current UA. Cross-origin redirects use a generated UA instead of forwarding
+your custom value. Only Browser requests accept `wait_selector` and `scroll`.
 
 The HTTP downloader applies proxy and TLS settings per Request. It reuses clients only for the same
 proxy URL and `accept_invalid_certs` setting, retains at most 64 idle clients by default, lazily
@@ -1066,7 +1132,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.1", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.2", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide
@@ -1233,10 +1299,10 @@ feature is disabled. Reporting failures do not participate in Request success, f
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace --all-targets
-cargo test --workspace --all-targets --features runtime-tracing
+cargo test --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-targets --features runtime-tracing -- -D warnings
-cargo doc --workspace --no-deps
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo doc --workspace --all-features --no-deps
 ```
 
 Each Scheduler owns its Worker identity and supported download modes; Engine supplies only frozen
@@ -1245,10 +1311,12 @@ must remain atomic with claim. Redis and MySQL are the available
 persistent Scheduler implementations and are covered by the shared Scheduler conformance suite.
 Optional `fastrace` runtime tracing is implemented; the Browser Downloader now uses `thirtyfour` for
 Chrome/Chromium navigation and rendered DOM, and mixed HTTP/browser end-to-end acceptance is implemented. If a
-Browser Request does not specify `User-Agent`, the Worker selects one from the built-in Chrome UA pool for each
+Browser Request does not specify `User-Agent`, the Worker derives one from the current Chrome UA for each
 navigation; an explicit Request `User-Agent` is preserved. UA selection is request-local and does not change the
 Session key or Snapshot. AI provider configuration is already Worker-local: one reusable
 `ai::OpenAI` provider is injected through `Engine::with_ai`, while Rules retain only the prompt.
+
+Browser navigation supports only GET without a request `body`. Use HTTP for other methods or request bodies.
 
 Browser login belongs to `spider.login`; it is not a separate login Request. When a Trace is created, the login
 configuration is frozen with the Rules DSL at `traces.snapshot.dsl.spider.login`. During Request execution the
@@ -1329,7 +1397,8 @@ capabilities. Missing metadata or an empty mode set is rejected during Scheduler
 
 Media normalization does not download files by itself. Choose one source of attachment settings:
 
-- When creating a Code trace, set the policy with `.with_attachment_config(config)`.
+- When creating a Code trace, pass an `item::attachment::Config` to `.with_attachment_config(config)`
+  on either `engine::Engine` or `worker::Engine`.
 - With `.with_rules(...)` or `.with_load(...)`, use only `spider.attachment` in the task DSL.
   Enable both `spider.attachment.enabled` and `node.fields.<name>.download` to download the field.
   Mixing either mode with `.with_attachment_config(...)` fails at startup, even if the DSL

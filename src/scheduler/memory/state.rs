@@ -90,22 +90,20 @@ impl State {
     }
 
     pub(super) fn cleanup(&mut self, before: i64) -> usize {
-        let mut active_ids = self.queue.request_ids();
-        active_ids.extend(self.processing.keys().cloned());
+        let mut retained_ids = self.queue.request_ids();
+        retained_ids.extend(self.processing.keys().cloned());
+        // A recent completion protects every version of the same request.
+        for ((id, _), completion) in &self.completed {
+            if completion.completed_at >= before {
+                retained_ids.insert(id.clone());
+            }
+        }
 
         let removable_ids = self
-            .request_hashes
+            .completed
             .keys()
-            .filter(|id| !active_ids.contains(*id))
-            .filter(|id| {
-                let mut entries = self
-                    .completed
-                    .iter()
-                    .filter(|((request_id, _), _)| request_id == *id);
-                entries.next().is_some()
-                    && entries.all(|(_, completion)| completion.completed_at < before)
-            })
-            .cloned()
+            .filter(|(id, _)| !retained_ids.contains(id) && self.request_hashes.contains_key(id))
+            .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
 
         self.completed

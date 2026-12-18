@@ -1,6 +1,6 @@
 [package]
 name = "halo-harbor-worker"
-version = "0.5.1"
+version = "0.5.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,9 +8,17 @@ description = "Generic worker runtime for Harbor crawler applications."
 repository = "https://github.com/halo-space/harbor"
 readme = "../README.md"
 
+[package.metadata.docs.rs]
+all-features = true
+
 [lib]
 name = "worker"
 
+[features]
+default = []
+ai = ["harbor/ai"]
+browser = ["harbor/browser"]
+
 [dependencies]
-harbor = { package = "halo-harbor", path = "..", version = "0.4.1" }
+harbor = { package = "halo-harbor", path = "..", version = "0.4.2" }
 tokio = { workspace = true }

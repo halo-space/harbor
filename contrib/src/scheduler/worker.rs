@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use harbor::{net, scheduler};
+#[cfg(any(feature = "mysql", feature = "postgres"))]
 use sha2::{Digest as _, Sha256};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -94,6 +95,7 @@ pub(super) fn pending_recovery(id: &str) -> scheduler::Error {
     ))
 }
 
+#[cfg(any(feature = "mysql", feature = "postgres"))]
 pub(super) fn registration_token(worker_id: &str, open_key: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(worker_id.as_bytes());

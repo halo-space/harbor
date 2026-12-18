@@ -26,7 +26,7 @@ async fn engine_with_load_validates_before_init_and_resolves_topics() {
 
     let mut missing_ai = message("ai");
     missing_ai.snapshot.dsl = Some(
-        crate::config::Config::from_yaml(
+        serde_saphyr::from_str(
             r#"
 spider: {name: books, start: [{node: index, url: "https://example.com/books"}]}
 graph:

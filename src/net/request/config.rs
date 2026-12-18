@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::config::Error;
 use crate::middleware;
-use crate::net::{Method, Mode, Request};
+use crate::net::{Method, Mode, Request, Scroll};
 
 use super::{body, template, transport};
 
@@ -65,7 +65,23 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    pub(crate) fn validate(&self, node: &str) -> Result<(), Error> {
+    fn mode(&self) -> Result<Mode, String> {
+        match self.download_mode.as_deref() {
+            None => Ok(Mode::Http),
+            Some(mode) if mode.eq_ignore_ascii_case("http") => Ok(Mode::Http),
+            Some(mode) if mode.eq_ignore_ascii_case("browser") => Ok(Mode::Browser),
+            Some(mode) => Err(format!("unsupported download_mode: {mode}")),
+        }
+    }
+
+    fn method(&self) -> Result<Method, String> {
+        let method = self.method.as_deref().unwrap_or("GET");
+        method
+            .parse()
+            .map_err(|_| format!("unsupported method: {method}"))
+    }
+
+    fn validate(&self, node: &str, scroll: Option<&Scroll>) -> Result<(), Error> {
         if let Some(protocol) = &self.protocol
             && !protocol.eq_ignore_ascii_case("http")
         {
@@ -73,20 +89,19 @@ impl Config {
                 "node {node} uses unsupported protocol: {protocol}"
             )));
         }
-        if let Some(download_mode) = &self.download_mode
-            && !matches!(
-                download_mode.to_ascii_lowercase().as_str(),
-                "http" | "browser"
-            )
-        {
-            return Err(Error::Message(format!(
-                "node {node} uses unsupported download_mode: {download_mode}"
-            )));
-        }
-        if let Some(method) = &self.method {
-            method.parse::<Method>().map_err(|_| {
-                Error::Message(format!("node {node} uses unsupported method: {method}"))
-            })?;
+        let invalid = |error| Error::Message(format!("{node}: {error}"));
+        let mode = self.mode().map_err(invalid)?;
+        mode.validate(
+            &self.method().map_err(invalid)?,
+            self.body.as_ref().is_some_and(|body| !body.is_null()),
+            &self.wait_selector,
+            scroll,
+        )
+        .map_err(invalid)?;
+        if mode == Mode::Browser && !cfg!(feature = "browser") {
+            return Err(invalid(
+                "download_mode: browser requires the `browser` feature".into(),
+            ));
         }
         if self.max_body_bytes == Some(0) {
             return Err(Error::Message(format!(
@@ -100,11 +115,6 @@ impl Config {
                 "node {node} requeue_limit must be between 0 and {}",
                 super::snapshot::MAX_REQUEUES
             )));
-        }
-        if !self.wait_selector.is_empty() {
-            scrape_core::CompiledSelector::compile(&self.wait_selector).map_err(|error| {
-                Error::Message(format!("node {node} has invalid wait_selector: {error}"))
-            })?;
         }
         let mut header_names = HashSet::with_capacity(self.headers.len());
         for (name, value) in &self.headers {
@@ -147,15 +157,11 @@ impl Config {
     pub(crate) fn validate_with(
         &self,
         node: &str,
+        scroll: Option<&Scroll>,
         valid: impl Fn(&str) -> bool,
     ) -> Result<(), Error> {
-        self.validate(node)?;
-        for value in self
-            .headers
-            .values()
-            .chain(self.cookies.values())
-            .chain(self.body.iter())
-        {
+        self.validate(node, scroll)?;
+        for value in self.templates() {
             for reference in template::references(value).map_err(|error| {
                 Error::Message(format!(
                     "node {node} has an invalid request template: {error}"
@@ -171,18 +177,32 @@ impl Config {
         Ok(())
     }
 
+    fn templates(&self) -> impl Iterator<Item = &Value> {
+        self.headers
+            .values()
+            .chain(self.cookies.values())
+            .chain(self.body.iter())
+    }
+
+    pub(crate) fn references(&self, matches: impl Fn(&str) -> bool) -> Result<bool, Error> {
+        for value in self.templates() {
+            if template::references(value)
+                .map_err(Error::Message)?
+                .into_iter()
+                .any(&matches)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn apply_with(
         &self,
         request: &mut Request,
         resolve: impl Fn(&str) -> Option<Value>,
     ) -> Result<(), Error> {
-        request.method = self
-            .method
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| Error::Message("invalid request method".to_string()))?
-            .unwrap_or_default();
+        request.method = self.method().map_err(Error::Message)?;
         request.timeout = self.timeout;
         request.max_body_bytes = self.max_body_bytes;
         if let Some(requeue_limit) = self.requeue_limit {
@@ -190,12 +210,8 @@ impl Config {
         }
         request.wait_selector.clone_from(&self.wait_selector);
         request.dont_filter = self.dont_filter.unwrap_or(false);
-        if let Some(mode) = self.download_mode.as_deref() {
-            request.mode = match mode.to_ascii_lowercase().as_str() {
-                "http" => Mode::Http,
-                "browser" => Mode::Browser,
-                _ => return Err(Error::Message(format!("unsupported download mode: {mode}"))),
-            };
+        if self.download_mode.is_some() {
+            request.mode = self.mode().map_err(Error::Message)?;
         }
 
         for (key, value) in &self.headers {
@@ -309,13 +325,13 @@ mod tests {
             "headers": {"X-Test": "line one\nline two"}
         }))
         .unwrap();
-        assert!(header.validate("index").is_err());
+        assert!(header.validate("index", None).is_err());
 
         let cookie = serde_json::from_value::<Config>(serde_json::json!({
             "cookies": {"session": "line one\nline two"}
         }))
         .unwrap();
-        assert!(cookie.validate("index").is_err());
+        assert!(cookie.validate("index", None).is_err());
     }
 
     #[test]
@@ -325,7 +341,7 @@ mod tests {
         }))
         .unwrap();
 
-        let error = config.validate("index").unwrap_err();
+        let error = config.validate("index", None).unwrap_err();
 
         assert!(error.to_string().contains("use cookies instead"));
     }
@@ -336,7 +352,7 @@ mod tests {
             "max_body_bytes": 0
         }))
         .unwrap();
-        assert!(invalid.validate("detail").is_err());
+        assert!(invalid.validate("detail", None).is_err());
 
         let config = serde_json::from_value::<Config>(serde_json::json!({
             "max_body_bytes": 4_096
@@ -355,7 +371,7 @@ mod tests {
             "requeue_limit": 2
         }))
         .unwrap();
-        config.validate("detail").unwrap();
+        config.validate("detail", None).unwrap();
 
         let mut request = Request::new("https://example.com").unwrap();
         config.apply_with(&mut request, |_| None).unwrap();
@@ -367,7 +383,7 @@ mod tests {
                 "requeue_limit": limit
             }))
             .unwrap();
-            assert!(config.validate("detail").is_err());
+            assert!(config.validate("detail", None).is_err());
         }
         for field in ["max_retry_count", "requeue_count"] {
             assert!(serde_json::from_value::<Config>(serde_json::json!({ (field): 1 })).is_err());
@@ -382,7 +398,7 @@ mod tests {
         }))
         .unwrap();
 
-        config.validate("index").unwrap();
+        config.validate("index", None).unwrap();
     }
 
     #[test]
@@ -395,7 +411,7 @@ mod tests {
         }))
         .unwrap();
 
-        let error = config.validate("index").unwrap_err();
+        let error = config.validate("index", None).unwrap_err();
 
         assert!(error.to_string().contains("duplicate header name"));
     }

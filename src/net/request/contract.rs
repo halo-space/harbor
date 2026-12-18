@@ -17,6 +17,56 @@ pub enum Mode {
     Browser,
 }
 
+impl Mode {
+    pub(crate) fn validate_request(&self, request: &Request) -> Result<(), String> {
+        self.validate(
+            &request.method,
+            !matches!(request.body, Body::Empty),
+            &request.wait_selector,
+            request.scroll.as_ref(),
+        )
+    }
+
+    pub(super) fn validate(
+        &self,
+        method: &Method,
+        has_body: bool,
+        selector: &str,
+        scroll: Option<&Scroll>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Http => {
+                if !selector.is_empty() {
+                    return Err(
+                        "HTTP Downloader does not support wait_selector; use browser mode".into(),
+                    );
+                }
+                if scroll.is_some() {
+                    return Err("HTTP Downloader does not support scroll; use browser mode".into());
+                }
+            }
+            Self::Browser => {
+                if *method != Method::Get {
+                    return Err(format!(
+                        "Browser Downloader only supports GET, received {method:?}"
+                    ));
+                }
+                if has_body {
+                    return Err("Browser Downloader does not support request.body".into());
+                }
+                if !selector.is_empty() {
+                    scrape_core::CompiledSelector::compile(selector)
+                        .map_err(|error| format!("invalid wait_selector: {error}"))?;
+                }
+                if let Some(scroll) = scroll {
+                    scroll.validate()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum State {
@@ -331,6 +381,8 @@ impl Request {
     }
 
     /// Sets the maximum number of times this Request may be re-enqueued after failure.
+    /// Memory allows `local` to claim it again. Redis, MySQL and PostgreSQL wait for a
+    /// different eligible Worker ID, even if only the failed Worker is online.
     pub fn with_requeue_limit(mut self, limit: i32) -> Self {
         self.requeue_limit = limit;
         self
@@ -440,14 +492,9 @@ impl Request {
                 super::snapshot::MAX_REQUEUES
             ));
         }
-        if let Some(scroll) = &self.scroll {
-            scroll
-                .validate()
-                .map_err(|error| format!("new Request has invalid scroll: {error}"))?;
-            if self.mode != Mode::Browser {
-                return Err("new Request scroll requires browser mode".to_string());
-            }
-        }
+        self.mode
+            .validate_request(self)
+            .map_err(|error| format!("new Request: {error}"))?;
         for spec in &self.middlewares {
             middleware::check_request(spec)
                 .map_err(|error| format!("new Request has invalid middleware: {error}"))?;

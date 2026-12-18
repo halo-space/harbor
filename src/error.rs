@@ -1,3 +1,4 @@
+#[cfg(feature = "ai")]
 pub mod ai;
 pub mod config;
 pub mod downloader;
@@ -16,6 +17,7 @@ pub mod stats;
 /// are converted into this type when they enter the shared runtime flow.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "ai")]
     #[error("ai failed: {0}")]
     Ai(#[from] ai::Error),
 

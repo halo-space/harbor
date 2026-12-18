@@ -1,6 +1,8 @@
 use std::any::Any;
 
-use harbor::downloader::{self, Downloader};
+#[cfg(any(feature = "browser", test))]
+use harbor::downloader;
+use harbor::downloader::Downloader;
 use harbor::item::Jsonl;
 use harbor::middleware::{self, Spec};
 use harbor::scheduler::{Init, Scheduler};
@@ -17,9 +19,13 @@ pub struct Engine<S = harbor::scheduler::Memory, D = Downloader, P = RulesSpider
 impl Engine<harbor::scheduler::Memory, Downloader, RulesSpider, Jsonl> {
     pub fn new(config: Config) -> Self {
         let scheduler = harbor::scheduler::Memory::new().with_modes(config.download_modes.clone());
+        #[cfg(feature = "browser")]
+        let downloader = downloader(&config);
+        #[cfg(not(feature = "browser"))]
+        let downloader = Downloader::new();
         let engine = engine::Engine::new()
             .with_scheduler(scheduler)
-            .with_downloader(downloader(&config))
+            .with_downloader(downloader)
             .with_store(Jsonl::with_dir(&config.store_dir))
             .with_spider(rules);
         Self { config, engine }
@@ -69,6 +75,7 @@ impl<S, D, P, O> Engine<S, D, P, O> {
     }
 
     /// Supplies the provider for AI extractors in dynamically loaded rules.
+    #[cfg(feature = "ai")]
     pub fn with_ai(mut self, provider: harbor::ai::OpenAI) -> Self {
         self.engine = self.engine.with_ai(provider);
         self
@@ -89,6 +96,12 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             config: self.config,
             engine: self.engine.with_middleware(name, middleware),
         }
+    }
+
+    /// Sets the policy for a new Code trace. Loaded tasks use their DSL instead.
+    pub fn with_attachment_config(mut self, config: harbor::item::attachment::Config) -> Self {
+        self.engine = self.engine.with_attachment_config(config);
+        self
     }
 
     pub fn with_attachment_downloader<A>(self, downloader: A) -> Self
@@ -116,6 +129,7 @@ where
     P: Any + Spider + 'static,
     O: harbor::item::Store + 'static,
 {
+    /// Runs the configured Worker until shutdown, waiting for work when the queue is empty.
     pub async fn run(self) -> Result<(), harbor::Error> {
         // Avoid retaining a partially moved Engine, including space for the Store, across await.
         let Self { engine, config } = self;
@@ -127,10 +141,7 @@ where
     }
 }
 
-pub async fn run(config: Config) -> Result<(), harbor::Error> {
-    Engine::new(config).run().await
-}
-
+#[cfg(feature = "browser")]
 fn downloader(config: &Config) -> Downloader {
     let mut browser = downloader::browser::Browser::new();
     if let Some(url) = &config.browser.webdriver_url {
@@ -146,7 +157,7 @@ fn downloader(config: &Config) -> Downloader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harbor::{Request, Response, net, trace};
+    use harbor::{Request, Response, harbor::async_trait, item::attachment, load, net, trace};
 
     struct Page;
 
@@ -161,6 +172,54 @@ mod tests {
 
         async fn fetch(&self, request: Request) -> Result<Response, downloader::Error> {
             Ok(Response::new(request, net::StatusCode(200), "article"))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_forwards_attachment_policy_to_the_code_trace() {
+        let policy = attachment::Config {
+            enabled: true,
+            max_body_bytes: 4096,
+            ..Default::default()
+        };
+        let worker = Engine::new(Config::default())
+            .with_attachment_config(policy)
+            .with_downloader(Page)
+            .with_attachment_downloader(attachment::Local);
+        let mut runtime = worker.engine.build();
+        runtime.idle().await.unwrap();
+        let scheduler = runtime.scheduler();
+        let ids = scheduler.trace_ids();
+        assert_eq!(ids.len(), 1);
+        let trace = scheduler.trace(&ids[0]).await.unwrap().unwrap();
+        assert!(trace.dsl.is_none());
+        let policy = trace.attachment.unwrap();
+        assert_eq!(policy["enabled"], true);
+        assert_eq!(policy["max_body_bytes"], 4096);
+    }
+
+    struct Unread;
+
+    #[async_trait]
+    impl load::Load for Unread {
+        async fn load(&self) -> Result<Option<load::Message>, load::Error> {
+            panic!("configuration must be rejected before calling Load");
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_attachment_policy_before_consuming_load() {
+        let engine = || Engine::new(Config::default());
+        let policy = attachment::Config::default();
+        for worker in [
+            engine()
+                .with_attachment_config(policy.clone())
+                .with_load(Unread),
+            engine().with_load(Unread).with_attachment_config(policy),
+        ] {
+            let error = worker.run().await.unwrap_err().to_string();
+            assert!(error.contains("with_attachment_config"), "{error}");
+            assert!(error.contains("spider.attachment"), "{error}");
         }
     }
 

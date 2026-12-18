@@ -4,35 +4,66 @@ use serde_json::Value;
 use super::value;
 use crate::{graph, net, selector};
 
-pub(super) fn url_field<'a>(
+#[derive(PartialEq)]
+pub(super) enum UrlField {
+    Direct,
+    Variable,
+}
+
+// Walk the already validated bindings in reverse dependency order. Variables
+// expand URL templates but do not use blank-link filtering themselves.
+pub(super) fn url_fields<'a>(
     node: &'a graph::node::Config,
-    url: &'a graph::rules::ValueRef,
-) -> Option<&'a str> {
-    let mut source = url.from.as_deref()?;
-    // Validation only permits references to earlier binds.
-    while let Some(name) = source.strip_prefix("$binds.") {
-        let graph::rules::Bind::Pipeline { from, .. } = node.binds.get(name)? else {
-            return None;
+    requests: impl Iterator<Item = &'a graph::request::Spec>,
+) -> IndexMap<&'a str, UrlField> {
+    let mut sources: IndexMap<_, _> = requests
+        .filter_map(|spec| spec.url.from.as_deref())
+        .map(|path| (path, UrlField::Direct))
+        .collect();
+    for (name, bind) in node.binds.iter().rev() {
+        if sources.is_empty() {
+            break;
+        }
+        let Some(source) = sources.swap_remove(format!("$binds.{name}").as_str()) else {
+            continue;
         };
-        source = from;
+        match bind {
+            graph::rules::Bind::Pipeline { from, .. } => {
+                if source == UrlField::Direct {
+                    sources.insert(from, source);
+                } else {
+                    sources.entry(from).or_insert(source);
+                }
+            }
+            graph::rules::Bind::Template { vars, .. } => {
+                for path in vars.values().filter_map(|v| v.from.as_deref()) {
+                    sources.entry(path).or_insert(UrlField::Variable);
+                }
+            }
+        }
     }
-    source.strip_prefix("$fields.")
+    sources
+        .into_iter()
+        .filter_map(|(path, source)| path.strip_prefix("$fields.").map(|field| (field, source)))
+        .collect()
 }
 
 /// 按字段声明依次尝试 extractor，并生成当前 node 的字段值。
 pub(super) async fn parse(
     fields_config: &graph::rules::Fields,
     response: &net::Response,
-    url_fields: &[&str],
+    url_fields: &IndexMap<&str, UrlField>,
 ) -> Result<IndexMap<String, Value>, crate::Error> {
     let mut soup = None;
     let mut document = None;
     let mut fields = IndexMap::new();
     for (name, field) in fields_config {
-        let is_url = url_fields.contains(&name.as_str());
+        let source = url_fields.get(name.as_str());
+        let is_url = source == Some(&UrlField::Direct);
         let mut field_value = None;
         let mut empty_rows = None;
         for extractor in &field.extractors {
+            let mut list = false;
             let selection = match extractor {
                 graph::rules::Extractor::Css { expr, args } => {
                     if soup.is_none() {
@@ -79,12 +110,44 @@ pub(super) async fn parse(
                     if document.is_none() {
                         document = Some(response.json::<Value>()?);
                     }
-                    selector::json::select(
-                        document.as_ref().expect("JSON document initialized above"),
-                        expr,
-                    )
-                    .map(|values| values.into_iter().cloned().collect())
+                    let doc = document.as_ref().expect("JSON document initialized above");
+                    let projection = selector::json::rows(expr);
+                    list = source.is_some() && projection.is_some();
+                    if let Some((rows, column)) = projection
+                        && !column.is_empty()
+                    {
+                        let path = selector::json::compile(&format!("${column}"))?;
+                        let rows = selector::json::select(doc, rows)?;
+                        // Query each row separately: a missing property otherwise shifts all
+                        // following values and can turn a single match into a shared scalar.
+                        let values: Vec<_> = rows
+                            .into_iter()
+                            .map(|row| {
+                                path.query(row)
+                                    .first()
+                                    .filter(|v| !v.is_null())
+                                    .cloned()
+                                    .unwrap_or_else(|| Value::from(""))
+                            })
+                            .collect();
+                        if !is_url && !values.is_empty() && values.iter().all(value::is_empty) {
+                            empty_rows
+                                .get_or_insert_with(|| collapse(values, field.default.as_ref()));
+                            continue;
+                        }
+                        Ok(values)
+                    } else {
+                        selector::json::select(doc, expr)
+                            .map(|values| values.into_iter().cloned().collect())
+                    }
                 }
+                #[cfg(not(feature = "ai"))]
+                graph::rules::Extractor::Ai { .. } => {
+                    return Err(crate::Error::message(
+                        "AI extractor requires the `ai` feature",
+                    ));
+                }
+                #[cfg(feature = "ai")]
                 graph::rules::Extractor::Ai { expr } => response.ai(expr).await.map(|value| {
                     if !is_url && value::is_empty(&value) {
                         Vec::new()
@@ -95,7 +158,11 @@ pub(super) async fn parse(
             };
             match selection {
                 Ok(values) if !values.is_empty() => {
-                    let selected = collapse(values, field.default.as_ref());
+                    let selected = if list {
+                        Value::Array(values)
+                    } else {
+                        collapse(values, field.default.as_ref())
+                    };
                     let empty = if is_url {
                         empty_urls(&selected)
                     } else {
@@ -169,6 +236,15 @@ mod tests {
 
     use super::*;
 
+    async fn parse(
+        fields: &graph::rules::Fields,
+        response: &net::Response,
+        urls: &[&str],
+    ) -> Result<IndexMap<String, Value>, crate::Error> {
+        let urls = urls.iter().map(|&name| (name, UrlField::Direct)).collect();
+        super::parse(fields, response, &urls).await
+    }
+
     fn response(body: &str) -> net::Response {
         net::Response {
             request: net::Request::new("https://example.com").unwrap(),
@@ -183,10 +259,12 @@ mod tests {
             vals: Default::default(),
             kwargs: Default::default(),
             middlewares: Vec::new(),
+            #[cfg(feature = "ai")]
             ai: None,
         }
     }
 
+    #[cfg(feature = "ai")]
     fn response_with_ai(body: &str, output: &str) -> net::Response {
         let (base_url, _) = crate::ai::server::start(Some(output));
         let openai = crate::ai::OpenAI::new(base_url, "secret", "test-model").unwrap();
@@ -412,6 +490,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_selected_url_list_keeps_its_single_row() {
+        let fields = serde_json::from_value(serde_json::json!({
+            "links": {"extractors": [
+                {"kind":"json", "expr":"$.links[*]"},
+                {"kind":"json", "expr":"$.next"}
+            ]},
+            "label": {"extractors": [{"kind":"json", "expr":"$.labels[*]"}]}
+        }))
+        .unwrap();
+        let page = response(r#"{"links":["/book"], "labels":["one"]}"#);
+        let selected = parse(&fields, &page, &["links"]).await.unwrap();
+        assert_eq!(selected["links"], serde_json::json!(["/book"]));
+        assert_eq!(selected["label"], "one");
+        let page = response(r#"{"links":[" "], "next":"/next"}"#);
+        let selected = parse(&fields, &page, &["links"]).await.unwrap();
+        assert_eq!(selected["links"], "/next");
+    }
+
+    #[tokio::test]
+    async fn json_columns_preserve_missing_titles_and_scalar_types() {
+        let fields = serde_json::from_value(serde_json::json!({
+            "codes": {"extractors": [{"kind":"json","expr":"$[*].code"}]},
+            "titles": {"extractors": [{"kind":"json","expr":"$[*].title"}]},
+            "values": {"extractors": [{"kind":"json","expr":"$[*].info.value"}]},
+            "selected": {"extractors": [{"kind":"json","expr":"$[?@.keep].title"}]},
+            "single": {"extractors": [{"kind":"json","expr":"$[0].title"}]}
+        }))
+        .unwrap();
+        let page = response(
+            r#"[
+            {"code":"001","title":"基金A","info":{"value":0}},
+            {"code":"002","keep":true},
+            {"code":"003","title":"基金C","info":{"value":false},"keep":true}
+        ]"#,
+        );
+        let selected = parse(&fields, &page, &[]).await.unwrap();
+        assert_eq!(selected["codes"], serde_json::json!(["001", "002", "003"]));
+        assert_eq!(
+            selected["titles"],
+            serde_json::json!(["基金A", "", "基金C"])
+        );
+        assert_eq!(selected["values"], serde_json::json!([0, "", false]));
+        assert_eq!(selected["selected"], serde_json::json!(["", "基金C"]));
+        assert_eq!(selected["single"], "基金A");
+    }
+
+    #[tokio::test]
+    async fn empty_json_columns_preserve_fallback_default_and_required_checks() {
+        let mut fields: graph::rules::Fields = serde_json::from_value(serde_json::json!({
+            "titles": {"extractors": [{"kind":"json", "expr":"$.rows[*].title"}]},
+            "category": {"default":"other", "extractors":[{"kind":"json","expr":"$.rows[*].category"}]},
+            "labels": {"extractors": [
+                {"kind":"json","expr":"$.rows[*].title"},
+                {"kind":"json","expr":"$.rows[*].label"}
+            ]},
+            "urls": {"extractors": [
+                {"kind":"json","expr":"$.rows[*].href"},
+                {"kind":"json","expr":"$.rows[*].url"}
+            ]}
+        })).unwrap();
+        let page = response(r#"{"rows":[{"title":null,"label":"A"},{"label":"B","url":"/b"},{}]}"#);
+        let selected = parse(&fields, &page, &["urls"]).await.unwrap();
+        assert_eq!(selected["titles"], serde_json::json!(["", "", ""]));
+        assert_eq!(selected["category"], "other");
+        assert_eq!(selected["labels"], serde_json::json!(["A", "B", ""]));
+        assert_eq!(selected["urls"], serde_json::json!(["", "/b", ""]));
+        fields["titles"].required = true;
+        let error = parse(&fields, &page, &["urls"]).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("required field is empty: titles")
+        );
+    }
+
+    #[tokio::test]
     async fn rules_json_preserves_scalar_object_and_multiple_values() {
         let spec = graph::rules::FieldsConfig {
             fields: IndexMap::from([
@@ -533,6 +687,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "ai")]
     #[tokio::test]
     async fn rules_ai_uses_response_selector_and_preserves_json() {
         let spec = graph::rules::FieldsConfig {
@@ -556,6 +711,7 @@ mod tests {
         assert_eq!(fields["article"]["author"], Value::from("Ferris"));
     }
 
+    #[cfg(feature = "ai")]
     #[tokio::test]
     async fn empty_ai_json_continues_to_non_css_extractor() {
         let spec = graph::rules::FieldsConfig {
@@ -578,6 +734,7 @@ mod tests {
         assert_eq!(fields["title"], Value::from("Fallback"));
     }
 
+    #[cfg(feature = "ai")]
     #[tokio::test]
     async fn ai_extractor_without_provider_returns_an_explicit_error() {
         let spec = graph::rules::FieldsConfig {

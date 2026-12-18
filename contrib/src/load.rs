@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use harbor::load::{Error, Load, Message};
 use tokio::sync::{Mutex, mpsc};
 
+#[cfg(feature = "redis")]
 pub mod redis;
 
 /// An in-memory task configuration queue.

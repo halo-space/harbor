@@ -1,3 +1,4 @@
+#[cfg(feature = "browser")]
 pub mod browser;
 mod contract;
 mod default;

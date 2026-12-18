@@ -21,11 +21,29 @@ pub(super) fn requests(
         )));
     }
     let source = value::resolve(&spec.url, context)?;
-    let row_count = source.as_array().map(Vec::len);
     let urls = extract_urls(&source)?;
     if urls.is_empty() {
         return Ok(Vec::new());
     }
+
+    // A single CSS or regex match is scalar. Number it only when a dynamic
+    // request explicitly references idx, after URL template variables are resolved.
+    let row_count = if let Some(rows) = source.as_array() {
+        Some(rows.len())
+    } else if spec
+        .url
+        .from
+        .as_deref()
+        .is_some_and(|path| path.starts_with("$fields.") || path.starts_with("$binds."))
+        && spec
+            .transport
+            .references(|name| matches!(name, "idx" | "vals.idx"))
+            .map_err(crate::Error::Config)?
+    {
+        Some(1)
+    } else {
+        None
+    };
 
     let vals = spec
         .vals
@@ -62,7 +80,6 @@ pub(super) fn requests(
             }
             request.task_id.clone_from(&context.request.task_id);
             request.trace_id.clone_from(&context.request.trace_id);
-            request.vals = context.request.vals.clone();
             for (name, value) in &vals {
                 let value = value
                     .as_array()

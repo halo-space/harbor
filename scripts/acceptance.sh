@@ -7,11 +7,12 @@ mode="${1:-all}"
 run_test() {
     local test_name="$1"
     local filter="$2"
-    cargo test --test "$test_name" "$filter" -- --ignored --nocapture
+    shift 2
+    cargo test "$@" --test "$test_name" "$filter" -- --ignored --nocapture
 }
 
 run_network() {
-    run_test eastmoney_funds eastmoney_fund_rules_fetch_ranking_and_overview
+    run_test eastmoney_funds eastmoney_fund_rules_fetch_ranking_and_overview --features browser
     run_test eastmoney_funds real_http_keyword_post_round_trip
     run_test json_selector eastmoney_json_selector_smoke
 }
@@ -21,8 +22,8 @@ run_browser() {
         echo "skip browser acceptance: WEBDRIVER_URL is not set"
         return
     fi
-    run_test eastmoney_funds eastmoney_fund_rules_run_full_graph
-    run_test x_profile x_profile_rules_fetch_posts_and_items
+    run_test eastmoney_funds eastmoney_fund_rules_run_full_graph --features browser
+    run_test x_profile x_profile_rules_fetch_posts_and_items --features browser
 }
 
 run_x_account() {

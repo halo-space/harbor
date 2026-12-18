@@ -178,18 +178,14 @@ impl Snapshot {
         if self.max_body_bytes == Some(0) {
             return Err("Request Snapshot max_body_bytes must be positive".to_string());
         }
-        if !self.wait_selector.is_empty() {
-            scrape_core::CompiledSelector::compile(&self.wait_selector)
-                .map_err(|error| format!("Request Snapshot wait_selector is invalid: {error}"))?;
-        }
-        if let Some(scroll) = &self.scroll {
-            scroll
-                .validate()
-                .map_err(|error| format!("Request Snapshot {error}"))?;
-            if self.mode != net::Mode::Browser {
-                return Err("Request Snapshot scroll requires browser mode".to_string());
-            }
-        }
+        self.mode
+            .validate(
+                &self.method,
+                !matches!(self.body, net::Body::Empty),
+                &self.wait_selector,
+                self.scroll.as_ref(),
+            )
+            .map_err(|error| format!("Request Snapshot: {error}"))?;
         if self.state != net::State::Pending {
             return Err("queued Request Snapshot state must be pending".to_string());
         }
@@ -458,6 +454,45 @@ graph:
             Snapshot::try_from(missing_trace).unwrap_err(),
             "Request Snapshot trace_id must not be empty"
         );
+    }
+
+    #[test]
+    fn download_options_are_checked_before_queueing_and_after_restore() {
+        let http = request("https://example.com/");
+        let browser = http.clone().with_mode(net::Mode::Browser);
+        let mut snapshot = Snapshot::try_from(browser.clone()).unwrap();
+        for invalid in [
+            http.clone().with_wait_selector("#app"),
+            browser.clone().with_method(net::Method::Post),
+            browser.clone().with_body(net::Body::Text("payload".into())),
+            browser.clone().with_wait_selector("["),
+        ] {
+            assert!(invalid.validate_initial().is_err());
+            assert!(Snapshot::try_from(invalid).is_err());
+        }
+        snapshot.method = net::Method::Head;
+        assert!(
+            snapshot
+                .restore(Some(code_trace()))
+                .unwrap_err()
+                .contains("only supports GET")
+        );
+        let mut snapshot = Snapshot::try_from(http).unwrap();
+        snapshot.wait_selector = "#app".into();
+        assert!(
+            snapshot
+                .restore(Some(code_trace()))
+                .unwrap_err()
+                .contains("wait_selector")
+        );
+        let valid = browser
+            .with_wait_selector("#app")
+            .with_scroll(net::Scroll::default());
+        valid.validate_initial().unwrap();
+        Snapshot::try_from(valid)
+            .unwrap()
+            .restore(Some(code_trace()))
+            .unwrap();
     }
 
     #[test]

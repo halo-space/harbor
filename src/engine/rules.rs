@@ -47,6 +47,7 @@ impl<S, D, P, O> Rules<S, D, P, O> {
         }
     }
 
+    #[cfg(feature = "ai")]
     /// Selects the Worker-local OpenAI provider used by every parsed Response.
     pub fn with_ai(mut self, openai: crate::ai::OpenAI) -> Self {
         self.engine = self.engine.with_ai(openai);
@@ -112,12 +113,12 @@ where
         if config.spider.topic.is_none() {
             config.spider.topic = engine.topic.take();
         }
-        let ai = engine.ai.clone();
+        let has_ai = engine.has_ai();
         let schemas = engine.schemas.clone();
         engine.assemble(|spider| {
             let validation_error = conflict
                 .map(str::to_owned)
-                .or_else(|| validate_ai(&config, ai.as_deref()))
+                .or_else(|| validate_ai(&config, has_ai))
                 .or_else(|| validate_item_functions(spider, &config));
             Init {
                 trace_id: config.next_trace_id(),
@@ -129,7 +130,10 @@ where
     }
 }
 
-fn validate_ai(config: &config::Config, openai: Option<&crate::ai::OpenAI>) -> Option<String> {
+fn validate_ai(config: &config::Config, has_ai: bool) -> Option<String> {
+    if has_ai || !cfg!(feature = "ai") {
+        return None;
+    }
     let uses_ai = config.graph.nodes.values().any(|node| {
         node.fields.values().any(|field| {
             field
@@ -138,8 +142,7 @@ fn validate_ai(config: &config::Config, openai: Option<&crate::ai::OpenAI>) -> O
                 .any(|extractor| matches!(extractor, crate::graph::rules::Extractor::Ai { .. }))
         })
     });
-    (uses_ai && openai.is_none())
-        .then_some("Rules config uses an AI extractor but Engine has no AI provider".to_string())
+    uses_ai.then_some("Rules config uses an AI extractor but Engine has no AI provider".to_string())
 }
 
 fn validate_item_functions<P>(spider: &P, config: &config::Config) -> Option<String>
@@ -165,7 +168,7 @@ where
 pub(super) fn validate_loaded_message<'a, P>(
     message: &'a crate::load::Message,
     spider: &P,
-    ai: Option<&crate::ai::OpenAI>,
+    has_ai: bool,
     schemas: &crate::item::schema::Store,
 ) -> Result<&'a config::Config, crate::Error>
 where
@@ -179,7 +182,7 @@ where
         .dsl
         .as_ref()
         .ok_or_else(|| crate::Error::message("loaded task configuration must contain DSL"))?;
-    if let Some(error) = validate_ai(config, ai) {
+    if let Some(error) = validate_ai(config, has_ai) {
         return Err(crate::Error::message(error));
     }
     if let Some(error) = validate_item_functions(spider, config) {
@@ -370,6 +373,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ai")]
     #[test]
     fn loaded_rules_require_the_worker_ai_provider_before_scheduler_init() {
         let config = config::Config::from_yaml(
@@ -397,7 +401,7 @@ graph:
         let error = validate_loaded_message(
             &message,
             &validation_spider(),
-            None,
+            false,
             &crate::item::schema::Store::new(),
         )
         .unwrap_err();
@@ -434,7 +438,7 @@ item:
         let error = validate_loaded_message(
             &message,
             &validation_spider(),
-            None,
+            false,
             &crate::item::schema::Store::new(),
         )
         .unwrap_err();

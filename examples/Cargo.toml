@@ -6,12 +6,24 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+browser = ["halo/browser", "worker?/browser"]
+redis = ["dep:worker", "dep:halo_harbor_contrib", "halo_harbor_contrib/redis", "dep:tracing-subscriber"]
+
 [dependencies]
 macros = { package = "halo-harbor-macros", path = "../macros", version = "=0.2.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-halo = { package = "halo-harbor", path = "..", version = "=0.4.1" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "=0.7.1" }
+halo = { package = "halo-harbor", path = "..", version = "=0.4.2" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "=0.7.2", optional = true }
 tokio = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-worker = { package = "halo-harbor-worker", path = "../worker", version = "=0.5.1" }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
+worker = { package = "halo-harbor-worker", path = "../worker", version = "=0.5.2", optional = true }
+
+[[bin]]
+name = "worker"
+required-features = ["redis"]
+
+[[bin]]
+name = "submit"
+required-features = ["redis"]

@@ -49,7 +49,7 @@ pub(super) fn resolve_optional_path(
     let value = match root {
         "fields" => context.fields.get(name).cloned(),
         "binds" => context.binds.get(name).cloned(),
-        "vals" => context.request.vals.get(name).cloned(),
+        "vals" => context.response.vals.get(name).cloned(),
         "response" => match name {
             "url" => Some(Value::String(context.response.url.clone())),
             "status" => Some(Value::from(context.response.status.0)),

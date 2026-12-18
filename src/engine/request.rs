@@ -59,11 +59,14 @@ where
     let response = loop {
         let fetch = async {
             crate::trace::record_http_method(&request.method);
-            let result = downloader.fetch(request.clone()).await;
-            if let Ok(response) = &result {
-                crate::trace::record_http_status(response.status);
+            let response = downloader.fetch(request.clone()).await?;
+            crate::trace::record_http_status(response.status);
+            if response.vals.get("topic") != claimed.vals.get("topic") {
+                return Err(downloader::Error::InvalidConfig(
+                    "downloader must preserve vals.topic".to_string(),
+                ));
             }
-            result
+            Ok(response)
         };
         match crate::trace::operation(
             "downloader.fetch",
@@ -153,9 +156,13 @@ where
         let parsing = crate::trace::operation(
             "executor.parse",
             Some(parse_attempt + 1),
-            tx::scope(claimed, stats.clone(), accepted_items.clone(), async {
-                executor.parse(request.clone(), response.clone()).await
-            }),
+            tx::scope(
+                claimed,
+                &response,
+                stats.clone(),
+                accepted_items.clone(),
+                async { executor.parse(request.clone(), response.clone()).await },
+            ),
             crate::trace::error_class,
         )
         .await;
@@ -403,6 +410,48 @@ mod tests {
         request.trace_id = "trace-1".to_string();
         request.set_snapshot(Arc::new(crate::trace::Snapshot::code("task-1")));
         request
+    }
+
+    #[tokio::test]
+    async fn downloader_cannot_replace_the_claimed_topic() {
+        struct Reroute;
+
+        impl downloader::Download for Reroute {
+            async fn open(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn fetch(
+                &self,
+                request: net::Request,
+            ) -> Result<net::Response, downloader::Error> {
+                let request = request.with_vals("topic", "untrusted");
+                Ok(net::Response::new(request, net::StatusCode(200), "ok"))
+            }
+        }
+
+        let request = claimed("https://example.com")
+            .with_vals("topic", "original")
+            .with_retry(0, []);
+        let executor = Arc::new(Executor {
+            parses: AtomicUsize::new(0),
+        });
+        let error = execute(
+            &request,
+            Arc::new(Reroute),
+            executor.clone(),
+            Arc::new(middleware::Registry::new()),
+            Arc::new(stats::Delta::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::Error::Download(downloader::Error::InvalidConfig(message))
+            if message == "downloader must preserve vals.topic")
+        );
+        assert_eq!(executor.parses.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

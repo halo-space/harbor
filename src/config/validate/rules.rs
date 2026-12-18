@@ -136,7 +136,13 @@ fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
                         Error::Message(format!("node {name} field {field_name} {error}"))
                     })?;
                 }
-                graph::rules::Extractor::Ai { .. } => {}
+                graph::rules::Extractor::Ai { .. } => {
+                    if !cfg!(feature = "ai") {
+                        return Err(Error::Message(format!(
+                            "node {name} field {field_name}: AI extractor requires the `ai` feature"
+                        )));
+                    }
+                }
             }
         }
     }

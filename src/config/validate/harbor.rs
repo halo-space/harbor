@@ -46,6 +46,11 @@ pub(super) fn check(
     }
     check_allowed_domains(&config.allowed_domains, "spider.allowed_domains")?;
     if let Some(login) = &config.login {
+        if !cfg!(feature = "browser") {
+            return Err(config::Error::Message(
+                "spider.login requires the `browser` feature".into(),
+            ));
+        }
         login.validate().map_err(config::Error::Message)?;
     }
     if let Some(attachment) = &config.attachment {
@@ -79,32 +84,9 @@ pub(super) fn check(
         }
         spec.transport.validate_with(
             &format!("spider.start node {}", spec.node),
+            spec.scroll.as_ref(),
             valid_start_template,
         )?;
-        validate_scroll(&format!("spider.start node {}", spec.node), spec)?;
-    }
-    Ok(())
-}
-
-pub(super) fn validate_scroll(
-    location: &str,
-    spec: &graph::request::Spec,
-) -> Result<(), config::Error> {
-    let Some(scroll) = &spec.scroll else {
-        return Ok(());
-    };
-    scroll
-        .validate()
-        .map_err(|error| config::Error::Message(format!("{location} {error}")))?;
-    if !spec
-        .transport
-        .download_mode
-        .as_deref()
-        .is_some_and(|mode| mode.eq_ignore_ascii_case("browser"))
-    {
-        return Err(config::Error::Message(format!(
-            "{location} scroll requires download_mode browser"
-        )));
     }
     Ok(())
 }

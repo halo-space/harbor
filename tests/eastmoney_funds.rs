@@ -1,18 +1,28 @@
+#[cfg(feature = "browser")]
 use std::collections::HashMap;
+#[cfg(feature = "browser")]
 use std::path::PathBuf;
 
-use halo::harbor::config::Config;
-use halo::harbor::downloader::{Download, Downloader, browser::Browser, http::Http};
-use halo::harbor::item::{Jsonl, Map};
-use halo::harbor::net::{Body, Method, Mode, Request};
-use halo::harbor::selector;
-use halo::harbor::{Error, Memory, Spider, Tx, engine};
+use halo::harbor::downloader::{Download, http::Http};
+use halo::harbor::net::{Body, Method, Request};
+#[cfg(feature = "browser")]
+use halo::harbor::{
+    Error, Memory, Spider, Tx,
+    config::Config,
+    downloader::{Downloader, browser::Browser},
+    engine,
+    item::{Jsonl, Map},
+    net::Mode,
+    selector,
+};
 use serde_json::Value;
 
+#[cfg(feature = "browser")]
 struct EastMoneySpider {
     tx: Tx,
 }
 
+#[cfg(feature = "browser")]
 impl Spider for EastMoneySpider {
     type Item = Map;
 
@@ -33,6 +43,7 @@ impl Spider for EastMoneySpider {
     }
 }
 
+#[cfg(feature = "browser")]
 #[tokio::test]
 #[ignore = "requires the public EastMoney service"]
 async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
@@ -68,6 +79,7 @@ async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
     http.close().await.unwrap();
 }
 
+#[cfg(feature = "browser")]
 #[tokio::test]
 #[ignore = "requires the public EastMoney service and a local Chrome/Chromium"]
 async fn eastmoney_fund_rules_run_full_graph() {

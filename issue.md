@@ -962,6 +962,51 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   Worker 0.5.1、宏 0.2.0。已核对 Cargo 解析结果，并用本地打包产物编译独立项目的
   代码模式、Rules、Worker 和自定义调度器示例。已有项目的宽松版本约束不会因此自动收紧。
 
+## 发布包使用体验复查
+
+复查版本：核心 0.4.1、contrib 0.7.1、Worker 0.5.1、宏 0.2.0。使用独立项目、GitHub 公开数据和隔离 Redis 验证。
+
+### P1
+
+- [x] 76. Rules 在 JSON 列表中逐行提取字段，缺失或 null 的位置用 `""` 占位，公共标量仍可广播。
+  实测 [PR #3142](https://github.com/serde-rs/serde/pull/3142) 和 [Issue #3141](https://github.com/serde-rs/serde/issues/3141)：
+  前者保留 `pull_request.url`，后者拿到 `""`。已覆盖稀疏链接、嵌套字段、过滤、切片、回退与必填校验。
+  列表到详情再写入 JSONL 的回归测试保留了全部三条基金记录，`002` 的 `title` 为 `""`，`003` 仍为 `"基金C"`。
+- [x] 77. 列表展开按原始位置写入 `vals.idx`。空页不生成请求，单行仍为 1，跳过空链接不重排。
+  JSON 列表经 `binds` 拼接仍保留单行；CSS 和正则动态链接可在请求模板中引用 `{idx}` 或 `{vals.idx}`。
+  普通单地址不自动编号。已验证零行、单行、多行、链接回退和同页翻页；实测 GitHub `per_page=1`
+  返回 [PR #3144](https://github.com/serde-rs/serde/pull/3144)，详情请求 `vals.idx=1`、`X-Row: 1:3144`。
+- [x] 78. 解析阶段的 Rules `$vals`、`response.follow()` 和 `Tx` 统一使用 `Response.vals`。
+  下一跳显式值优先，不补回被中间件删除的字段。领取身份、版本和路由保持不变，下载器及中间件不能改写 `topic`。
+  已覆盖代码模式、Rules、解析重试和路由保护；实测 GitHub 列表的 `page` 从 1 改为 2，详情请求显式覆盖为 3，
+  模板使用 3，已删除字段未恢复。
+
+### P2
+
+- [x] 79. HTTP 每次下载未指定 User-Agent 时生成 UA，同一重定向链复用，用户值优先。
+  已验证跨源不转发自定义 UA，未配置和显式配置 UA 请求 GitHub PR #3142 均返回 200。
+- [x] 80. HTTP 拒绝 `wait_selector` 和 `scroll`，Browser 只允许不带请求体的 GET。
+  DSL 起始配置、后续节点、代码入队、快照恢复和内置下载器共用校验。合法 Browser 等待与滚动已通过回归。
+- [x] 81. Memory 允许 `local` 再领。Redis、MySQL、PostgreSQL 排除该 Request 所有失败过的 Worker ID；
+  即使只有 A 在线或 A 用同一 ID 重启，也不能重领。请求等待符合条件的 B，等待不消耗重新入队额度。
+  已用 `requeue_limit=1` 在四个后端验证，B 领取时 `requeue_count=1`。阶段内重试仍由 `with_retry` 控制。
+- [x] 82. 应用保留 `Memory`，通过 `.with_scheduler(scheduler.clone())` 与常驻 Worker 共享状态，
+  自行定期调用 `cleanup(before)`。逐条检查包括首条在内的完成记录，只有所有版本均早于截止时间
+  且不在排队或执行中的 Request 才清理。修复前保留两天仍误删刚完成的记录，修复后删除 0 条，
+  重复结算成功，相同 ID 和快照不重复入队。独立项目连续抓取两轮 GitHub 数据，外部清理后仍能继续处理。
+- [x] 83. `worker::Engine::with_attachment_config` 透传给核心，仅在新建 Code Trace 时生效。
+  已验证自定义大小限制写入 Trace，和 `with_load` 两种组合顺序均在消费任务前报错。
+
+### P3
+
+- [x] 84. Worker 只保留 `worker::Engine::new(config)` 组装后调用 `.run().await` 的启动方式。
+  应用按需注入 Load、Scheduler 或 Spider。空队列继续等待，通过 Ctrl-C 或 SIGTERM 正常停止。
+- [x] 85. HTTP、Memory、Rules 和 JSONL 默认可用，`browser`、`ai` 按需编译，
+  Worker 直接转发核心库的开关。contrib 的 `redis`、`mysql`、`postgres` 分别启用，
+  Redis 浏览器 Cookie 存储需要 `redis` 和 `browser`。DSL 在校验时指出未启用的能力。
+  `bash scripts/check-features.sh` 验证 9 组独立构建及依赖树。最小和全功能工作区回归、
+  纯 HTTP POST、Chrome、Redis、MySQL、PostgreSQL 实测通过。
+
 ## 外部验收测试
 
 状态：已确认

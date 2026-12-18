@@ -247,6 +247,7 @@ pub(crate) fn record_http_status(status: crate::net::StatusCode) {
 
 pub(crate) fn error_class(error: &crate::Error) -> &'static str {
     match error {
+        #[cfg(feature = "ai")]
         crate::Error::Ai(_) => "ai",
         crate::Error::Download(_) => "download",
         crate::Error::Config(_) => "config",

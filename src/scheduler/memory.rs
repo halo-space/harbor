@@ -14,11 +14,12 @@ use state::State;
 
 const LOCAL_WORKER: &str = "local";
 
-#[derive(Debug)]
+/// Clones share the queue, active requests, completion history and trace data.
+#[derive(Clone, Debug)]
 pub struct Memory {
     lease: scheduler::Lease,
     modes: Vec<net::Mode>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Memory {
@@ -26,7 +27,7 @@ impl Memory {
         Self {
             lease: scheduler::Lease::default(),
             modes: vec![net::Mode::Http],
-            state: Mutex::new(State::default()),
+            state: Arc::default(),
         }
     }
 
@@ -84,10 +85,11 @@ impl Memory {
             .unwrap_or_default()
     }
 
-    /// Removes terminal history older than `before` while preserving active work.
+    /// Removes terminal requests only when all their completions predate `before`
+    /// (Unix milliseconds). Queued and processing requests are always retained.
     ///
-    /// Memory is a process-local backend, so cleanup is explicit and is not part of the
-    /// Scheduler contract. The caller may invoke it from its own periodic maintenance task.
+    /// Returns the number of distinct requests removed, without resetting cumulative
+    /// done or failed counts. Applications can call this periodically on a clone.
     pub fn cleanup(&self, before: i64) -> usize {
         self.state().cleanup(before)
     }

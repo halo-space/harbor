@@ -1,18 +1,34 @@
+#[cfg(feature = "browser")]
 use crate::downloader::browser::{Browser, CookieStore, MemoryCookieStore};
 use crate::downloader::{self, http::Http};
-use crate::net::{self, Mode};
+use crate::net;
+#[cfg(feature = "browser")]
+use crate::net::Mode;
 
+#[cfg(feature = "browser")]
 pub struct Downloader<C = MemoryCookieStore> {
     http: Http,
     browser: Browser<C>,
+}
+
+#[cfg(not(feature = "browser"))]
+#[derive(Default)]
+pub struct Downloader {
+    http: Http,
 }
 
 impl Downloader {
     pub fn new() -> Self {
         Self::default()
     }
+
+    #[cfg(not(feature = "browser"))]
+    pub fn with_http(self, http: Http) -> Self {
+        Self { http }
+    }
 }
 
+#[cfg(feature = "browser")]
 impl<C: CookieStore> Downloader<C> {
     pub fn with_http(mut self, http: Http) -> Self {
         self.http = http;
@@ -27,6 +43,7 @@ impl<C: CookieStore> Downloader<C> {
     }
 }
 
+#[cfg(feature = "browser")]
 impl Default for Downloader {
     fn default() -> Self {
         Self {
@@ -36,6 +53,22 @@ impl Default for Downloader {
     }
 }
 
+#[cfg(not(feature = "browser"))]
+impl downloader::Download for Downloader {
+    async fn open(&self) -> Result<(), downloader::Error> {
+        self.http.open().await
+    }
+
+    async fn close(&self) -> Result<(), downloader::Error> {
+        self.http.close().await
+    }
+
+    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
+        self.http.fetch(request).await
+    }
+}
+
+#[cfg(feature = "browser")]
 impl<C: CookieStore> downloader::Download for Downloader<C> {
     async fn open(&self) -> Result<(), downloader::Error> {
         if let Err(error) = self.http.open().await {
@@ -68,7 +101,22 @@ impl<C: CookieStore> downloader::Download for Downloader<C> {
 mod tests {
     use super::*;
     use crate::downloader::Download;
+    use crate::net::Mode;
 
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn browser_requests_never_fall_back_to_http() {
+        let request = net::Request::new("https://example.com")
+            .unwrap()
+            .with_mode(Mode::Browser);
+        let downloader = Downloader::new().with_http(Http::new());
+        let err = downloader.fetch(request).await.unwrap_err();
+        assert!(
+            matches!(err, downloader::Error::InvalidConfig(message) if message.contains("`browser` feature"))
+        );
+    }
+
+    #[cfg(feature = "browser")]
     #[tokio::test]
     async fn rejects_non_get_browser_requests_before_starting_a_session() {
         let request = net::Request::new("https://example.com")

@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.1" }
+halo = { package = "halo-harbor", version = "=0.4.2" }
 
-# Redis、MySQL、PostgreSQL Scheduler 和扩展实现。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.1" }
+# 下方 Worker 示例使用 Redis 调度器和配置队列。
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.2", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.1" }
+worker = { package = "halo-harbor-worker", version = "=0.5.2" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -46,6 +46,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "3.0.0-rc.1"
 ```
+
+仅使用 HTTP、Memory、Rules 和本地 JSONL 时，`halo` 和 `worker` 都不需要额外的 features。
+按使用场景在相应依赖上添加 `features`，需要多项时合并到同一个数组：
+
+| 场景 | 依赖 | features |
+|---|---|---|
+| 浏览器导航、等待、滚动或登录 | 本地使用 `halo`，常驻服务使用 `worker` | `["browser"]` |
+| AI 提取 | 本地使用 `halo`，常驻服务使用 `worker` | `["ai"]`，再用 `.with_ai(openai)` 注入提供方 |
+| Redis 队列、存储、去重或限流 | `halo_harbor_contrib` | `["redis"]` |
+| Redis 共享浏览器 Cookie | `halo_harbor_contrib` | `["redis", "browser"]`，Worker 同时启用 `browser` |
+| MySQL 或 PostgreSQL 调度器 | `halo_harbor_contrib` | `["mysql"]` 或 `["postgres"]` |
+
+`worker` 会将 `browser` 和 `ai` 转发给核心库。校验 DSL 的生产端也要启用该任务用到的能力，
+包括后续节点。比如东财列表用 HTTP，详情用 Browser，整个配置需要 `browser`。
+未启用时配置校验会报错。启用 `browser` 后，还要在调度器上选择可领取的下载模式。
 
 核心 `halo::harbor::engine::Engine` 适合本地代码模式和 Rules 模式；常驻 Worker 服务使用
 `worker::Engine`。核心 Engine 使用 `start().await`，Worker 使用 `run().await`；没有任务时持续
@@ -101,10 +116,10 @@ Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `h
 
 ```bash
 # 终端一：启动常驻 Worker。
-cargo run -p examples --bin worker
+cargo run -p examples --features redis --bin worker
 
 # 终端二：每次提交产生一个新的 trace_id。
-cargo run -p examples --bin submit
+cargo run -p examples --features redis --bin submit
 ```
 
 [生产端](../examples/src/bin/submit.rs) 读取 [rules-worker.yaml](../examples/rules-worker.yaml)。
@@ -125,10 +140,10 @@ Engine 的 `.with_topic(...)`、DSL 的 `spider.name` 作为存储主题，取�
 不再读取配置，仍会继续领取 Request。返回 `Ok(Some(message))` 时消息已消费，校验或初始化
 失败不会自动回队列。收到停止信号后，Worker 停止读取新配置，等待已取得的配置完成初始化。
 
-例如，应用已有 Tokio 通道时，可用下面的实现替换上例中的 Redis Load：
+例如，应用已有 Tokio 通道时，可以用它传递任务配置，并用 Memory 调度 Request：
 
 ```rust
-use halo::harbor::async_trait;
+use halo::harbor::{Memory, async_trait};
 use halo::harbor::load::{Error, Load, Message};
 use tokio::sync::{Mutex, mpsc};
 
@@ -144,9 +159,17 @@ impl Load for Queue {
 
 // 应用保留发送端，用它发送校验通过的 Message。
 let (sender, receiver) = mpsc::channel(16);
+// 将共享句柄交给 Worker，应用保留 scheduler 用于清理历史记录。
+let scheduler = Memory::new();
 let engine = worker::Engine::new(worker::Config::default())
+    .with_scheduler(scheduler.clone())
     .with_load(Queue(Mutex::new(receiver)));
 ```
+
+应用自行安排清理周期。比如保留两天，在应用的定时任务中调用
+`scheduler.cleanup(now_millis - 2 * 86_400_000)`，其中 `now_millis` 是当前 Unix 毫秒时间戳。
+只有已离开队列、不在执行、且所有版本的完成时间都早于截止时间的 Request 才会清理。
+返回值是清理的 Request 数，累计完成和失败计数不变。单独调用 `Memory::new()` 会创建另一条独立队列。
 
 持久 Scheduler 首次注册使用调度器的 `.with_claim_limit(...)`（默认 5）。同 ID 重启时
 立即使用存储中的 `claim_limit`，运行中按心跳同步，实际领取还受空闲并发数限制。
@@ -160,11 +183,20 @@ Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进
 
 - `with_retry(3, [1_000, 3_000])`：当前 Worker 上的阶段失败后最多再试 3 次，成功即停止。
   退避时间单位为毫秒，数组用完后沿用最后一个值。不增加 `requeue_count`。
-- `with_requeue_limit(2)`：当前 Request 失败结算后，最多重新入队 2 次，已失败的 Worker
-  不能再领取它。上限为 `0..=128`，默认 0。首次领取不算重新入队。
+- `with_requeue_limit(2)`：当前 Request 失败结算后，最多重新入队 2 次。
+  取值为 `0..=128`，默认 0。首次领取不算重新入队。
 
 DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`。
 `requeue_count` 是调度器维护的实际次数，不是 DSL 配置项。
+
+例如 `requeue_limit: 1`，第一次执行失败并结算后，`requeue_count` 变为 1：
+
+- Memory 只有 `local` 一个执行者，允许它再领一次。
+- Redis、MySQL、PostgreSQL 排除这条 Request 已经失败过的所有 Worker ID。若只有 A 在线，
+  A 失败后请求保持 `pending`，等待同一队列中支持该下载模式的 B。A 用同一 ID 重启也不能重领。
+  等待不会消耗次数。B 再失败则额度耗尽，这条请求变为 `failed`。
+
+如果持久化队列长期只运行一个 Worker，需要在本机重试时使用 `with_retry(...)`，保持 `requeue_limit` 为 0。
 
 ## 部署注意事项
 
@@ -354,6 +386,10 @@ self.tx.request(vec![request]).await?;
 `response.url_join` 只返回完整地址。需要继续抓取时，直接用 `response.follow`，
 它会基于最终页面地址补全链接，并继承 `task_id`、`trace_id` 和 `vals`。
 
+下载前用 `Request.vals` 传递业务字段。`Response::new` 会继承这些值，`after_download`
+和 `before_parse` 可以更新或删除 `Response.vals` 中的业务字段。解析时，代码模式的
+`response.follow()` 和 Rules 的 `$vals` 都使用更新后的值，`Tx` 不会补回被中间件删除的字段。
+
 ```rust
 // 只需要保存完整链接。
 let url = response.url_join("/detail/1")?;
@@ -494,7 +530,7 @@ spider:
 `spider.topic` 时才使用 `.with_topic(...)`；两者都没有时使用 `name()`。框架会把最终值写入初始
 Request 的 `vals.topic`，后续 Request 自动继承；Item Store 从 Item Payload 的
 `Payload.vals.topic` 读取它进行路由。Payload 只携带这个存储路由值，不会复制其他 Request `vals`。
-`before_scheduler` 可以更新业务字段，但不能新增、删除或改写 `vals.topic`。
+自定义下载器和中间件可以更新业务字段，但不能新增、删除或改写 `vals.topic`。
 `start` 和 Request edge 不能覆盖这个值。
 
 `start` 中可以配置完整 Request：
@@ -623,6 +659,20 @@ fields:
         expr: "$.data.total"
 ```
 
+用同一个列表路径提取多列。例如 `$.data.items[*].code` 和 `$.data.items[*].title`
+逐行对应。第二行缺少 `title` 或值为 `null` 时，该位置填 `""`：
+
+```json
+[
+  {"code": "001", "title": "基金A"},
+  {"code": "002", "title": ""},
+  {"code": "003", "title": "基金C"}
+]
+```
+
+提取出的 `titles` 为 `["基金A", "", "基金C"]`，`$.data.total` 仍是整页共用的标量。
+整列都为空时，继续尝试下一个 extractor，再执行原有的必填检查或使用默认值。
+
 以[东财行情接口](https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6)为例，`secids` 指定六只证券，
 `pn=1&pz=6` 取第一页的六条记录，`fields=f12,f14` 只请求代码和名称。
 用 `$.data.diff[*]` 提取每条记录，或用 `$.data.diff[*].f12` 只提取代码。
@@ -742,6 +792,16 @@ graph:
 ```
 
 `request.url` 是数组时会批量生成多条 Request；`request.vals` 的数组按位置对齐，标量会广播到每条 Request。
+
+下一跳先继承 `Response.vals`，再应用 `edge.request.vals`。例如 `before_parse` 将 `page` 从 1
+改为 2，当前节点的 `when`、`binds` 和 Item 映射用 `$vals.page` 读到 2。如果下一跳设置
+`vals: {page: 3}`，它的请求模板 `{vals.page}` 读到 3，当前节点和其他分支仍然读到 2。
+
+列表展开时，`vals.idx` 从 1 开始，表示原始行号。用 `$.rows[*].url` 提取详情地址，
+或用 `$.rows[*].code` 在 `binds` 中拼接地址，末页只剩一行时仍有 `idx=1`，不需要 `default: []`。
+没有匹配行时不生成请求。普通单地址（如 `$.next_url`）不会自动添加 `idx`。
+CSS 或正则提取的动态链接如果需要行号，可以在请求模板中使用 `{idx}` 或 `{vals.idx}`，
+例如 `headers: {X-Row: "{idx}"}`，只命中一条时也会写入行号 1。
 
 列表链接和逐行字段要选中同一组节点。例如用 `a.detail::attr(href)` 提取链接，
 用 `a.detail::attr(data-code)` 提取编号。两行中只有第二行有编号 B 时，
@@ -960,7 +1020,8 @@ item:
 
 默认只保存媒体信息。按任务来源选择附件配置：
 
-- 代码模式创建 Trace 时，用 `.with_attachment_config(config)` 设置附件策略。
+- 代码模式创建 Trace 时，`engine::Engine` 和 `worker::Engine` 都可以用
+  `.with_attachment_config(config)` 设置附件策略，参数类型为 `item::attachment::Config`。
 - `.with_rules(...)` 和 `.with_load(...)` 只读取任务 DSL 的 `spider.attachment`。
   下载时同时设置 `spider.attachment.enabled: true` 和字段的 `download: true`。
   即使 DSL 省略了附件配置，混用 `.with_attachment_config(...)` 也会在启动时报错。
@@ -1136,7 +1197,9 @@ RedisBloom 仍有误判概率。
 
 ### 12.1 HTTP
 
-HTTP 是默认下载模式：
+HTTP 是默认下载模式。未指定 `User-Agent` 时，每次下载自动生成一个带版本和随机后缀的
+Harbor UA，不写入快照。同源重定向沿用本次 UA；跨源时不转发自定义 UA，改用自动生成的值。
+要固定 UA，在 `headers` 中设置 `User-Agent`。HTTP 不能配置 `wait_selector` 或 `scroll`。
 
 ```yaml
 spider:
@@ -1150,7 +1213,7 @@ spider:
 
 ### 12.2 Browser
 
-Browser 适合需要 JavaScript 渲染的页面：
+Browser 适合需要 JavaScript 渲染的页面，只支持不带 `body` 的 GET 导航：
 
 ```yaml
 spider:
@@ -1338,12 +1401,12 @@ let postgres = Postgres::new(postgres_url)?
 | `push(payload)` | 只写入 `payload.requests`。相同 ID 和相同初始快照的重放不重复入队；任一快照冲突则整批失败。 |
 | `trace(trace_id)` | 返回 `Some(snapshot)`，记录不存在才返回 `None`。 |
 | `next_requests(limit)` | 按 Worker 身份和下载能力原子领取并恢复至多 `limit` 条请求，绑定执行者和版本。无可领请求时返回空 `Vec`，Worker 继续等待。 |
-| `has_pending_requests()` | 当前 Worker 能力范围内仍有排队或执行中的请求时返回 `true`，不能只看当前能否立即领取。 |
+| `has_pending_requests()` | 能力范围内有执行中的请求，或当前 Worker 有资格处理的排队请求（含延迟请求）时返回 `true`。仅剩排除当前 Worker 的排队请求时返回 `false`。 |
 | `ack(&payload)` | Engine 接受本次领取时确认执行权，不代表抓取成功。 |
 | `release(&payload)` | 主动归还执行权，允许重新领取，不消耗 `requeue_limit`。 |
 | `refresh_lease(&payload)` | 仅给已确认且仍属于当前 Worker 的请求续租。无租约的实现也要提供该方法。 |
 | `success(&payload)` | 成功结算当前请求，合并统计增量；重复结算不能重复计数。 |
-| `failure(&payload)` | 失败结算并合并统计增量，按 `requeue_limit` 和可用 Worker 决定重新入队或最终失败，不重复执行中间件的重试。 |
+| `failure(&payload)` | 失败结算时按剩余额度决定重新入队或最终失败，统计不重复合并。没有符合条件的 Worker 时，已重新入队的请求仍然等待。 |
 | `close()` | 停机时释放资源，保留已结算结果。 |
 
 自行实现后端时，写入前调用 [`Payload` 的校验方法](../src/payload/contract.rs)：

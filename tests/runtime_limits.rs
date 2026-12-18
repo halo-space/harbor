@@ -5,6 +5,7 @@ use bytes::Bytes;
 use halo::harbor::scheduler::{Init, Scheduler};
 use halo::harbor::{downloader, engine, net, payload};
 
+#[cfg(feature = "ai")]
 #[path = "support/ai.rs"]
 mod ai;
 
@@ -258,8 +259,10 @@ async fn init_run(scheduler: &impl Init) {
         .unwrap();
 }
 
+#[cfg(feature = "ai")]
 const REMOTE_AI_TRACE: &str = "remote-ai-trace";
 
+#[cfg(feature = "ai")]
 fn ai_rules() -> halo::harbor::config::Config {
     halo::harbor::config::Config::from_yaml(
         r#"
@@ -280,6 +283,7 @@ graph:
     .unwrap()
 }
 
+#[cfg(feature = "ai")]
 async fn remote_rules(config: &halo::harbor::config::Config) -> ClaimScheduler {
     let scheduler = ClaimScheduler::remote();
     let task_id = config.spider.name.clone();
@@ -297,6 +301,7 @@ async fn remote_rules(config: &halo::harbor::config::Config) -> ClaimScheduler {
     scheduler
 }
 
+#[cfg(feature = "ai")]
 fn ai_downloader() -> SlowDownload {
     SlowDownload {
         active: Arc::new(AtomicUsize::new(0)),
@@ -414,6 +419,7 @@ async fn scheduler_open_receives_frozen_request_concurrency() {
     );
 }
 
+#[cfg(feature = "browser")]
 #[tokio::test]
 async fn rules_builder_uses_scheduler_request_modes() {
     let config = halo::harbor::config::Config::from_yaml(
@@ -524,6 +530,7 @@ async fn remote_scheduler_consumes_existing_requests_without_creating_a_seed() {
     assert_eq!(runtime.scheduler().inner.done_len(), 1);
 }
 
+#[cfg(feature = "ai")]
 #[tokio::test]
 async fn remote_rules_trace_uses_worker_openai_without_persisting_it() {
     let config = ai_rules();
@@ -569,6 +576,7 @@ async fn remote_rules_trace_uses_worker_openai_without_persisting_it() {
     );
 }
 
+#[cfg(feature = "ai")]
 #[tokio::test]
 async fn remote_rules_trace_without_worker_openai_records_the_failure() {
     let scheduler = remote_rules(&ai_rules()).await;

@@ -27,7 +27,7 @@ pub(crate) fn success(request: &net::Request) -> payload::Payload {
     payload
 }
 
-pub(super) fn failure(request: &net::Request, error: &str) -> payload::Payload {
+pub(crate) fn failure(request: &net::Request, error: &str) -> payload::Payload {
     let mut payload =
         payload::Payload::for_request(request, request.leased_by.clone()).failed(error);
     payload.start_time = Some(1);
