@@ -456,6 +456,11 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - 真实 HTTP POST 测试通过。
 - 使用本机 ChromeDriver 158 的 EastMoney Browser 完整 Graph 测试通过。
 - X 公开主页 Browser 测试重跑通过；首次运行受公开页面加载时序影响失败，未形成稳定代码失败。
+- 使用同一份 EastMoney Rules 配置和 Redis Scheduler，强制终止 Worker 01 后保留未结算 Request；外部健康检查
+  标记其 offline，显式 `recover_worker` 回收 1 条 Request，Worker 02 接管后 ready/processing 均归零。
+- 重启接管场景产生 420 条成功 Request completion，已完成 Request 没有重复执行。
+- 使用 `requeue_limit: 1` 验证失败重试：Worker 01 失败后 Request 以 `requeue_count=1` 重新入队，Worker 02
+  再次领取；第二次失败后进入 `state=3`，`download` 失败统计为 1，未记为成功。
 
 ## 已确认保留的边界
 

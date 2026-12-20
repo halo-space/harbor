@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.3" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.3", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.3" }
+halo = { package = "halo-harbor", version = "=0.4.4" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.4", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.4" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -241,6 +241,22 @@ With `requeue_limit: 1`, the first settled failure requeues the Request with `re
 
 For a persistent queue with only one Worker, use `with_retry(...)` for local stage retries and
 leave `requeue_limit` at 0 unless another Worker can take over.
+
+### Persistent Worker acceptance
+
+With the same Rules configuration and Redis Scheduler, forcibly stopping a Worker leaves its unsettled
+Requests in Redis. After an external health check marks the old Worker offline, another open Scheduler can
+call `recover_worker("worker-01")`; starting Worker 02 then consumes the recovered Requests without
+re-executing Requests that were already completed.
+
+The real acceptance run also covered failure requeueing. With `requeue_limit: 1`, the first failure on
+Worker 01 returned the Request to the queue with `requeue_count=1`, and Worker 02 claimed it. A second
+failure moved the Request to `state = 3` and incremented the node's `download` failure counter. The
+failed Request was never reported as successful.
+
+In the real Redis run, one Request was recovered after Worker 01 crashed and Worker 02 drained both the
+ready and processing queues. The restart scenario produced 420 successful Request completions. The failure
+scenario performed one requeue and then reached the expected terminal failure.
 
 Use `Request.vals` before downloading. `Response::new` inherits these values. The
 `after_download` and `before_parse` hooks can update or remove business fields in
@@ -1170,7 +1186,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.2", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.4", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide

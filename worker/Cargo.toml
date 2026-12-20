@@ -1,6 +1,6 @@
 [package]
 name = "halo-harbor-worker"
-version = "0.5.3"
+version = "0.5.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,5 +20,5 @@ ai = ["harbor/ai"]
 browser = ["harbor/browser"]
 
 [dependencies]
-harbor = { package = "halo-harbor", path = "..", version = "0.4.3" }
+harbor = { package = "halo-harbor", path = "..", version = "0.4.4" }
 tokio = { workspace = true }

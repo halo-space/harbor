@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.3" }
+halo = { package = "halo-harbor", version = "=0.4.4" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.3", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.4", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.3" }
+worker = { package = "halo-harbor-worker", version = "=0.5.4" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -206,6 +206,19 @@ DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`
   等待不会消耗次数。B 再失败则额度耗尽，这条请求变为 `failed`。
 
 如果持久化队列长期只运行一个 Worker，需要在本机重试时使用 `with_retry(...)`，保持 `requeue_limit` 为 0。
+
+### 持久化 Worker 验收
+
+使用同一份 Rules 配置和 Redis Scheduler 进行真实运行时，Worker 进程被强制终止后，Redis 会保留尚未结算的
+Request。外部健康检查确认旧 Worker 离线后，另一个已打开的 Scheduler 调用
+`recover_worker("worker-01")`，再启动 Worker 02，未完成 Request 会继续被消费，已完成的 Request 不会重复执行。
+
+真实验收还覆盖了失败重试：设置 `requeue_limit: 1` 后，Worker 01 的第一次失败会把 Request 重新放回队列并将
+`requeue_count` 置为 1，Worker 02 可以重新领取；第二次失败后 Request 进入 `state = 3`，并增加节点的
+`download` 失败统计。这个过程不会把失败 Request 误记为成功。
+
+本次真实 Redis 验收结果：Worker 01 崩溃后回收 1 条 Request，Worker 02 接管后 ready/processing 队列均归零；
+重启场景的 420 条 Request completion 全部成功。失败场景按 `requeue_limit: 1` 完成一次重新入队后进入最终失败。
 
 ## 部署注意事项
 
