@@ -1,6 +1,6 @@
 [package]
 name = "halo-harbor-contrib"
-version = "0.7.2"
+version = "0.7.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -31,7 +31,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
-harbor = { package = "halo-harbor", path = "..", version = "0.4.2" }
+harbor = { package = "halo-harbor", path = "..", version = "0.4.3" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true, optional = true }
