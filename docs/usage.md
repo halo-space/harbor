@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.2" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.2", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.2" }
+halo = { package = "halo-harbor", version = "=0.4.3" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.3", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.3" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
