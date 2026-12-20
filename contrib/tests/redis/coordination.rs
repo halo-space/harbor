@@ -10,8 +10,11 @@ async fn separate_instances_coordinate_replay_and_concurrent_claims() {
         return;
     };
     let namespace = server::namespace("multi-instance");
-    let left = server.redis(&namespace);
-    let right = server.redis_as(&namespace, worker::B);
+    let left = server.redis(&namespace).with_limit(16).unwrap();
+    let right = server
+        .redis_as(&namespace, worker::B)
+        .with_limit(16)
+        .unwrap();
     server::open(&left).await;
     super::run::init(&left).await;
     server::open(&right).await;

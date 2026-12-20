@@ -14,8 +14,16 @@ async fn different_workers_claim_disjoint_requests() {
         return;
     };
     let database = server.database("worker-claims").await;
-    let first = Arc::new(fixture::scheduler(database.url(), "worker-a"));
-    let second = Arc::new(fixture::scheduler(database.url(), "worker-b"));
+    let first = Arc::new(
+        fixture::scheduler(database.url(), "worker-a")
+            .with_limit(16)
+            .unwrap(),
+    );
+    let second = Arc::new(
+        fixture::scheduler(database.url(), "worker-b")
+            .with_limit(16)
+            .unwrap(),
+    );
     fixture::open(&first).await;
     fixture::open(&second).await;
     fixture::init(&first).await;

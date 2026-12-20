@@ -473,6 +473,8 @@ async fn offline_worker_recovery_requeues_all_modes() {
     let namespace = server::namespace("processing-recovery-limit");
     let scheduler = server
         .redis(&namespace)
+        .with_limit(PER_MODE * 2)
+        .unwrap()
         .with_modes([net::Mode::Http, net::Mode::Browser])
         .unwrap();
     let worker_b = server

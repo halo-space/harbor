@@ -894,7 +894,10 @@ async fn claim_does_not_recover_an_online_workers_requests() {
         return;
     };
     let namespace = server::namespace("lease-recovery-bound");
-    let scheduler = server.redis(&namespace);
+    let scheduler = server
+        .redis(&namespace)
+        .with_limit(RECOVERY_LIMIT + 1)
+        .unwrap();
     let worker_b = server.redis_as(&namespace, worker::B);
     server::open(&scheduler).await;
     server::open(&worker_b).await;
