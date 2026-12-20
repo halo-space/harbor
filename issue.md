@@ -461,6 +461,10 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - 重启接管场景产生 420 条成功 Request completion，已完成 Request 没有重复执行。
 - 使用 `requeue_limit: 1` 验证失败重试：Worker 01 失败后 Request 以 `requeue_count=1` 重新入队，Worker 02
   再次领取；第二次失败后进入 `state=3`，`download` 失败统计为 1，未记为成功。
+- 最新一轮同一 DSL 的 Redis 数据完整性验收运行 8 个 Trace，共 64 条 Request，Worker 01 终止后显式回收 1 条，
+  Worker 02 接管完成；最终 64 条 Request 全部为成功 completion，8 个 Trace 和 18 条 Item 均保留。
+- 验收结束时 ready、processing、ready-events 均为 0，Trace 统计 `items.total=18`、`items.done=18`、
+  `items.download=0`，Redis Store 中 18 条 Item 全部为有效 JSON 且包含基金代码。
 
 ## 已确认保留的边界
 

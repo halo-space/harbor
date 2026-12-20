@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.4" }
+halo = { package = "halo-harbor", version = "=0.4.5" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.4", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.5", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.4" }
+worker = { package = "halo-harbor-worker", version = "=0.5.5" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -219,6 +219,11 @@ Request。外部健康检查确认旧 Worker 离线后，另一个已打开的 S
 
 本次真实 Redis 验收结果：Worker 01 崩溃后回收 1 条 Request，Worker 02 接管后 ready/processing 队列均归零；
 重启场景的 420 条 Request completion 全部成功。失败场景按 `requeue_limit: 1` 完成一次重新入队后进入最终失败。
+
+最新 Redis 数据完整性验收仍使用同一份 Rules 配置，共运行 8 个 Trace。Worker 01 终止并回收 1 条 Request
+后，Worker 02 完成全部 64 条 Request。Redis 中保留 8 个 Trace、64 条成功 completion 和 18 条 Item，
+ready、processing、ready-events 队列均为 0。Trace 统计为 `items.total=18`、`items.done=18`、
+`items.download=0`，所有 Item 都是有效 JSON 且包含基金代码。
 
 ## 部署注意事项
 

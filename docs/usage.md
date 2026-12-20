@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.4" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.4", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.4" }
+halo = { package = "halo-harbor", version = "=0.4.5" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.5", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.5" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -257,6 +257,12 @@ failed Request was never reported as successful.
 In the real Redis run, one Request was recovered after Worker 01 crashed and Worker 02 drained both the
 ready and processing queues. The restart scenario produced 420 successful Request completions. The failure
 scenario performed one requeue and then reached the expected terminal failure.
+
+The latest Redis data-integrity run used the same Rules configuration with 8 Traces. After Worker 01 was
+terminated and one Request was recovered, Worker 02 completed all 64 Requests. Redis contained 8 Traces,
+64 successful completions, 18 Items, and zero Requests in the ready, processing, or ready-events queues.
+Trace statistics reported `items.total=18`, `items.done=18`, and `items.download=0`; every stored Item was
+valid JSON and contained a fund code.
 
 Use `Request.vals` before downloading. `Response::new` inherits these values. The
 `after_download` and `before_parse` hooks can update or remove business fields in
@@ -1186,7 +1192,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.4", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.5", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide
