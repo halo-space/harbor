@@ -60,7 +60,7 @@ serde-saphyr = "3.0.0-rc.1"
 
 `worker` 会将 `browser` 和 `ai` 转发给核心库。校验 DSL 的生产端也要启用该任务用到的能力，
 包括后续节点。比如东财列表用 HTTP，详情用 Browser，整个配置需要 `browser`。
-未启用时配置校验会报错。启用 `browser` 后，还要在调度器上选择可领取的下载模式。
+未启用时配置校验会报错。启用 `browser` 后，还要在调度器上选择可领取的抓取模式。
 
 核心 `halo::harbor::engine::Engine` 适合本地代码模式和 Rules 模式；常驻 Worker 服务使用
 `worker::Engine`。核心 Engine 使用 `start().await`，Worker 使用 `run().await`；没有任务时持续
@@ -129,12 +129,21 @@ cargo run -p examples --features redis --bin submit
 默认 Rules Worker 省略 Item edge 的 `fn` 即调用 `item`。`fn: save` 需要通过
 `.with_spider(...)` 注入注册了 `save` 的 Spider，见 [报纸示例](../examples/src/bin/rules.rs)。
 AI 提取器使用 `worker::Engine::new(config).with_ai(openai)` 注入提供方。
-不同解析能力的 Worker 请使用独立的配置队列和 Request 队列，下载模式只区分 HTTP 和 Browser。
+不同解析能力的 Worker 请使用独立的配置队列和 Request 队列，抓取模式只区分 HTTP 和 Browser。
 静态 `.with_rules(rules)` 与动态 `.with_load(load)` 二选一，不能同时配置。
 
-使用内置 Memory 调度器时，通过 `Config::with_modes(...)` 选择下载模式。使用外部调度器时，
-只在调度器上配置 `.with_modes(...)`。动态加载的任务依次使用 DSL 的 `spider.topic`、
-Engine 的 `.with_topic(...)`、DSL 的 `spider.name` 作为存储主题，取第一个已配置的值。
+使用内置 Memory 调度器时，通过 `Config::with_modes(...)` 选择抓取模式。使用外部调度器时，
+只在调度器上配置 `.with_modes(...)`。静态 Rules 和动态加载的任务都按 `spider.topic`、
+Engine 的 `.with_topic(...)`、`spider.name` 的顺序选择第一个已配置的存储主题。
+
+`with_modes(...)` 只声明可领取的抓取模式，不控制附件下载。使用 `Http::new()` 时只声明
+`[Mode::Http]`；要同时抓取 HTTP 和 Browser，请启用 `browser` 并使用支持两者的 Downloader。
+框架不会根据页面内容自动切换模式。
+
+自定义 Downloader 仅在不支持请求的抓取模式时返回 `downloader::Error::UnsupportedMode`。
+Worker 会停止读取配置和领取请求，归还这条请求及尚未开始执行的请求，等待运行中的请求结束后返回错误。
+归还不消耗重试或重新入队额度，不记录执行失败。修正配置后，同一 Worker ID 仍可领取它。
+Memory 只在当前进程内保留队列，重启进程不能恢复。不要用未修正的配置循环重启。
 
 自定义 `Load::load()` 时，队列暂时为空就等待；返回 `Ok(None)` 表示数据源已结束，Worker
 不再读取配置，仍会继续领取 Request。返回 `Ok(Some(message))` 时消息已消费，校验或初始化
@@ -171,11 +180,11 @@ let engine = worker::Engine::new(worker::Config::default())
 只有已离开队列、不在执行、且所有版本的完成时间都早于截止时间的 Request 才会清理。
 返回值是清理的 Request 数，累计完成和失败计数不变。单独调用 `Memory::new()` 会创建另一条独立队列。
 
-持久 Scheduler 首次注册使用调度器的 `.with_claim_limit(...)`（默认 5）。同 ID 重启时
-立即使用存储中的 `claim_limit`，运行中按心跳同步，实际领取还受空闲并发数限制。
+持久 Scheduler 首次注册使用调度器的 `.with_limit(...)`（默认 5）。同 ID 重启时
+立即使用存储中的 `limit`，运行中按心跳同步，实际领取还受空闲并发数限制。
 
 Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进程已离线。如果它仍有
-`processing` 请求，新进程注册会被拒绝，即使新进程支持的下载模式不同。通过同一 `namespace` 中另一个已打开的
+`processing` 请求，新进程注册会被拒绝，即使新进程支持的抓取模式不同。通过同一 `namespace` 中另一个已打开的
 调度器执行 `scheduler.recover_worker("worker-01").await?`，回收完成后再启动同 ID 的进程。
 不必等其他 Worker 执行完这些请求。心跳超时或租约到期都不会自动回收请求。
 
@@ -193,7 +202,7 @@ DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`
 
 - Memory 只有 `local` 一个执行者，允许它再领一次。
 - Redis、MySQL、PostgreSQL 排除这条 Request 已经失败过的所有 Worker ID。若只有 A 在线，
-  A 失败后请求保持 `pending`，等待同一队列中支持该下载模式的 B。A 用同一 ID 重启也不能重领。
+  A 失败后请求保持 `pending`，等待同一队列中支持该抓取模式的 B。A 用同一 ID 重启也不能重领。
   等待不会消耗次数。B 再失败则额度耗尽，这条请求变为 `failed`。
 
 如果持久化队列长期只运行一个 Worker，需要在本机重试时使用 `with_retry(...)`，保持 `requeue_limit` 为 0。
@@ -373,7 +382,7 @@ let request = Request::new(detail_url)?
     .with_header("Accept", "text/html")?
     .with_timeout(10_000) // 单次下载超时，单位毫秒。
     .with_max_body_bytes(1024 * 1024)
-    .with_vals("source", "news")
+    .with_val("source", "news")
     .with_retry(3, [1_000, 3_000]) // 在当前 Worker 内重试。
     .with_requeue_limit(2); // 失败结算后，最多再入队两次。
 
@@ -384,11 +393,16 @@ self.tx.request(vec![request]).await?;
 ### 2.3 读取 Response
 
 `response.url_join` 只返回完整地址。需要继续抓取时，直接用 `response.follow`，
-它会基于最终页面地址补全链接，并继承 `task_id`、`trace_id` 和 `vals`。
+它会基于最终页面地址补全链接，创建不带请求体的 GET，并继承 `task_id`、`trace_id` 和 `vals`。
+同源跟随保留 `Accept` 等普通请求头，不继承 `Content-Length`、`Content-Type` 等请求体相关头。
+跨源跟随不继承原请求头。Cookie 按目标地址匹配。
 
 下载前用 `Request.vals` 传递业务字段。`Response::new` 会继承这些值，`after_download`
 和 `before_parse` 可以更新或删除 `Response.vals` 中的业务字段。解析时，代码模式的
 `response.follow()` 和 Rules 的 `$vals` 都使用更新后的值，`Tx` 不会补回被中间件删除的字段。
+
+只供当前请求使用的参数用 `.with_kwarg("key", value)` 设置，在 `response.kwargs` 中读取。
+`response.follow()` 不会把 `kwargs` 传给下一跳。需要跨节点传递时用 `.with_val("key", value)`。
 
 ```rust
 // 只需要保存完整链接。
@@ -499,7 +513,7 @@ spider:
   # Rules 任务名称。
   name: article
 
-  # 可选存储主题。未配置时使用代码侧的 with_topic；代码侧也未配置时使用 name。
+  # 可选存储主题。未配置时使用 Engine 的 with_topic，再回退到 spider.name。
   topic: article
 
   # 可选配置版本。
@@ -525,11 +539,13 @@ spider:
         source: homepage
 ```
 
-`spider.topic` 与 `spider.name` 同级，是当前 Spider 的存储主题。最终优先级固定为
-`spider.topic`、Engine 的 `.with_topic(...)`、代码模式 Spider 的 `name()`。DSL 没有配置
-`spider.topic` 时才使用 `.with_topic(...)`；两者都没有时使用 `name()`。框架会把最终值写入初始
-Request 的 `vals.topic`，后续 Request 自动继承；Item Store 从 Item Payload 的
-`Payload.vals.topic` 读取它进行路由。Payload 只携带这个存储路由值，不会复制其他 Request `vals`。
+`spider.topic` 与 `spider.name` 同级。按任务来源选择第一个已配置的存储主题：
+
+- Rules（`.with_rules(...)` 或 `.with_load(...)`）：`spider.topic` → Engine 的 `.with_topic(...)` → DSL 的 `spider.name`。
+- 代码模式创建 Trace：Engine 的 `.with_topic(...)` → Rust Spider 的 `name()`。
+
+框架把最终值写入初始 Request 的 `vals.topic`，后续 Request 自动继承。Item Store 从
+`Payload.vals["topic"]` 读取它进行路由。Payload 不会复制其他 Request `vals`。
 自定义下载器和中间件可以更新业务字段，但不能新增、删除或改写 `vals.topic`。
 `start` 和 Request edge 不能覆盖这个值。
 
@@ -764,6 +780,11 @@ binds:
         from: "$fields.article_id"
 ```
 
+用 `$binds.detail_url` 作为 `request.url` 时，模板引用的任一变量为 `null`、空字符串或纯空白，
+就跳过该行。比如 `article_id` 为 `["001", "", "003"]` 时，只生成 `/detail/001` 和 `/detail/003`，
+对应的 `vals.idx` 仍是 1 和 3，其他逐行字段也按原位置取值。`0` 和 `false` 是有效值。
+普通业务模板不会因为变量是空字符串而跳过该行。
+
 ## 8. Edges 下一跳
 
 ### 8.1 列表页生成详情页
@@ -802,6 +823,9 @@ graph:
 没有匹配行时不生成请求。普通单地址（如 `$.next_url`）不会自动添加 `idx`。
 CSS 或正则提取的动态链接如果需要行号，可以在请求模板中使用 `{idx}` 或 `{vals.idx}`，
 例如 `headers: {X-Row: "{idx}"}`，只命中一条时也会写入行号 1。
+
+`{idx}` 和 `{topic}` 是框架保留短名，始终读取当前 Request 的 `vals`；即使存在同名的
+`fields` 或 `binds`，也不会被遮蔽。需要读取业务字段时，使用 `{fields.idx}` 或 `{binds.idx}`。
 
 列表链接和逐行字段要选中同一组节点。例如用 `a.detail::attr(href)` 提取链接，
 用 `a.detail::attr(data-code)` 提取编号。两行中只有第二行有编号 B 时，
@@ -1095,6 +1119,7 @@ graph:
 
 用 `.with_spider_middleware(spec)` 挂载爬虫生命周期回调。`hook` 只能指定
 `before_spider` 或 `after_spider`，省略时两者都执行。其他值会在启动时报错。
+代码中可以用 `Spec::new("dedup").skip()` 跳过当前中间件实例；不调用 `skip()` 就是启用。
 
 Middleware 配置在具体对象上：
 
@@ -1178,6 +1203,11 @@ graph:
 `-1`（永久）。代码模式下 `.with_dedup(["$request.url"], None)` 使用不带实例 `key` 的永久规则。
 两种实现都可用 `ttl: 0` 或 `dont_filter: true` 跳过请求去重。
 
+按 `$request.url` 去重时，默认规范化只影响指纹，不改写请求地址。HTTP 忽略 `#` 及其后面的内容，
+Browser 保留这部分。例如 `/fundranking.html#ddesc` 和 `/fundranking.html#dasc` 在 HTTP 模式下
+视为同一地址，在 Browser 模式下视为两个地址。设置 `args.normalize.enabled: false` 后，
+两种模式都按原始 URL 去重。
+
 同一任务、同一节点内，Request 和 Item 分开去重。同一规则跨 Trace 生效。
 在同一个 hook 挂载多条 `dedup` 时，给每条规则设置不同的实例 `key`，用 `args.key`
 按顺序列出参与去重的字段路径。实例 `key`、字段路径或顺序不同，去重记录就不共用。
@@ -1197,7 +1227,7 @@ RedisBloom 仍有误判概率。
 
 ### 12.1 HTTP
 
-HTTP 是默认下载模式。未指定 `User-Agent` 时，每次下载自动生成一个带版本和随机后缀的
+HTTP 是默认抓取模式。未指定 `User-Agent` 时，每次抓取自动生成一个带版本和随机后缀的
 Harbor UA，不写入快照。同源重定向沿用本次 UA；跨源时不转发自定义 UA，改用自动生成的值。
 要固定 UA，在 `headers` 中设置 `User-Agent`。HTTP 不能配置 `wait_selector` 或 `scroll`。
 
@@ -1252,7 +1282,7 @@ use halo::harbor::downloader::browser::Browser;
 use halo::harbor::net::Mode;
 use halo_harbor_contrib::browser::RedisCookieStore;
 
-// 允许两种下载模式，只有 Browser 按登录标识和站点复用 Cookie。
+// 允许两种抓取模式，只有 Browser 按登录标识和站点复用 Cookie。
 let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
 let browser = Browser::new().with_cookie_store(store);
 let downloader = halo::harbor::downloader::Downloader::new().with_browser(browser);
@@ -1315,8 +1345,7 @@ Redis Store 默认使用 `output`，Redis Scheduler 默认使用 `crawler`。同
 `output:traces`，不会占用调度器的 `crawler:traces` 或配置队列 `harbor:task-config`。
 
 Redis Store 会根据 `Payload.vals["topic"]` 写入 `<namespace>:<topic>`，生产端使用 `RPUSH`，
-业务端使用 `BLPOP` 按先进先出顺序读取；Request 调度仍由 Scheduler 负责。`spider.topic`、Engine 的 `.with_topic(...)` 和代码模式
-的 `Spider::name()` 按优先级决定最终 topic。
+业务端使用 `BLPOP` 按先进先出顺序读取；Request 调度仍由 Scheduler 负责。
 
 ## 14. 选择 Scheduler
 
@@ -1400,7 +1429,7 @@ let postgres = Postgres::new(postgres_url)?
 | `Init::init(trace_id, snapshot, requests)` | 原子保存不可变的 Trace 快照和首批请求。请求须属于该任务和 Trace；空批次也要保存快照。 |
 | `push(payload)` | 只写入 `payload.requests`。相同 ID 和相同初始快照的重放不重复入队；任一快照冲突则整批失败。 |
 | `trace(trace_id)` | 返回 `Some(snapshot)`，记录不存在才返回 `None`。 |
-| `next_requests(limit)` | 按 Worker 身份和下载能力原子领取并恢复至多 `limit` 条请求，绑定执行者和版本。无可领请求时返回空 `Vec`，Worker 继续等待。 |
+| `next_requests(limit)` | 按 Worker 身份和抓取模式原子领取并恢复至多 `limit` 条请求，绑定执行者和版本。无可领请求时返回空 `Vec`，Worker 继续等待。 |
 | `has_pending_requests()` | 能力范围内有执行中的请求，或当前 Worker 有资格处理的排队请求（含延迟请求）时返回 `true`。仅剩排除当前 Worker 的排队请求时返回 `false`。 |
 | `ack(&payload)` | Engine 接受本次领取时确认执行权，不代表抓取成功。 |
 | `release(&payload)` | 主动归还执行权，允许重新领取，不消耗 `requeue_limit`。 |
@@ -1424,7 +1453,7 @@ let postgres = Postgres::new(postgres_url)?
 | --- | --- | --- |
 | `Init::initializes_run()` | `false` | 不带 `Load` 的代码模式需要从本地 Spider 启动时返回 `true`。 |
 | `lease()` | `None`，Engine 不续租 | 使用租约时返回 `Some(Lease)`，指定超时和续租间隔。 |
-| `claim_limit(configured)` | 使用传入的上限 | 后端动态管理 Worker 领取上限时返回当前生效值。 |
+| `limit(configured)` | 使用传入的上限 | 后端动态管理 Worker 领取上限时返回当前生效值。 |
 | `recover_worker(worker_id)` | 返回不支持的错误 | 支持离线回收时先确认 Worker 已离线，再回收其持有的请求并返回数量。不能仅凭租约超时回收。 |
 
 - 代码模式下，`Memory` 返回 `true`：Engine 先用空请求列表调用 `init`，再由 Spider 通过 `push` 提交起始请求。
@@ -1527,8 +1556,8 @@ impl Scheduler for Queue {
         self.inner.lease()
     }
 
-    fn claim_limit(&self, configured: usize) -> usize {
-        self.inner.claim_limit(configured)
+    fn limit(&self, configured: usize) -> usize {
+        self.inner.limit(configured)
     }
 
     async fn recover_worker(&self, worker_id: &str) -> Result<usize, Error> {

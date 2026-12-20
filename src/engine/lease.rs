@@ -17,12 +17,12 @@ struct LeaseRefreshFailure {
 /// final Payload exists, the settlement response is authoritative while the
 /// current lease remains valid; a refresh error bounds how long settlement can
 /// wait before the Scheduler's recovery path takes over.
-pub(super) async fn execute_with_lease<S, F>(
+pub(super) async fn execute_with_lease<S, F, T>(
     scheduler: &S,
     request: &net::Request,
     claim_started: tokio::time::Instant,
-    execution: impl Future<Output = payload::Payload>,
-    settle: impl FnOnce(payload::Payload) -> F,
+    execution: impl Future<Output = T>,
+    settle: impl FnOnce(T) -> F,
 ) -> Result<(), crate::Error>
 where
     S: scheduler::Scheduler,

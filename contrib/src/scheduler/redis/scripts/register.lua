@@ -4,11 +4,11 @@ local host = ARGV[2]
 local version = ARGV[3]
 local modes = ARGV[4]
 local concurrency = ARGV[5]
-local claim_limit = ARGV[6]
+local limit = ARGV[6]
 local timeout = tonumber(ARGV[7])
 local open_key = ARGV[8]
 
-if not tonumber(claim_limit) or tonumber(claim_limit) <= 0 or not timeout or timeout <= 0
+if not tonumber(limit) or tonumber(limit) <= 0 or not timeout or timeout <= 0
     or not open_key or open_key == '' then
     return {500, 'Worker registration input is invalid', '', 0}
 end
@@ -48,16 +48,16 @@ if kind == 'hash' then
     end
     if stored_token == token then
         local stored = redis.call('HMGET', key,
-            'worker_id', 'host', 'version', 'modes', 'concurrency', 'claim_limit',
+            'worker_id', 'host', 'version', 'modes', 'concurrency', 'limit',
             'heartbeat_timeout', 'last_heartbeat', 'offline_time', 'created_time')
-        local stored_claim_limit = tonumber(stored[6])
+        local stored_limit = tonumber(stored[6])
         local stored_timeout = tonumber(stored[7])
         local stored_heartbeat = tonumber(stored[8])
         local stored_offline = stored[9] ~= '' and tonumber(stored[9]) or nil
         local stored_created = tonumber(stored[10])
         if stored[1] ~= worker_id or stored[2] ~= host or stored[3] ~= version
-            or stored[4] ~= modes or stored[5] ~= concurrency or not stored_claim_limit
-            or stored_claim_limit <= 0 or stored_claim_limit % 1 ~= 0
+            or stored[4] ~= modes or stored[5] ~= concurrency or not stored_limit
+            or stored_limit <= 0 or stored_limit % 1 ~= 0
             or stored_timeout ~= timeout
             or not stored_heartbeat or stored_heartbeat < 0 or stored_heartbeat > now
             or stored[9] == false
@@ -73,21 +73,21 @@ if kind == 'hash' then
             'version', version,
             'modes', modes,
             'concurrency', concurrency,
-            'claim_limit', stored[6],
+            'limit', stored[6],
             'heartbeat_timeout', timeout,
             'last_heartbeat', now_text,
             'token', token,
             'offline_time', '',
             'created_time', stored[10])
-        return {200, 'success', token, stored_claim_limit}
+        return {200, 'success', token, stored_limit}
     end
 end
 
-local previous_claim_limit = tonumber(redis.call('HGET', key, 'claim_limit'))
+local previous_limit = tonumber(redis.call('HGET', key, 'limit'))
 if kind == 'none' then
-    previous_claim_limit = tonumber(claim_limit)
-elseif not previous_claim_limit or previous_claim_limit <= 0 or previous_claim_limit % 1 ~= 0 then
-    return {500, 'stored Worker claim_limit is invalid', '', 0}
+    previous_limit = tonumber(limit)
+elseif not previous_limit or previous_limit <= 0 or previous_limit % 1 ~= 0 then
+    return {500, 'stored Worker limit is invalid', '', 0}
 end
 redis.call('DEL', key)
 redis.call('HSET', key,
@@ -96,11 +96,11 @@ redis.call('HSET', key,
     'version', version,
     'modes', modes,
     'concurrency', concurrency,
-    'claim_limit', previous_claim_limit,
+    'limit', previous_limit,
     'heartbeat_timeout', timeout,
     'last_heartbeat', now_text,
     'token', token,
     'offline_time', '',
     'created_time', now_text)
 
-return {200, 'success', token, previous_claim_limit}
+return {200, 'success', token, previous_limit}

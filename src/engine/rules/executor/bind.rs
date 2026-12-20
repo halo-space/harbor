@@ -1,6 +1,6 @@
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::value::{self, Context};
 use crate::graph::rules::{Bind, Transform, ValueRef};
@@ -13,6 +13,7 @@ pub(super) fn evaluate(
     request: &net::Request,
     response: &net::Response,
     fields: &IndexMap<String, Value>,
+    url_templates: &HashSet<&str>,
 ) -> Result<IndexMap<String, Value>, crate::Error> {
     let mut bind = IndexMap::new();
     for (name, spec) in &node.binds {
@@ -31,7 +32,12 @@ pub(super) fn evaluate(
                 }
                 value
             }
-            Bind::Template { template, vars } => render(template, vars, &context)?,
+            Bind::Template { template, vars } => render(
+                template,
+                vars,
+                &context,
+                url_templates.contains(name.as_str()),
+            )?,
         };
         bind.insert(name.clone(), value);
     }
@@ -120,11 +126,20 @@ pub(super) fn render(
     template: &str,
     vars: &IndexMap<String, ValueRef>,
     context: &Context<'_>,
+    is_url: bool,
 ) -> Result<Value, crate::Error> {
     let parts = template::parse(template)
         .map_err(|error| crate::Error::message(format!("invalid template: {error}")))?;
     let mut values = HashMap::with_capacity(vars.len());
-    for (name, value_ref) in vars {
+    let mut array_len = None;
+    for &part in &parts {
+        let Part::Variable(name) = part else { continue };
+        if values.contains_key(name) {
+            continue;
+        }
+        let value_ref = vars.get(name).ok_or_else(|| {
+            crate::Error::message(format!("template contains undeclared variable: {name}"))
+        })?;
         let value = value::resolve(value_ref, context)?;
         if value.is_null() {
             return Ok(Value::Null);
@@ -134,61 +149,44 @@ pub(super) fn render(
                 "template variable {name} must be scalar or array"
             )));
         }
-        values.insert(name.as_str(), value);
-    }
-
-    let array_len = values.values().find_map(Value::as_array).map(Vec::len);
-    if let Some(array_len) = array_len {
-        for (name, value) in &values {
-            if let Some(items) = value.as_array()
-                && items.len() != array_len
-            {
+        if let Some(items) = value.as_array() {
+            let len = *array_len.get_or_insert(items.len());
+            if items.len() != len {
                 return Err(crate::Error::message(format!(
-                    "template variable {name} has {} values but another variable has {array_len}",
+                    "template variable {name} has {} values but another variable has {len}",
                     items.len()
                 )));
             }
         }
-
-        let rendered = (0..array_len)
-            .map(|index| {
-                let scalars = values
-                    .iter()
-                    .map(|(name, value)| {
-                        let value = value.as_array().map(|items| &items[index]).unwrap_or(value);
-                        Ok((*name, value::scalar(value)?))
-                    })
-                    .collect::<Result<HashMap<_, _>, crate::Error>>()?;
-                render_parts(template, &parts, &scalars)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Value::Array(
-            rendered.into_iter().map(Value::String).collect(),
-        ));
+        values.insert(name, value);
     }
 
-    let scalars = values
-        .iter()
-        .map(|(name, value)| Ok((*name, value::scalar(value)?)))
-        .collect::<Result<HashMap<_, _>, crate::Error>>()?;
-    Ok(Value::String(render_parts(template, &parts, &scalars)?))
-}
-
-fn render_parts(
-    template: &str,
-    parts: &[Part<'_>],
-    values: &HashMap<&str, String>,
-) -> Result<String, crate::Error> {
-    let mut rendered = String::with_capacity(template.len());
-    for part in parts {
-        match part {
-            Part::Text(text) => rendered.push_str(text),
-            Part::Variable(name) => rendered.push_str(values.get(name).ok_or_else(|| {
-                crate::Error::message(format!("template contains undeclared variable: {name}"))
-            })?),
+    let render_row = |index: usize| -> Result<Value, crate::Error> {
+        let mut rendered = String::with_capacity(template.len());
+        for &part in &parts {
+            match part {
+                Part::Text(text) => rendered.push_str(text),
+                Part::Variable(name) => {
+                    let value = &values[name];
+                    let row = value.as_array().map_or(value, |rows| &rows[index]);
+                    if is_url && value::blank(row) {
+                        // Keep the slot so URL filtering preserves the original vals and idx.
+                        return Ok(Value::Null);
+                    }
+                    rendered.push_str(&value::scalar(row)?);
+                }
+            }
         }
+        Ok(Value::String(rendered))
+    };
+
+    match array_len {
+        Some(len) => (0..len)
+            .map(render_row)
+            .collect::<Result<_, _>>()
+            .map(Value::Array),
+        None => render_row(0),
     }
-    Ok(rendered)
 }
 
 fn resolve_argument(value: &Value, context: &Context<'_>) -> Result<Value, crate::Error> {

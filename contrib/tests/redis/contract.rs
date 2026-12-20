@@ -15,6 +15,22 @@ const TIMING: conformance::Timing = conformance::Timing::new(
 );
 
 #[tokio::test]
+async fn unsupported_mode_releases_for_corrected_worker() {
+    let Some(server) = Handle::connect().await else {
+        return;
+    };
+    let namespace = super::server::namespace("unsupported-mode");
+    super::restart::unsupported_mode(|id| {
+        server
+            .redis_as(&namespace, id)
+            .with_modes([harbor::net::Mode::Http, harbor::net::Mode::Browser])
+            .unwrap()
+    })
+    .await;
+    server.clear(&namespace).await;
+}
+
+#[tokio::test]
 async fn lone_failed_worker_stays_excluded_after_restart() {
     let Some(server) = Handle::connect().await else {
         return;
@@ -37,8 +53,8 @@ async fn restart_requires_recovery() {
             .unwrap()
     };
     super::restart::check(
-        browser("worker-a").with_claim_limit(2).unwrap(),
-        server.redis(&namespace).with_claim_limit(5).unwrap(),
+        browser("worker-a").with_limit(2).unwrap(),
+        server.redis(&namespace).with_limit(5).unwrap(),
         browser("worker-b"),
     )
     .await;

@@ -13,7 +13,7 @@ pub trait Scheduler: Send + Sync {
     /// Backends without a remotely mutable Worker limit keep the Engine-provided value.
     /// A control-plane-backed backend may replace it after a heartbeat without changing the
     /// Engine or the Request contract.
-    fn claim_limit(&self, configured: usize) -> usize {
+    fn limit(&self, configured: usize) -> usize {
         configured
     }
 

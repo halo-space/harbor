@@ -6,7 +6,7 @@ use halo::harbor::{Request, Response};
 fn page_links_resolve_against_the_final_url_and_follow_inherits_context() {
     let mut request = Request::new("https://example.com/")
         .unwrap()
-        .with_vals("source", "list");
+        .with_val("source", "list");
     request.task_id = "books".into();
     request.trace_id = "trace-1".into();
     let mut response = Response::new(request, StatusCode(200), "");

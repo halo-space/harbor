@@ -10,6 +10,32 @@ use crate::{downloader, engine, scheduler};
 const MAX_ATTEMPTS: usize = 3;
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Stop new claims immediately, then fence the last outstanding Scheduler call
+/// before returning work to the same queue.
+#[derive(Default)]
+pub(in crate::engine) struct Claims {
+    stopped: tokio::sync::watch::Sender<bool>,
+    current: tokio::sync::Mutex<()>,
+}
+
+impl Claims {
+    pub(in crate::engine) fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stopped.subscribe()
+    }
+
+    pub(in crate::engine) fn stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    pub(in crate::engine) fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
+    pub(in crate::engine) async fn drain(&self) {
+        drop(self.current.lock().await);
+    }
+}
+
 enum Output {
     Requests {
         requests: Vec<crate::net::Request>,
@@ -37,11 +63,12 @@ pub(super) fn spawn<S, D, E, O>(
 {
     engine.claim_stale = false;
     let scheduler = engine.scheduler.clone();
+    let claims = engine.claims.clone();
     let check_pending = engine.finishes_when_idle();
     let id = task::Id::new();
     let done_id = id.clone();
     let handle = tokio::spawn(async move {
-        let result = task::protect(next(scheduler, limit, check_pending)).await;
+        let result = task::protect(next(scheduler, limit, check_pending, &claims)).await;
         let _ = actor_ref
             .tell(Done {
                 id: done_id,
@@ -56,13 +83,14 @@ async fn next<S>(
     scheduler: Arc<S>,
     limit: usize,
     check_pending: bool,
+    claims: &Claims,
 ) -> Result<Output, crate::Error>
 where
     S: scheduler::Scheduler,
 {
-    let (requests, claim_started) = claim(scheduler.as_ref(), limit).await?;
+    let (requests, claim_started) = claim(scheduler.as_ref(), limit, claims).await?;
     if requests.is_empty() {
-        let pending = if check_pending {
+        let pending = if check_pending && !claims.stopped() {
             retry(|| scheduler.has_pending_requests()).await?
         } else {
             false
@@ -95,13 +123,21 @@ where
 async fn claim<S>(
     scheduler: &S,
     limit: usize,
+    claims: &Claims,
 ) -> Result<(Vec<crate::net::Request>, Instant), crate::Error>
 where
     S: scheduler::Scheduler,
 {
     let claim_started = Instant::now();
     for attempt in 0..MAX_ATTEMPTS {
-        match scheduler.next_requests(limit).await {
+        let result = {
+            let _guard = claims.current.lock().await;
+            if claims.stopped() {
+                return Ok((Vec::new(), claim_started));
+            }
+            scheduler.next_requests(limit).await
+        };
+        match result {
             Ok(requests) => return Ok((requests, claim_started)),
             Err(error) if error.is_transient() && attempt + 1 < MAX_ATTEMPTS => {
                 tokio::time::sleep(RETRY_DELAY).await;
@@ -149,7 +185,7 @@ where
                     && self.events.is_idle()
                 {
                     self.stopping = true;
-                } else if !self.stopping && self.error.is_none() {
+                } else if !self.stopping && !self.claims.stopped() && self.error.is_none() {
                     wait::poll(self, ctx.actor_ref().clone());
                 }
             }
@@ -263,7 +299,9 @@ mod tests {
             .collect::<Vec<_>>();
         let scheduler = TestScheduler::new(requests);
 
-        let (claimed, claim_started) = claim(&scheduler, expected_ids.len()).await.unwrap();
+        let (claimed, claim_started) = claim(&scheduler, expected_ids.len(), &Claims::default())
+            .await
+            .unwrap();
 
         let attempts = scheduler.attempts();
         assert_eq!(attempts.len(), 2);

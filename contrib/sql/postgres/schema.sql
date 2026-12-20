@@ -135,7 +135,7 @@ CREATE TABLE workers (
     version VARCHAR(191) NOT NULL,
     modes JSONB NOT NULL,
     concurrency INTEGER NOT NULL,
-    claim_limit INTEGER NOT NULL,
+    "limit" INTEGER NOT NULL,
     heartbeat_timeout BIGINT NOT NULL,
     last_heartbeat BIGINT NOT NULL,
     token VARCHAR(191) NOT NULL,
@@ -144,7 +144,7 @@ CREATE TABLE workers (
     updated_time TIMESTAMP(3) NOT NULL,
     PRIMARY KEY (worker_id),
     CONSTRAINT chk_workers_concurrency CHECK (concurrency > 0),
-    CONSTRAINT chk_workers_claim_limit CHECK (claim_limit > 0),
+    CONSTRAINT chk_workers_limit CHECK ("limit" > 0),
     CONSTRAINT chk_workers_heartbeat CHECK (
         heartbeat_timeout > 0 AND last_heartbeat >= 0
     ),

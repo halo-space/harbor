@@ -112,8 +112,16 @@ mod tests {
         let downloader = Downloader::new().with_http(Http::new());
         let err = downloader.fetch(request).await.unwrap_err();
         assert!(
-            matches!(err, downloader::Error::InvalidConfig(message) if message.contains("`browser` feature"))
+            matches!(err, downloader::Error::UnsupportedMode(message) if message.contains("`browser` feature"))
         );
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn browser_rejects_http_before_starting_a_session() {
+        let request = net::Request::new("https://example.com").unwrap();
+        let error = Browser::default().fetch(request).await.unwrap_err();
+        assert!(matches!(error, downloader::Error::UnsupportedMode(_)));
     }
 
     #[cfg(feature = "browser")]

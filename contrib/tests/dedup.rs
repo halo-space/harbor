@@ -256,7 +256,7 @@ async fn isolates_task_node_and_object_but_shares_membership_across_traces() {
     );
 
     let mut same_bucket = request(&first_task, "index");
-    same_bucket.url = page.clone();
+    same_bucket.url = format!("{page}#section");
     same_bucket.trace_id = "trace-b".to_string();
     assert!(matches!(
         dedup
@@ -264,6 +264,12 @@ async fn isolates_task_node_and_object_but_shares_membership_across_traces() {
             .await
             .unwrap(),
         Next::Skip
+    ));
+    // The stored HTTP URL has no fragment. A browser can render a different page at #section.
+    let browser = same_bucket.clone().with_mode(harbor::net::Mode::Browser);
+    assert!(matches!(
+        dedup.before_scheduler(browser, &first).await.unwrap(),
+        Next::Continue(_)
     ));
     assert!(matches!(
         dedup.before_scheduler(same_bucket, &second).await.unwrap(),

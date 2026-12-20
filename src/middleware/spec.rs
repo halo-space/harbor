@@ -43,4 +43,9 @@ impl Spec {
         self.args = args;
         self
     }
+
+    pub fn skip(mut self) -> Self {
+        self.skip = true;
+        self
+    }
 }

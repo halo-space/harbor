@@ -120,9 +120,9 @@ impl Postgres {
         Ok(self)
     }
 
-    pub fn with_claim_limit(mut self, limit: usize) -> Result<Self, scheduler::Error> {
+    pub fn with_limit(mut self, limit: usize) -> Result<Self, scheduler::Error> {
         self.require_configurable()?;
-        self.worker.set_claim_limit(limit)?;
+        self.worker.set_limit(limit)?;
         Ok(self)
     }
 
@@ -199,8 +199,8 @@ impl scheduler::Scheduler for Postgres {
         Some(self.lease)
     }
 
-    fn claim_limit(&self, configured: usize) -> usize {
-        self.worker.claim_limit(configured)
+    fn limit(&self, configured: usize) -> usize {
+        self.worker.limit(configured)
     }
 
     async fn open(&self, concurrency: usize) -> Result<(), scheduler::Error> {
@@ -275,6 +275,7 @@ impl scheduler::Scheduler for Postgres {
         if !self.worker.can_claim() {
             return Ok(Vec::new());
         }
+        let limit = limit.min(self.worker.limit(limit));
         self.claim(limit, self.worker.id()?, self.worker.modes())
             .await
     }

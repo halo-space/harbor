@@ -7,6 +7,33 @@ use super::{key, request, run, server, settlement};
 
 pub(super) const A: &str = "worker-a";
 pub(super) const B: &str = "worker-b";
+
+#[tokio::test]
+async fn direct_claim_respects_worker_limit() {
+    let Some(server) = server::Handle::connect().await else {
+        return;
+    };
+    let namespace = server::namespace("direct-claim-limit");
+    let scheduler = server.redis_as(&namespace, A).with_limit(1).unwrap();
+    scheduler.open(16).await.unwrap();
+    run::init(&scheduler).await;
+    let requests = (0..4)
+        .map(|index| {
+            request::new(
+                &format!("direct-limit-{index}"),
+                &format!("https://example.com/direct-limit/{index}"),
+            )
+        })
+        .collect();
+    scheduler
+        .push(payload::Payload::new().requests(requests))
+        .await
+        .unwrap();
+
+    assert_eq!(scheduler.next_requests(4).await.unwrap().len(), 1);
+    scheduler.close().await.unwrap();
+    server.clear(&namespace).await;
+}
 #[tokio::test]
 async fn registration_stores_worker_metadata_and_close_marks_it_offline() {
     let Some(server) = server::Handle::connect().await else {
@@ -37,7 +64,7 @@ async fn registration_stores_worker_metadata_and_close_marks_it_offline() {
     assert_eq!(registered["version"], "1.0.0");
     assert_eq!(registered["modes"], r#"["http","browser"]"#);
     assert_eq!(registered["concurrency"], "7");
-    assert_eq!(registered["claim_limit"], "5");
+    assert_eq!(registered["limit"], "5");
     assert_eq!(registered["heartbeat_timeout"], "200");
     assert_eq!(registered["offline_time"], "");
     assert_eq!(registered.len(), 11);
@@ -75,21 +102,21 @@ async fn registration_stores_worker_metadata_and_close_marks_it_offline() {
 
     redis::cmd("HSET")
         .arg(&worker_key)
-        .arg("claim_limit")
+        .arg("limit")
         .arg(10)
         .query_async::<usize>(&mut connection)
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if scheduler.claim_limit(3) == 10 {
+            if scheduler.limit(3) == 10 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("Redis Worker heartbeat did not refresh claim_limit");
+    .expect("Redis Worker heartbeat did not refresh limit");
 
     scheduler.close().await.unwrap();
     let offline = redis::cmd("HGETALL")
@@ -442,7 +469,7 @@ async fn heartbeat_failure_pauses_new_claims_until_it_recovers() {
         .arg(r#"["http"]"#)
         .arg("concurrency")
         .arg(4)
-        .arg("claim_limit")
+        .arg("limit")
         .arg(5)
         .arg("token")
         .arg(token)
@@ -559,7 +586,7 @@ async fn corrupted_registration_is_not_reported_as_an_empty_claim() {
         ),
         (
             "missing-claim-limit",
-            Corruption::Remove("claim_limit"),
+            Corruption::Remove("limit"),
             "CORRUPT_WORKER_METADATA",
         ),
         (

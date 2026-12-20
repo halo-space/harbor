@@ -5,6 +5,16 @@ use harbor::Scheduler as _;
 use super::{fixture, server};
 
 #[tokio::test]
+async fn unsupported_mode_releases_for_corrected_worker() {
+    let Some(server) = server::Server::connect().await else {
+        return;
+    };
+    let database = server.database("mode").await;
+    super::restart::unsupported_mode(|id| fixture::scheduler(database.url(), id)).await;
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn lone_failed_worker_stays_excluded_after_restart() {
     let Some(server) = server::Server::connect().await else {
         return;
@@ -22,9 +32,9 @@ async fn restart_requires_recovery() {
     let database = server.database("restart").await;
     let worker = |id| fixture::scheduler(database.url(), id);
     super::restart::check(
-        worker("worker-a").with_claim_limit(2).unwrap(),
+        worker("worker-a").with_limit(2).unwrap(),
         worker("worker-a")
-            .with_claim_limit(5)
+            .with_limit(5)
             .unwrap()
             .with_modes([harbor::net::Mode::Http])
             .unwrap(),

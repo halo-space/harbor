@@ -94,13 +94,7 @@ mod tests {
         for hook in ["before_spider", "after_spider"] {
             assert!(check_spider(&spec.clone().hook(hook)).is_ok());
         }
-        assert!(
-            check_spider(&Spec {
-                skip: true,
-                ..spec.hook("after_spider")
-            })
-            .is_ok()
-        );
+        assert!(check_spider(&spec.clone().hook("after_spider").skip()).is_ok());
     }
 
     #[test]
@@ -136,8 +130,7 @@ mod tests {
 
     #[test]
     fn skip_spec_does_not_require_middleware_args() {
-        let mut spec = Spec::new("rate_limit");
-        spec.skip = true;
+        let mut spec = Spec::new("rate_limit").skip();
         spec.args = serde_json::json!("ignored");
 
         check(&spec).unwrap();

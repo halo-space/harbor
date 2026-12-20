@@ -646,7 +646,7 @@ mod tests {
                         request.vals.insert("topic".into(), topic.clone());
                     }
                 }
-                Ok(Next::Continue(request.with_vals("page", 2)))
+                Ok(Next::Continue(request.with_val("page", 2)))
             }
         }
 
@@ -661,7 +661,7 @@ mod tests {
         ] {
             let mut request = Request::new("https://example.com").unwrap();
             if let Some(topic) = original {
-                request = request.with_vals("topic", topic);
+                request = request.with_val("topic", topic);
             }
             request.middlewares.push(
                 spec("edit", "before_scheduler").args(serde_json::json!({"topic": replacement})),
@@ -691,7 +691,7 @@ mod tests {
                 request: Request,
                 _: &Spec,
             ) -> Result<Next<Request>, Error> {
-                Ok(Next::Continue(request.with_vals("topic", "untrusted")))
+                Ok(Next::Continue(request.with_val("topic", "untrusted")))
             }
 
             async fn after_download(
@@ -722,7 +722,7 @@ mod tests {
                 .unwrap()
                 .with_middleware(spec("reroute", hook));
             if hook != "before_download" {
-                request = request.with_vals("topic", "original");
+                request = request.with_val("topic", "original");
             }
             let error = if hook == "before_download" {
                 registry.before_download(request).await.unwrap_err()

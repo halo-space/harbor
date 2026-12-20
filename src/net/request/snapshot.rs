@@ -654,8 +654,8 @@ graph:
             .with_cookie("session", "cookie-secret")
             .unwrap()
             .with_body(net::Body::Text("body-secret".to_string()))
-            .with_vals("token", "vals-secret")
-            .with_kwargs("api_key", "kwargs-secret");
+            .with_val("token", "vals-secret")
+            .with_kwarg("api_key", "kwargs-secret");
         request.proxy = Some(net::ProxyConfig {
             url: "http://proxy-user:proxy-password@proxy.example:8080".to_string(),
         });

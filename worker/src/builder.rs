@@ -136,7 +136,7 @@ where
         let mut runtime = engine
             .build()
             .with_concurrency(config.concurrency)
-            .with_claim_limit(config.claim_limit);
+            .with_limit(config.limit);
         Box::pin(runtime.start()).await
     }
 }

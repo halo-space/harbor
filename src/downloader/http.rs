@@ -165,7 +165,7 @@ impl downloader::Download for Http {
 
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         if request.mode == net::Mode::Browser {
-            return Err(downloader::Error::InvalidConfig(
+            return Err(downloader::Error::UnsupportedMode(
                 "HTTP Downloader cannot navigate a browser request; enable the `browser` feature and use the Browser Downloader".into(),
             ));
         }
@@ -195,18 +195,14 @@ fn request_headers(
     url: &url::Url,
 ) -> Result<HeaderMap, downloader::Error> {
     let mut headers = if inherit_headers {
-        request.headers.clone().into_map()
+        request.headers.clone()
     } else {
-        HeaderMap::new()
+        net::Headers::new()
     };
     if strip_body_headers {
-        headers.remove(reqwest::header::CONTENT_LENGTH);
-        headers.remove(reqwest::header::CONTENT_TYPE);
-        headers.remove(reqwest::header::CONTENT_ENCODING);
-        headers.remove(reqwest::header::CONTENT_LANGUAGE);
-        headers.remove(reqwest::header::CONTENT_LOCATION);
-        headers.remove(reqwest::header::TRANSFER_ENCODING);
+        headers.strip_body_headers();
     }
+    let mut headers = headers.into_map();
     headers.remove(reqwest::header::COOKIE);
     if let Some(value) = cookies.request_header(url)? {
         headers.insert(reqwest::header::COOKIE, value);
@@ -597,6 +593,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follow_after_post_sends_a_get_without_the_previous_body_headers() {
+        let (listener, base_url) = listener();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let post = read_request(&mut first);
+            first.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=123; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            let get = read_request(&mut second);
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            (post, get)
+        });
+        let request = net::Request::new(format!("{base_url}/search"))
+            .unwrap()
+            .with_method(net::Method::Post)
+            .with_header("Content-Length", "4")
+            .unwrap()
+            .with_header("Content-Type", "text/plain")
+            .unwrap()
+            .with_header("Accept", "text/html")
+            .unwrap()
+            .with_body(net::Body::Text("body".into()));
+        let http = Http::new();
+        let response = http.fetch(request).await.unwrap();
+        let next = response.follow("/detail").unwrap();
+        http.fetch(next).await.unwrap();
+        let (post, get) = server.join().unwrap();
+        assert_eq!(header(&post, "content-length"), Some("4"));
+        assert!(get.starts_with("GET /detail HTTP/1.1\r\n"));
+        assert_eq!(header(&get, "content-length"), None);
+        assert_eq!(header(&get, "content-type"), None);
+        assert_eq!(header(&get, "accept"), Some("text/html"));
+        assert_eq!(header(&get, "cookie"), Some("sid=123"));
+    }
+
+    #[tokio::test]
     async fn redirect_to_get_removes_headers_for_the_discarded_body() {
         let (listener, base_url) = listener();
         let (request_tx, request_rx) = mpsc::channel();
@@ -624,7 +657,8 @@ mod tests {
             .unwrap()
             .with_body(net::Body::Text("body".to_string()));
 
-        Http::new().fetch(request).await.unwrap();
+        let response = Http::new().fetch(request).await.unwrap();
+        let follow = response.follow("/detail").unwrap();
         server.join().unwrap();
         let first = request_rx.recv().unwrap();
         let second = request_rx.recv().unwrap();
@@ -641,6 +675,10 @@ mod tests {
             "transfer-encoding",
         ] {
             assert_eq!(header(&second, name), None, "unexpected {name}");
+            assert!(
+                !follow.headers.contains(name),
+                "inherited {name} after redirect"
+            );
         }
     }
 

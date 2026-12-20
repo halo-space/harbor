@@ -81,6 +81,25 @@ impl Headers {
         self.values.clear();
     }
 
+    pub(crate) fn strip_body_headers(&mut self) {
+        for name in [
+            "content-length",
+            "content-type",
+            "content-encoding",
+            "content-language",
+            "content-location",
+            "content-range",
+            "content-md5",
+            "content-digest",
+            "digest",
+            "transfer-encoding",
+            "trailer",
+            "expect",
+        ] {
+            self.values.remove(name);
+        }
+    }
+
     /// Returns the number of values, including repeated header names.
     pub fn len(&self) -> usize {
         self.values.len()

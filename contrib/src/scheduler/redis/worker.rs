@@ -14,7 +14,7 @@ use super::script::Scripts;
 pub(super) struct Worker {
     config: Config,
     can_claim: Arc<AtomicBool>,
-    claim_limit: Arc<std::sync::atomic::AtomicUsize>,
+    limit: Arc<std::sync::atomic::AtomicUsize>,
     runtime: std::sync::Mutex<Runtime>,
 }
 
@@ -40,7 +40,7 @@ struct HeartbeatTask {
     token: String,
     interval: Duration,
     can_claim: Arc<AtomicBool>,
-    claim_limit: Arc<std::sync::atomic::AtomicUsize>,
+    limit: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Heartbeat {
@@ -72,7 +72,7 @@ impl Drop for HeartbeatEnd {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.can_claim.store(false, Ordering::Release);
-        self.claim_limit.store(0, Ordering::Release);
+        self.limit.store(0, Ordering::Release);
         let runtime = self
             .runtime
             .get_mut()
@@ -89,7 +89,7 @@ impl Worker {
         Self {
             config: Config::default(),
             can_claim: Arc::new(AtomicBool::new(false)),
-            claim_limit: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            limit: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             runtime: std::sync::Mutex::new(Runtime::default()),
         }
     }
@@ -127,8 +127,8 @@ impl Worker {
         self.config.set_heartbeat(interval, timeout)
     }
 
-    pub(super) fn set_claim_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
-        self.config.set_claim_limit(limit)
+    pub(super) fn set_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
+        self.config.set_limit(limit)
     }
 
     pub(super) fn id(&self) -> Result<&str, scheduler::Error> {
@@ -188,7 +188,7 @@ impl Worker {
             .arg(version)
             .arg(modes)
             .arg(concurrency)
-            .arg(self.config.claim_limit)
+            .arg(self.config.limit)
             .arg(timeout)
             .arg(open_key);
         let (mut code, mut message, mut token, mut limit): (i64, String, String, usize) =
@@ -222,9 +222,9 @@ impl Worker {
             token: token.clone(),
             interval: self.config.heartbeat_interval,
             can_claim: self.can_claim.clone(),
-            claim_limit: self.claim_limit.clone(),
+            limit: self.limit.clone(),
         };
-        self.claim_limit.store(limit, Ordering::Release);
+        self.limit.store(limit, Ordering::Release);
         let heartbeat = Heartbeat {
             stop,
             stopped,
@@ -244,7 +244,7 @@ impl Worker {
 
     pub(super) async fn stop_heartbeat(&self) {
         self.can_claim.store(false, Ordering::Release);
-        self.claim_limit.store(0, Ordering::Release);
+        self.limit.store(0, Ordering::Release);
         let Some(mut stopped) = self.runtime().heartbeat.as_ref().map(Heartbeat::stop) else {
             return;
         };
@@ -320,8 +320,8 @@ impl Worker {
         self.runtime().concurrency
     }
 
-    pub(super) fn claim_limit(&self, configured: usize) -> usize {
-        let limit = self.claim_limit.load(Ordering::Acquire);
+    pub(super) fn limit(&self, configured: usize) -> usize {
+        let limit = self.limit.load(Ordering::Acquire);
         if limit == 0 { configured } else { limit }
     }
 
@@ -378,13 +378,13 @@ impl HeartbeatTask {
                 .invoke_async::<(String, i64)>(&mut self.connection)
                 .await
                 .map_err(redis_error)
-                .and_then(|(status, claim_limit)| worker_result(status, claim_limit));
+                .and_then(|(status, limit)| worker_result(status, limit));
             if *stop.borrow() {
                 return;
             }
             match result {
-                Ok(claim_limit) => {
-                    self.claim_limit.store(claim_limit, Ordering::Release);
+                Ok(limit) => {
+                    self.limit.store(limit, Ordering::Release);
                     if !self.can_claim.swap(true, Ordering::AcqRel) {
                         tracing::info!(worker_id = %self.id, "Redis Worker heartbeat recovered");
                     }
@@ -425,14 +425,14 @@ fn worker_status(status: &str) -> Result<(), scheduler::Error> {
     }
 }
 
-fn worker_result(status: String, claim_limit: i64) -> Result<usize, scheduler::Error> {
+fn worker_result(status: String, limit: i64) -> Result<usize, scheduler::Error> {
     if status == "OK" {
-        if claim_limit <= 0 {
+        if limit <= 0 {
             return Err(scheduler::Error::Message(
                 "Redis Worker returned an invalid claim limit".to_string(),
             ));
         }
-        return usize::try_from(claim_limit).map_err(|_| {
+        return usize::try_from(limit).map_err(|_| {
             scheduler::Error::Message("Redis Worker claim limit exceeds usize range".to_string())
         });
     }

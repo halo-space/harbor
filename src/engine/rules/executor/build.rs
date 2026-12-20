@@ -101,6 +101,7 @@ pub(super) fn requests(
                     "request.node" => Some(Value::String(request_node_key.clone())),
                     "response.url" => Some(Value::String(context.response.url.clone())),
                     "response.status" => Some(Value::from(context.response.status.0)),
+                    name @ ("idx" | "topic") => request_vals.get(name).cloned(),
                     name if !name.contains('.') => context
                         .binds
                         .get(name)
@@ -224,8 +225,7 @@ pub(super) fn extract_urls(value: &Value) -> Result<Vec<(usize, &str)>, crate::E
     let mut urls = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         match row {
-            Value::Null => {}
-            Value::String(url) if url.trim().is_empty() => {}
+            row if value::blank(row) => {}
             Value::String(url) => urls.push((index, url.as_str())),
             _ => {
                 return Err(crate::Error::message(format!(

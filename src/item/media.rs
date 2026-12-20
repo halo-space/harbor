@@ -9,22 +9,8 @@ use super::config::Kind;
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)"#).expect("valid CSS URL regex")
 });
-static IMAGE_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)https?://[^\s\"'<>\\)]+?\.(?:jpg|jpeg|png|webp|gif|bmp|svg|avif)(?:\?[^\s\"'<>\\)]*)?"#,
-    )
-    .expect("valid image URL regex")
-});
-static VIDEO_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)https?://[^\s\"'<>\\)]+?\.(?:mp4|webm|mov|m4v|m3u8|avi|mkv)(?:\?[^\s\"'<>\\)]*)?"#,
-    )
-    .expect("valid video URL regex")
-});
-static AUDIO_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)https?://[^\s\"'<>\\)]+?\.(?:mp3|wav|aac|m4a|ogg|flac)(?:\?[^\s\"'<>\\)]*)?"#)
-        .expect("valid audio URL regex")
-});
+static MEDIA_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"'<>\\)]+"#).expect("valid media URL regex"));
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "avif"];
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mov", "m4v", "m3u8", "avi", "mkv"];
@@ -52,10 +38,7 @@ fn normalize_value(value: &Value, kind: Kind, base_url: &str) -> Vec<Value> {
             .iter()
             .flat_map(|value| normalize_value(value, kind, base_url))
             .collect(),
-        Value::String(value) => urls_in_text(value, kind)
-            .into_iter()
-            .filter_map(|src| from_url(&src, None, kind, base_url))
-            .collect(),
+        Value::String(value) => media_in_text(value, None, kind, base_url),
         Value::Object(value) => normalize_map(value, kind, base_url),
         Value::Null | Value::Bool(_) | Value::Number(_) => Vec::new(),
     }
@@ -83,8 +66,7 @@ fn normalize_map(value: &Map<String, Value>, kind: Kind, base_url: &str) -> Vec<
         return ["html", "text"]
             .into_iter()
             .filter_map(|name| value.get(name).and_then(Value::as_str))
-            .flat_map(|value| urls_in_text(value, kind))
-            .filter_map(|src| from_url(&src, Some(&metadata), kind, base_url))
+            .flat_map(|value| media_in_text(value, Some(&metadata), kind, base_url))
             .collect();
     }
 
@@ -135,31 +117,43 @@ fn urls_in_attributes(value: &Map<String, Value>, kind: Kind) -> Vec<String> {
     Vec::new()
 }
 
-fn urls_in_text(value: &str, kind: Kind) -> Vec<String> {
-    let css = CSS_URL
-        .captures_iter(value)
-        .filter_map(|captures| captures.get(1))
-        .map(|value| value.as_str().to_string())
-        .collect::<Vec<_>>();
-    if !css.is_empty() {
-        return css;
+fn media_in_text(
+    value: &str,
+    metadata: Option<&Metadata>,
+    kind: Kind,
+    base_url: &str,
+) -> Vec<Value> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let parse = |src: &str| from_url(src, metadata, kind, base_url);
+    // A standalone link can contain parentheses, file-like directory names and signed queries.
+    if !value.contains(char::is_whitespace)
+        && !value.contains(['<', '>', '"'])
+        && (value.starts_with('/')
+            || value.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            }))
+    {
+        return parse(value).into_iter().collect();
     }
 
-    let regex = match kind {
-        Kind::Image => &*IMAGE_URL,
-        Kind::Video => &*VIDEO_URL,
-        Kind::Audio => &*AUDIO_URL,
-        Kind::Text => return Vec::new(),
-    };
-    let urls = regex
-        .find_iter(value)
-        .map(|value| value.as_str().to_string())
-        .collect::<Vec<_>>();
-    if urls.is_empty() && !value.trim().is_empty() {
-        vec![value.trim().to_string()]
-    } else {
-        urls
+    let mut css = CSS_URL.captures_iter(value).peekable();
+    if css.peek().is_some() {
+        return css
+            .filter_map(|captures| parse(captures.get(1)?.as_str()))
+            .collect();
     }
+
+    let mut links = MEDIA_URL.find_iter(value).peekable();
+    if links.peek().is_none() {
+        return parse(value).into_iter().collect();
+    }
+    links
+        .filter_map(|link| parse(link.as_str().trim_end_matches(['.', ',', ';', '。', '，'])))
+        .filter(|media| media["ext"] != "")
+        .collect()
 }
 
 fn from_url(src: &str, metadata: Option<&Metadata>, kind: Kind, base_url: &str) -> Option<Value> {
@@ -192,6 +186,7 @@ fn extension(url: &url::Url) -> String {
     url.path_segments()
         .and_then(Iterator::last)
         .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext))
+        .map(|ext| ext.split_once('!').map_or(ext, |(ext, _)| ext))
         .filter(|ext| !ext.is_empty())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default()
@@ -295,6 +290,52 @@ mod tests {
     }
 
     #[test]
+    fn keeps_complete_media_links_and_uses_the_final_file_extension() {
+        for (kind, src, ext) in [
+            (
+                Kind::Image,
+                "https://cdn.example.com/album.jpg/2026/front.png?size=500",
+                "png",
+            ),
+            (
+                Kind::Image,
+                "https://cdn.example.com/img.jpg!small?q=1",
+                "jpg",
+            ),
+            (
+                Kind::Image,
+                "https://cdn.example.com/cover.JPG#origin",
+                "jpg",
+            ),
+            (
+                Kind::Video,
+                "https://cdn.example.com/movie.mp4/main.m3u8?file=x.mp4#play",
+                "m3u8",
+            ),
+            (
+                Kind::Audio,
+                "https://cdn.example.com/a.mp3/live(1).flac?part=2",
+                "flac",
+            ),
+        ] {
+            let media = normalize(Value::from(src), kind, "https://example.com/");
+            assert_eq!(media[0]["src"], src);
+            assert_eq!(media[0]["url"], src.split('#').next().unwrap());
+            assert_eq!(media[0]["ext"], ext);
+        }
+    }
+
+    #[test]
+    fn embedded_media_links_use_the_whole_path_and_filter_other_types() {
+        let src = "https://example.com/album.jpg/cover.png?sig=a%2Fb#preview";
+        let text = format!("image {src} and video https://example.com/dir.jpg/movie.mp4");
+        let media = normalize(Value::String(text), Kind::Image, "https://example.com/");
+        assert_eq!(media.as_array().unwrap().len(), 1);
+        assert_eq!(media[0]["src"], src);
+        assert_eq!(media[0]["ext"], "png");
+    }
+
+    #[test]
     fn extracts_media_urls_from_text_and_css() {
         let value = serde_json::json!([
             "background-image: url('../cover.webp')",
@@ -309,7 +350,14 @@ mod tests {
 
     #[test]
     fn empty_or_invalid_media_becomes_empty_array() {
-        let value = serde_json::json!([null, 1, "mailto:test@example.com", "/file.pdf"]);
+        let value = serde_json::json!([
+            null,
+            1,
+            "mailto:test@example.com",
+            "/file.pdf",
+            "background-image: url('data:image/png;base64,AAAA')",
+            "https://cdn.example.com/archive.jpg/file.pdf",
+        ]);
 
         assert_eq!(
             normalize(value, Kind::Image, "https://example.com/article"),

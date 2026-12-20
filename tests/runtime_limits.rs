@@ -63,7 +63,7 @@ impl Scheduler for ClaimScheduler {
         self.inner.lease()
     }
 
-    fn claim_limit(&self, configured: usize) -> usize {
+    fn limit(&self, configured: usize) -> usize {
         let limit = self.dynamic_limit.load(Ordering::SeqCst);
         if limit == 0 { configured } else { limit }
     }
@@ -310,7 +310,7 @@ fn ai_downloader() -> SlowDownload {
 }
 
 #[tokio::test]
-async fn claim_limit_fills_concurrency_in_multiple_single_claims() {
+async fn limit_fills_concurrency_in_multiple_single_claims() {
     let scheduler = ClaimScheduler::new(0);
     init_run(&scheduler).await;
     scheduler
@@ -328,7 +328,7 @@ async fn claim_limit_fills_concurrency_in_multiple_single_claims() {
         .with_spider(EmptySpider::new())
         .build()
         .with_concurrency(16)
-        .with_claim_limit(4);
+        .with_limit(4);
 
     runtime.idle().await.unwrap();
 
@@ -348,7 +348,7 @@ async fn claim_limit_fills_concurrency_in_multiple_single_claims() {
 }
 
 #[tokio::test]
-async fn scheduler_claim_limit_cannot_raise_request_concurrency() {
+async fn scheduler_limit_cannot_raise_request_concurrency() {
     let scheduler = ClaimScheduler::new(0).with_dynamic_limit(8);
     init_run(&scheduler).await;
     scheduler
@@ -367,7 +367,7 @@ async fn scheduler_claim_limit_cannot_raise_request_concurrency() {
         .with_spider(EmptySpider::new())
         .build()
         .with_concurrency(4)
-        .with_claim_limit(4);
+        .with_limit(4);
 
     runtime.idle().await.unwrap();
 
@@ -471,7 +471,7 @@ async fn transient_claim_failure_is_retried_without_losing_requests() {
         .with_spider(EmptySpider::new())
         .build()
         .with_concurrency(1)
-        .with_claim_limit(1);
+        .with_limit(1);
 
     runtime.idle().await.unwrap();
 
@@ -619,7 +619,7 @@ async fn zero_runtime_limits_are_rejected_before_startup() {
     let mut claim = engine::Engine::new()
         .with_spider(EmptySpider::new())
         .build()
-        .with_claim_limit(0);
+        .with_limit(0);
     assert!(
         claim
             .start()

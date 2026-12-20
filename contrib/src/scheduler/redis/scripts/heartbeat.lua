@@ -13,10 +13,10 @@ local host = redis.call('HGET', key, 'host')
 local version = redis.call('HGET', key, 'version')
 local modes = redis.call('HGET', key, 'modes')
 local concurrency = tonumber(redis.call('HGET', key, 'concurrency'))
-local claim_limit = tonumber(redis.call('HGET', key, 'claim_limit'))
+local limit = tonumber(redis.call('HGET', key, 'limit'))
 local created = tonumber(redis.call('HGET', key, 'created_time'))
 if not host or host == '' or not version or version == '' or not modes or modes == ''
-    or not concurrency or concurrency <= 0 or not claim_limit or claim_limit <= 0
+    or not concurrency or concurrency <= 0 or not limit or limit <= 0
     or not created or created <= 0 then
     return {'CORRUPT_WORKER_METADATA', 0}
 end
@@ -24,4 +24,4 @@ end
 local time = redis.call('TIME')
 local now = time[1] .. string.format('%03d', math.floor(tonumber(time[2]) / 1000))
 redis.call('HSET', key, 'last_heartbeat', now)
-return {'OK', claim_limit}
+return {'OK', limit}

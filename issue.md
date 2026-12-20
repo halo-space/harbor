@@ -1007,6 +1007,48 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   `bash scripts/check-features.sh` 验证 9 组独立构建及依赖树。最小和全功能工作区回归、
   纯 HTTP POST、Chrome、Redis、MySQL、PostgreSQL 实测通过。
 
+## 使用者接入与抓取结果复查
+
+复查版本：halo-harbor 0.4.2、contrib 0.7.2、worker 0.5.2。
+
+### P1
+
+- [x] 86. 按 `$request.url` 计算去重指纹时，HTTP 忽略 fragment，Browser 保留 fragment。
+  `normalize.enabled: false` 时两种模式均使用原始 URL，不修改 Request。已用东财排序地址验证
+  Memory 去重，并通过 RedisBloom 联调；查询参数排序和过滤不影响 fragment。
+- [x] 87. Worker 声明的抓取模式与实际实现不匹配时，不再把配置错误结算为 Request 失败。
+  使用者负责让 `with_modes` 与 Downloader 一致。仅 `UnsupportedMode` 触发停读配置、停领请求；
+  等已发出的领取结束后，通过 `release` 归还当前及未开始的请求，已执行中的请求正常收尾，Worker 返回错误。
+  不消耗阶段重试或重新入队额度，不记抓取失败统计及失败 Worker；不自动切换模式，不涉及附件下载。
+  已验证 Memory、Redis（含未启用 Browser）、MySQL、PostgreSQL、并发领取与修正配置后同 ID 重新领取。
+- [x] 88. 生成请求地址的模板中，任一引用变量为 `null`、空字符串或纯空白时跳过该行。
+  基金代码 `["001", "", "003"]` 只生成第 1、3 行的详情请求，`idx` 和逐行 `vals` 不重排。
+  已覆盖多变量、`0`、`false`、全空、`url_join` 和普通业务模板。真实 GitHub 列表 30 行，
+  21 行包含 PR 地址，生成的 21 条请求与原始行号、编号和地址逐条一致。
+- [x] 89. 完整媒体地址优先直接解析，混合文本按完整链接提取，扩展名取最后一个路径段。
+  已验证 `album.jpg/2026/front.png?size=500`、CDN 后缀、原始 `src`、CSS 和媒体类型过滤。
+- [x] 90. `when` 的 `gt/gte/lt/lte` 比较保留整数精度。已验证 `9007199254740993 > 9007199254740992`、
+  有符号和无符号边界，以及整数、浮点混合比较。
+
+### P2
+
+- [x] 91. `Response.follow()` 与丢弃请求体的 HTTP 重定向共用实体头清理逻辑。
+  本地 HTTP 实测 POST 后跟随 GET 不携带原 `Content-Length`、`Content-Type`，保留 `Accept` 和适用 Cookie。
+  已覆盖重定向后跟随、原请求不变及跨源限制。
+- [x] 92. 模板短名 `{idx}`、`{topic}` 固定读取当前 Request 的 `vals`，不再被同名 `fields`、
+  `binds` 遮蔽。业务字段使用显式的 `{fields.idx}`、`{binds.idx}`。普通短名仍保持
+  `binds → fields → vals` 的优先级，已补冲突回归测试和中英文用法说明。
+- [x] 93. Redis、MySQL、PostgreSQL 的 `next_requests(limit)` 统一受当前 Worker 的 `limit` 约束，
+  实际领取数量为调用参数与 Worker limit 的较小值。已补三个后端的直接调用回归测试，`limit=1`
+  时调用 `next_requests(4)` 只返回 1 条；Engine 和直接使用 Scheduler 的行为一致。
+
+### P3
+
+- [x] 94. Request 单键写入方法统一为 `with_val`、`with_kwarg`，保持一次设置一个键值并支持链式调用；
+  Middleware Spec 增加 `.skip()`，与 `hook()`、`key()`、`order()`、`args()` 保持一致。未引入批量参数抽象。
+- [x] 95. 中英文使用手册已区分 Rules 和代码模式的 topic 回退顺序，说明 `vals` 跨节点传递、
+  `kwargs` 仅用于当前请求与响应。两份手册的示例检查均通过。
+
 ## 外部验收测试
 
 状态：已确认

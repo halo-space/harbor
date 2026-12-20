@@ -325,7 +325,7 @@ impl Middleware for UpdatePage {
         request: net::Request,
         _: &Spec,
     ) -> Result<Next<net::Request>, middleware::Error> {
-        Ok(Next::Continue(request.with_vals("region", "cn")))
+        Ok(Next::Continue(request.with_val("region", "cn")))
     }
 
     async fn after_download(
@@ -460,7 +460,7 @@ impl downloader::Download for TestDownload {
 
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         if request.url.contains("/fail") {
-            return Err(downloader::Error::UnsupportedMode("fail".to_string()));
+            return Err(downloader::Error::Timeout);
         }
 
         let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
@@ -777,7 +777,7 @@ impl downloader::Download for KeywordDownload {
 
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         let net::Body::Json(body) = &request.body else {
-            return Err(downloader::Error::UnsupportedMode(
+            return Err(downloader::Error::InvalidConfig(
                 "expected a JSON POST body".to_string(),
             ));
         };
@@ -1476,8 +1476,8 @@ async fn code_parse_retry_reuses_the_emitted_request_id() {
     let attempts = Arc::new(AtomicUsize::new(0));
     init_run(&scheduler.inner).await;
     let request = bound_request("https://example.com/source")
-        .with_vals("page", 1)
-        .with_vals("obsolete", "old")
+        .with_val("page", 1)
+        .with_val("obsolete", "old")
         .with_middleware(Spec::new("update_page").hook("before_parse"))
         .with_retry(1, [0]);
     scheduler
@@ -2274,9 +2274,7 @@ impl downloader::Download for RetryDownload {
             .unwrap()
             .push((request.version, request.requeue_count));
         if request.requeue_count == 0 {
-            Err(downloader::Error::UnsupportedMode(
-                "first attempt fails".to_string(),
-            ))
+            Err(downloader::Error::Timeout)
         } else {
             Ok(response(request, ""))
         }
@@ -4465,8 +4463,8 @@ async fn tx_events_keep_current_request_context_and_inherit_trace_fields() {
         .unwrap();
     let mut request = net::Request::new("https://example.com/emit")
         .unwrap()
-        .with_vals("page", 1)
-        .with_vals("obsolete", "old")
+        .with_val("page", 1)
+        .with_val("obsolete", "old")
         .with_middleware(Spec::new("update_page").hook("before_parse"));
     request.id = "source-7".to_string();
     request.task_id = "task-7".to_string();
@@ -4816,7 +4814,7 @@ async fn claim_returning_after_a_request_error_still_executes_its_request() {
         .with_spider(EmptySpider::new())
         .build()
         .with_concurrency(2)
-        .with_claim_limit(1);
+        .with_limit(1);
 
     let error = tokio::time::timeout(std::time::Duration::from_secs(1), engine.idle())
         .await

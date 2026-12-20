@@ -398,12 +398,12 @@ impl Request {
         self
     }
 
-    pub fn with_vals(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+    pub fn with_val(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.vals.insert(key.into(), value.into());
         self
     }
 
-    pub fn with_kwargs(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+    pub fn with_kwarg(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.kwargs.insert(key.into(), value.into());
         self
     }
@@ -848,8 +848,8 @@ mod tests {
             .with_cookie("session", "cookie-secret")
             .unwrap()
             .with_body(Body::Text("body-secret".to_string()))
-            .with_vals("token", "vals-secret")
-            .with_kwargs("api_key", "kwargs-secret")
+            .with_val("token", "vals-secret")
+            .with_kwarg("api_key", "kwargs-secret")
             .with_middleware(
                 middleware::Spec::new("custom")
                     .args(serde_json::json!({"api_key": "middleware-secret"})),

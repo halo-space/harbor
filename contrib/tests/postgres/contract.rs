@@ -8,6 +8,30 @@ use harbor::scheduler::Lease;
 
 use super::{conformance, fixture, server};
 
+#[tokio::test]
+async fn direct_claim_respects_worker_limit() {
+    let Some(server) = server::Server::connect().await else {
+        return;
+    };
+    let database = server.database("direct-claim-limit").await;
+    let scheduler = fixture::scheduler(database.url(), "worker-limit")
+        .with_limit(1)
+        .unwrap();
+    fixture::open(&scheduler).await;
+    fixture::init(&scheduler).await;
+    let requests = (0..4)
+        .map(|index| fixture::request(&format!("direct-limit-{index}")))
+        .collect();
+    scheduler
+        .push(harbor::payload::Payload::new().requests(requests))
+        .await
+        .unwrap();
+
+    assert_eq!(scheduler.next_requests(4).await.unwrap().len(), 1);
+    scheduler.close().await.unwrap();
+    database.remove().await;
+}
+
 const DATABASES: usize = 17;
 const TIMING: conformance::Timing = conformance::Timing::new(
     Duration::from_secs(2),

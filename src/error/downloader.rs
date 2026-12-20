@@ -2,7 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("unsupported download mode: {0}")]
+    /// The Worker cannot serve this capture mode. The engine stops claiming
+    /// work and releases the Request without charging either retry budget.
+    #[error("unsupported capture mode: {0}")]
     UnsupportedMode(String),
 
     #[error("http request failed: {0}")]

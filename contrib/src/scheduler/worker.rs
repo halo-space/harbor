@@ -14,7 +14,7 @@ pub(super) struct Config {
     pub(super) host: Option<String>,
     pub(super) version: Option<String>,
     pub(super) modes: Vec<net::Mode>,
-    pub(super) claim_limit: usize,
+    pub(super) limit: usize,
     pub(super) heartbeat_interval: Duration,
     pub(super) heartbeat_timeout: Duration,
 }
@@ -26,7 +26,7 @@ impl Default for Config {
             host: None,
             version: None,
             modes: vec![net::Mode::Http],
-            claim_limit: CLAIM_LIMIT,
+            limit: CLAIM_LIMIT,
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
         }
@@ -78,13 +78,13 @@ impl Config {
         Ok(())
     }
 
-    pub(super) fn set_claim_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
+    pub(super) fn set_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
         if limit == 0 {
             return Err(scheduler::Error::Message(
                 "worker claim limit must be positive".to_string(),
             ));
         }
-        self.claim_limit = limit;
+        self.limit = limit;
         Ok(())
     }
 }
@@ -133,7 +133,7 @@ mod tests {
     fn rejected_settings_leave_the_worker_config_unchanged() {
         let mut config = Config::default();
         assert!(config.set_modes([]).is_err());
-        assert!(config.set_claim_limit(0).is_err());
+        assert!(config.set_limit(0).is_err());
         assert!(
             config
                 .set_heartbeat(Duration::from_micros(999), HEARTBEAT_TIMEOUT)
@@ -145,7 +145,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(config.modes, [net::Mode::Http]);
-        assert_eq!(config.claim_limit, CLAIM_LIMIT);
+        assert_eq!(config.limit, CLAIM_LIMIT);
         assert_eq!(config.heartbeat_interval, HEARTBEAT_INTERVAL);
         assert_eq!(config.heartbeat_timeout, HEARTBEAT_TIMEOUT);
     }

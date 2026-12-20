@@ -128,7 +128,8 @@ impl Response {
         Ok(base.join(url)?.to_string())
     }
 
-    /// Creates a Request for a link, inheriting the task, trace, and response vals.
+    /// Creates a bodyless GET, inheriting the task, trace, and response vals.
+    /// Same-origin links inherit request headers except those tied to the original body.
     /// Cross-origin links keep only cookies applicable to the target and no source headers.
     pub fn follow(&self, url: &str) -> Result<Request, Error> {
         let target = self.url_join(url)?;
@@ -140,6 +141,7 @@ impl Response {
         request.vals = self.vals.clone();
         if same_origin {
             request.headers = self.request.headers.clone();
+            request.headers.strip_body_headers();
             request.cookies = self.cookies.clone();
         } else {
             request.cookies = self.cookies.for_url(&target_url);
@@ -263,6 +265,31 @@ mod tests {
         assert_eq!(next.priority, 0);
         assert!(!next.dont_filter);
         assert_eq!(next.mode, crate::net::Mode::Http);
+    }
+
+    #[test]
+    fn follow_drops_body_headers_without_mutating_the_parent() {
+        let mut response = html_response("");
+        let names = [
+            "Content-Length",
+            "Content-Type",
+            "Content-Encoding",
+            "Content-Language",
+            "Content-Location",
+            "Content-Range",
+            "Transfer-Encoding",
+            "Trailer",
+            "Expect",
+            "Content-Digest",
+            "Digest",
+            "Content-MD5",
+        ];
+        for name in names {
+            response.request.headers.try_set(name, "value").unwrap();
+        }
+        let next = response.follow("/next").unwrap();
+        assert!(next.headers.is_empty());
+        assert_eq!(response.request.headers.len(), names.len());
     }
 
     #[test]

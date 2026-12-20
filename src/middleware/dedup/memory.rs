@@ -166,6 +166,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn url_fragments_follow_download_mode_unless_normalization_is_disabled() {
+        use crate::net::Mode;
+
+        let base = "https://fund.eastmoney.com/data/fundranking.html";
+        let raw = Spec::new("dedup").args(serde_json::json!({
+            "key": ["$request.url"], "normalize": {"enabled": false}
+        }));
+        let normalized = spec((-1).into());
+        for (mode, rule, distinct) in [
+            (Mode::Http, &normalized, false),
+            (Mode::Browser, &normalized, true),
+            (Mode::Http, &raw, true),
+            (Mode::Browser, &raw, true),
+        ] {
+            let memory = Memory::default();
+            let page = |order: &str| {
+                request(
+                    "fund",
+                    "rank",
+                    &format!("{base}#tall;c0;r;s1nzf;pn50;{order}"),
+                )
+                .with_mode(mode.clone())
+            };
+            let first = page("ddesc");
+            let original = first.url.clone();
+            let Next::Continue(accepted) = enqueue(&memory, first, rule).await else {
+                panic!("first request must be admitted");
+            };
+            assert_eq!(accepted.url, original);
+            assert_eq!(
+                matches!(
+                    enqueue(&memory, page("dasc"), rule).await,
+                    Next::Continue(_)
+                ),
+                distinct,
+                "{mode:?} {rule:?}"
+            );
+            assert!(matches!(
+                enqueue(&memory, page("ddesc"), rule).await,
+                Next::Skip
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn shares_task_node_membership_across_traces() {
         let memory = Memory::default();
         let mut first = request("task", "detail", "https://example.com/article");

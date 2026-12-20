@@ -133,12 +133,22 @@ Check `./data/items/output/example_page/*.jsonl`. On initialization failure, ins
 Omit `fn` on an Item edge to use the built-in `item` handler. For `fn: save`, inject a Spider
 that registers `save` using `.with_spider(...)`, as in the [newspaper example](../examples/src/bin/rules.rs).
 For AI extractors use `worker::Engine::new(config).with_ai(openai)`. Use separate configuration and
-Request queues for Workers with different parsing capabilities. Download modes only select HTTP or
+Request queues for Workers with different parsing capabilities. Capture modes only select HTTP or
 Browser. Choose either static `.with_rules(rules)` or dynamic `.with_load(load)`, never both.
 
 Use `Config::with_modes(...)` for the built-in Memory scheduler. For an injected scheduler, set
 `.with_modes(...)` on the scheduler itself. Loaded tasks use the first configured Store topic in
-this order: DSL `spider.topic`, Engine `.with_topic(...)`, DSL `spider.name`.
+this order: DSL `spider.topic`, Engine `.with_topic(...)`, DSL `spider.name`. Static Rules use the same order.
+
+`with_modes(...)` selects eligible capture modes, not attachment downloads. With `Http::new()`,
+declare only `[Mode::Http]`. To handle both HTTP and Browser, enable `browser` and use a Downloader
+that supports both. Page content does not trigger automatic mode switching.
+
+In a custom Downloader, return `downloader::Error::UnsupportedMode` only for an unsupported capture
+mode. The Worker stops reading configurations and claiming Requests, releases this Request and any
+unstarted work, drains active work, then returns the error. Release consumes neither retry nor requeue
+budget and records no execution failure. Correct the configuration before restarting. The same Worker
+ID remains eligible. A Memory queue does not survive a process restart.
 
 In a custom `Load::load()`, wait when the queue is temporarily empty. Returning `Ok(None)` ends
 configuration reads, but the Worker keeps claiming Requests. Returning `Ok(Some(message))` consumes
@@ -181,7 +191,7 @@ Calling `Memory::new()` again creates an independent queue.
 
 Before restarting a Redis, MySQL or PostgreSQL Worker with the same ID, confirm that the old
 Worker is offline. Registration is blocked while it still owns processing Requests, even if the new
-Worker supports different download modes. Run `scheduler.recover_worker("worker-01").await?` on
+Worker supports different capture modes. Run `scheduler.recover_worker("worker-01").await?` on
 another open scheduler, then retry registration. You do not need to wait for another Worker to finish
 the recovered Requests. Heartbeat and lease expiration alone do not recover Requests.
 
@@ -210,7 +220,7 @@ let request = Request::new("https://example.com/detail/1")?
     .with_header("Accept", "text/html")?
     .with_timeout(10_000) // Download timeout in milliseconds.
     .with_max_body_bytes(1024 * 1024)
-    .with_vals("source", "news")
+    .with_val("source", "news")
     .with_retry(3, [1_000, 3_000]) // Retry a failed stage on this Worker.
     .with_requeue_limit(2); // At most two requeues after failure.
 self.tx.request(vec![request]).await?;
@@ -236,6 +246,14 @@ Use `Request.vals` before downloading. `Response::new` inherits these values. Th
 `after_download` and `before_parse` hooks can update or remove business fields in
 `Response.vals`. Both `response.follow()` and Rules `$vals` use the updated values.
 Tx does not restore fields removed by these hooks.
+
+Use `.with_kwarg("key", value)` for parameters scoped to the current Request and read them
+from `response.kwargs`. `response.follow()` does not propagate `kwargs`. Use `.with_val("key", value)`
+to pass business values to the next node.
+
+`response.follow()` creates a bodyless GET. Same-origin links inherit ordinary headers such as
+`Accept`, but not body headers such as `Content-Length` or `Content-Type`. Cross-origin links
+inherit no request headers. Cookies are matched against the target URL.
 
 Use the final response URL as the base for page links:
 
@@ -331,7 +349,7 @@ contracts. In code mode, Redis, MySQL and PostgreSQL consume existing Requests i
 `start_urls` at startup. This consumer waits on an empty queue. To initialize Rules tasks,
 use the Worker example with `Load` or provide static `.with_rules(rules)`.
 
-On first registration the scheduler uses `.with_claim_limit(...)` (5 if unset). On restart the same ID
+On first registration the scheduler uses `.with_limit(...)` (5 if unset). On restart the same ID
 immediately uses the stored limit. Heartbeats refresh it, and free concurrency bounds each claim.
 
 ```rust
@@ -482,7 +500,7 @@ Propagate `scheduler::Error` on failure. A storage error is not an empty queue.
 | `Init::init(trace_id, snapshot, requests)` | Atomically store the immutable Trace snapshot and its initial Requests. Check task and Trace identity. Save the snapshot even when the batch is empty. |
 | `push(payload)` | Enqueue only `payload.requests`. Replaying an ID with the same initial snapshot is a no-op. Reject the entire batch on any conflict. |
 | `trace(trace_id)` | Return `Some(snapshot)`, or `None` only if the record is absent. |
-| `next_requests(limit)` | Atomically claim and restore at most `limit` eligible Requests for this Worker and its download modes. Bind the owner and version. Return an empty `Vec` when none are ready; the Worker keeps waiting. |
+| `next_requests(limit)` | Atomically claim and restore at most `limit` eligible Requests for this Worker and its capture modes. Bind the owner and version. Return an empty `Vec` when none are ready; the Worker keeps waiting. |
 | `has_pending_requests()` | Count processing Requests in the Worker's modes and eligible queued Requests, including delayed ones. Return `false` if only queued Requests excluding this Worker remain. |
 | `ack(&payload)` | Confirm the Engine accepted the claim. This does not mark the Request successful. |
 | `release(&payload)` | Give up the claim without consuming the requeue budget. |
@@ -507,7 +525,7 @@ When implementing a backend, call the [`Payload` validators](../src/payload/cont
 | --- | --- | --- |
 | `Init::initializes_run()` | `false` | Return `true` to start a local Spider in code mode without `Load`. |
 | `lease()` | `None`, no renewal | Return `Some(Lease)` with a timeout and renewal interval for leased claims. |
-| `claim_limit(configured)` | Return the supplied limit | Return the current Worker limit when the backend manages it dynamically. |
+| `limit(configured)` | Return the supplied limit | Return the current Worker limit when the backend manages it dynamically. |
 | `recover_worker(worker_id)` | Return an unsupported-operation error | For offline recovery, first verify the Worker is offline. Reclaim its Requests and return the number recovered. Lease expiry alone must not trigger recovery. |
 
 - In code mode, `Memory` returns `true`: the Engine calls `init` with an empty batch before
@@ -613,8 +631,8 @@ impl Scheduler for Queue {
         self.inner.lease()
     }
 
-    fn claim_limit(&self, configured: usize) -> usize {
-        self.inner.claim_limit(configured)
+    fn limit(&self, configured: usize) -> usize {
+        self.inner.limit(configured)
     }
 
     async fn recover_worker(&self, worker_id: &str) -> Result<usize, Error> {
@@ -829,6 +847,12 @@ Array-valued `request.vals` must match the original URL array length. For exampl
 with codes `["A", "B", "C"]` produces A at index 1 and C at index 3. Mismatched lengths and URL
 values other than strings or null still fail.
 
+When a `binds` template supplies `request.url`, a null, empty or whitespace-only value in any
+referenced variable skips that row. With `/detail/{code}.html` and `["001", "", "003"]`, only
+`/detail/001.html` and `/detail/003.html` are requested, at `vals.idx` 1 and 3. Other values stay
+aligned with their original rows. Both `0` and `false` are valid. Ordinary text templates still
+render rows with empty strings.
+
 Each child inherits `Response.vals` before applying `edge.request.vals`. If `before_parse`
 changes `page` from 1 to 2, `$vals.page` in `when`, `binds` and Item mappings reads 2.
 Setting `vals: {page: 3}` on one child makes its request template `{vals.page}` read 3
@@ -839,6 +863,10 @@ last page still gets `idx=1` without `default: []`. No matches produce no reques
 link such as `$.next_url` does not automatically add `idx`. For dynamic CSS or regex links,
 use `{idx}` or `{vals.idx}` in the request template (e.g. `headers: {X-Row: "{idx}"}`)
 to number even a single match.
+
+`{idx}` and `{topic}` are reserved short names and always read the current Request's `vals`, even
+when `fields` or `binds` contains the same name. Use `{fields.idx}` or `{binds.idx}` to read a
+business field explicitly.
 
 Use the same CSS row selector for links and their values. For example, pair
 `a.detail::attr(href)` with `a.detail::attr(data-code)`. If only the second of two links has
@@ -865,9 +893,12 @@ returns a URL array; multiple array variables must have the same length, while s
 broadcast to every rendered value. This is the batching form used when one list page fans out to
 several detail-page requests per row.
 
-`spider.topic` is configured alongside `spider.name` and defines the Rules Spider's storage topic. The
-effective topic precedence is `DSL spider.topic`, then `Engine::with_topic(...)`, then the code Spider's
-`name()`. Harbor writes the effective value to the initial Request's `vals.topic`, carries it through
+Set `spider.topic` alongside `spider.name`. The first configured Store topic wins:
+
+- Rules (`.with_rules(...)` or `.with_load(...)`): DSL `spider.topic`, then Engine `.with_topic(...)`, then DSL `spider.name`.
+- A new Code trace: Engine `.with_topic(...)`, then the Rust Spider's `name()`.
+
+Harbor writes the effective value to the initial Request's `vals.topic`, carries it through
 descendant Requests, and exposes it as the routing value `Payload.vals["topic"]` to the Item Store. Other
 Request `vals` are not copied into the Payload. `start` and Request edges cannot override this reserved value.
 Custom downloaders and middleware must not add, remove or replace `vals.topic`.
@@ -981,6 +1012,7 @@ graph:
 
 Use `.with_spider_middleware(spec)` for lifecycle callbacks. Set `hook` to `before_spider`
 or `after_spider`, or omit it to run both. Other hook names fail at startup.
+In code, use `Spec::new("dedup").skip()` to skip that middleware instance; without `skip()` it is enabled.
 
 `Scheduler::push` treats the same Request ID and initial Snapshot as an idempotent replay, atomically
 adds missing Requests, and rejects the whole collection when any existing Snapshot conflicts.
@@ -1018,7 +1050,7 @@ Every emitted Request must match that Tx `task_id / trace_id` before any `before
 runs. Middleware can update business values but must preserve `id`, `task_id`, `trace_id`,
 and `node`. It cannot add, remove, or replace `vals.topic`.
 Request concurrency, the per-call claim limit, and Event capacity are independent startup-frozen
-settings exposed by `with_concurrency`, `with_claim_limit`, and `with_event_limit`.
+settings exposed by `with_concurrency`, `with_limit`, and `with_event_limit`.
 Event capacity is released when the Actor starts handling an Event, while the Tx call continues waiting
 for the corresponding Scheduler and Middleware work to finish.
 
@@ -1051,6 +1083,12 @@ produce a fingerprint and proceeds to schema validation without affecting the ot
 lifetime, `0` bypasses lookup and storage, and a positive integer expires after that many
 milliseconds from insertion. Use `.with_dedup(["$request.url"], None)` for a permanent rule
 without an instance key.
+
+For `$request.url` deduplication, normalization affects only the fingerprint, not the Request URL.
+HTTP ignores the fragment; Browser keeps it. For example, `/fundranking.html#ddesc` and
+`/fundranking.html#dasc` count as one URL in HTTP mode and two in Browser mode.
+Set `args.normalize.enabled: false` to use the original URL in either mode.
+
 `halo_harbor_contrib::middleware::dedup::Redis` uses RedisBloom with explicit `capacity / error_rate` options,
 accepts Bloom false positives, has no configurable namespace, and rejects positive finite TTL rather
 than emulating member expiry with Sets or rotating buckets. The first Worker that creates a
@@ -1305,7 +1343,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo doc --workspace --all-features --no-deps
 ```
 
-Each Scheduler owns its Worker identity and supported download modes; Engine supplies only frozen
+Each Scheduler owns its Worker identity and supported capture modes; Engine supplies only frozen
 concurrency to `open(concurrency)` and a batch size to `next_requests(limit)`. Capability filtering
 must remain atomic with claim. Redis and MySQL are the available
 persistent Scheduler implementations and are covered by the shared Scheduler conformance suite.
@@ -1392,7 +1430,7 @@ HTML next-page links remain ordinary Rules pagination: extract the link with a C
 next Request through `when` and a Request edge. API pagination uses the same edge flow with JSON fields.
 Memory uses the internal identity `local`, defaults to HTTP mode, and can replace its capability set
 with `Memory::with_modes(...)`; it does not register or heartbeat. Redis, MySQL, and PostgreSQL require stable Worker
-ID, host, and version values on the Scheduler, while `with_modes(...)` freezes their download
+ID, host, and version values on the Scheduler, while `with_modes(...)` freezes their capture
 capabilities. Missing metadata or an empty mode set is rejected during Scheduler configuration/open.
 
 Media normalization does not download files by itself. Choose one source of attachment settings:

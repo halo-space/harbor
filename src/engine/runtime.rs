@@ -37,7 +37,7 @@ pub struct Runtime<S, D, E, N = engine::NoInit, O = crate::item::Jsonl> {
     middlewares: Arc<Vec<middleware::Spec>>,
     load: Option<engine::load::Loader<S>>,
     concurrency: usize,
-    claim_limit: Option<usize>,
+    limit: Option<usize>,
     event_limit: usize,
     idle_interval: std::time::Duration,
     tracing: crate::trace::Tracing,
@@ -59,7 +59,7 @@ where
             middlewares: Arc::new(setup.middlewares),
             load: setup.load,
             concurrency: CONCURRENCY,
-            claim_limit: None,
+            limit: None,
             event_limit: EVENT_LIMIT,
             idle_interval: IDLE_INTERVAL,
             tracing: crate::trace::Tracing::default(),
@@ -80,7 +80,7 @@ impl<S, D, E, N, O> Runtime<S, D, E, N, O> {
             middlewares: self.middlewares,
             load: self.load,
             concurrency: self.concurrency,
-            claim_limit: self.claim_limit,
+            limit: self.limit,
             event_limit: self.event_limit,
             idle_interval: self.idle_interval,
             tracing: self.tracing,
@@ -108,8 +108,8 @@ where
         self
     }
 
-    pub fn with_claim_limit(mut self, limit: usize) -> Self {
-        self.claim_limit = Some(limit);
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
         self
     }
 
@@ -347,12 +347,13 @@ where
             events.clone(),
             engine::actor::Config::new(
                 self.concurrency,
-                self.claim_limit.unwrap_or(self.concurrency),
+                self.limit.unwrap_or(self.concurrency),
                 self.idle_interval,
                 self.tracing,
                 exit_when_idle,
             ),
         );
+        let mut stopped_claims = actor.claims.subscribe();
         let prepared =
             engine::actor::Engine::<S, D, E, O>::prepare_with_mailbox(kameo::mailbox::unbounded());
         let actor_ref = prepared.actor_ref().clone();
@@ -367,6 +368,7 @@ where
         let actor_result = loop {
             tokio::select! {
                 result = &mut handle => break Some(result),
+                _ = stopped_claims.changed() => break None,
                 signal = shutdown.as_mut() => {
                     failure = signal.err();
                     break None;
@@ -418,7 +420,7 @@ where
                 "Request concurrency must be positive",
             ));
         }
-        if self.claim_limit == Some(0) {
+        if self.limit == Some(0) {
             return Err(crate::Error::message(
                 "Request claim limit must be positive",
             ));

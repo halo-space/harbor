@@ -372,7 +372,8 @@ struct BlockingInit {
 struct ClaimScheduler {
     started: Arc<Notify>,
     release: Arc<Notify>,
-    requests: std::sync::Mutex<Option<Vec<crate::net::Request>>>,
+    batches: Mutex<std::collections::VecDeque<Vec<crate::net::Request>>>,
+    returned: Mutex<Vec<String>>,
     claims: Arc<AtomicUsize>,
     successes: Arc<AtomicUsize>,
     closes: Arc<AtomicUsize>,
@@ -404,13 +405,15 @@ impl scheduler::Scheduler for ClaimScheduler {
         _limit: usize,
     ) -> Result<Vec<crate::net::Request>, scheduler::Error> {
         self.claims.fetch_add(1, Ordering::SeqCst);
-        let requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(requests) = requests else {
-            return Ok(Vec::new());
+        let requests = {
+            let mut batches = self.batches.lock().unwrap();
+            let Some(batch) = batches.pop_front() else {
+                return Ok(Vec::new());
+            };
+            if !batches.is_empty() {
+                return Ok(batch);
+            }
+            batch
         };
         self.started.notify_one();
         self.release.notified().await;
@@ -425,7 +428,8 @@ impl scheduler::Scheduler for ClaimScheduler {
         Ok(())
     }
 
-    async fn release(&self, _payload: &crate::payload::Payload) -> Result<(), scheduler::Error> {
+    async fn release(&self, payload: &crate::payload::Payload) -> Result<(), scheduler::Error> {
+        self.returned.lock().unwrap().push(payload.id.clone());
         Ok(())
     }
 
@@ -742,19 +746,10 @@ async fn signal_during_init_preserves_initial_requests_without_starting_the_acto
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn signal_drains_every_request_from_an_active_claim_without_claiming_again() {
-    let claim_started = Arc::new(Notify::new());
-    let release_claim = Arc::new(Notify::new());
-    let claims = Arc::new(AtomicUsize::new(0));
-    let successes = Arc::new(AtomicUsize::new(0));
-    let scheduler_closes = Arc::new(AtomicUsize::new(0));
-    let fetches = Arc::new(AtomicUsize::new(0));
-    let downloader_closes = Arc::new(AtomicUsize::new(0));
+fn claimed(ids: &[&str]) -> Vec<crate::net::Request> {
     let snapshot = Arc::new(crate::trace::Snapshot::code("task-1"));
-    let requests = ["one", "two"]
-        .into_iter()
-        .map(|id| {
+    ids.iter()
+        .map(|&id| {
             let mut request = crate::net::Request::new(format!("https://example.com/{id}"))
                 .unwrap()
                 .with_id(id);
@@ -766,11 +761,128 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
             request.set_snapshot(Arc::clone(&snapshot));
             request
         })
-        .collect();
+        .collect()
+}
+
+#[tokio::test]
+async fn unsupported_mode_stops_load_and_drains_the_active_claim_before_release() {
+    struct Mixed {
+        claiming: Arc<Notify>,
+        running: Notify,
+        finish: Arc<Notify>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl downloader::Download for Mixed {
+        async fn open(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+        async fn fetch(
+            &self,
+            request: crate::Request,
+        ) -> Result<crate::Response, downloader::Error> {
+            self.calls.lock().unwrap().push(request.id.clone());
+            if request.id == "running" {
+                self.running.notify_one();
+                self.finish.notified().await;
+                return Ok(crate::Response::new(
+                    request,
+                    crate::net::StatusCode(200),
+                    "ok",
+                ));
+            }
+            self.running.notified().await;
+            self.claiming.notified().await;
+            Err(downloader::Error::UnsupportedMode("browser".into()))
+        }
+    }
+    let claiming = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut first = claimed(&["running", "mismatch"]);
+    first[1] = first[1]
+        .clone()
+        .with_mode(crate::net::Mode::Browser)
+        .with_retry(2, [0]);
+    let scheduler = ClaimScheduler {
+        started: claiming.clone(),
+        release: release.clone(),
+        batches: Mutex::new([first, claimed(&["late"])].into()),
+        returned: Mutex::default(),
+        claims: Arc::default(),
+        successes: Arc::default(),
+        closes: Arc::default(),
+    };
+    let (_tx, events) = crate::harbor::tx::channel(EVENT_LIMIT);
+    let (stopped, loader_stopped) = oneshot::channel();
+    let mut runtime = Runtime::new(Setup {
+        scheduler,
+        downloader: Mixed {
+            claiming,
+            running: Notify::new(),
+            finish: finish.clone(),
+            calls: Mutex::default(),
+        },
+        executor: TestExecutor,
+        store: TestStore,
+        events,
+        registry: middleware::Registry::new(),
+        middlewares: Vec::new(),
+        load: Some(Box::new(move |_, stop| {
+            tokio::spawn(async move {
+                stop.await.unwrap();
+                stopped.send(()).unwrap();
+            })
+        })),
+    })
+    .with_concurrency(3);
+    let scheduler = runtime.scheduler.clone();
+    let downloader = runtime.downloader.clone();
+    let mut shutdown: ShutdownSignal = Box::pin(std::future::pending());
+    let task = tokio::spawn(async move { runtime.start_with_shutdown(false, &mut shutdown).await });
+    tokio::time::timeout(Duration::from_secs(2), loader_stopped)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(scheduler.returned.lock().unwrap().is_empty());
+    release.notify_one();
+    finish.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(crate::Error::Download(downloader::Error::UnsupportedMode(
+            _
+        )))
+    ));
+    assert_eq!(scheduler.claims.load(Ordering::SeqCst), 2);
+    assert_eq!(scheduler.successes.load(Ordering::SeqCst), 1);
+    let mut returned = scheduler.returned.lock().unwrap().clone();
+    returned.sort();
+    assert_eq!(returned, ["late", "mismatch"]);
+    let mut calls = downloader.calls.lock().unwrap().clone();
+    calls.sort();
+    assert_eq!(calls, ["mismatch", "running"]);
+}
+
+#[tokio::test]
+async fn signal_drains_every_request_from_an_active_claim_without_claiming_again() {
+    let claim_started = Arc::new(Notify::new());
+    let release_claim = Arc::new(Notify::new());
+    let claims = Arc::new(AtomicUsize::new(0));
+    let successes = Arc::new(AtomicUsize::new(0));
+    let scheduler_closes = Arc::new(AtomicUsize::new(0));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let downloader_closes = Arc::new(AtomicUsize::new(0));
     let scheduler = ClaimScheduler {
         started: Arc::clone(&claim_started),
         release: Arc::clone(&release_claim),
-        requests: std::sync::Mutex::new(Some(requests)),
+        batches: Mutex::new([claimed(&["one", "two"])].into()),
+        returned: Mutex::default(),
         claims: Arc::clone(&claims),
         successes: Arc::clone(&successes),
         closes: Arc::clone(&scheduler_closes),

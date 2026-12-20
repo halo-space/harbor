@@ -7,6 +7,30 @@ use sqlx::Row as _;
 use super::{fixture, server};
 
 #[tokio::test]
+async fn direct_claim_respects_worker_limit() {
+    let Some(server) = server::Server::connect().await else {
+        return;
+    };
+    let database = server.database("direct-claim-limit").await;
+    let scheduler = fixture::scheduler(database.url(), "worker-limit")
+        .with_limit(1)
+        .unwrap();
+    fixture::open(&scheduler).await;
+    fixture::init(&scheduler).await;
+    let requests = (0..4)
+        .map(|index| fixture::request(&format!("direct-limit-{index}")))
+        .collect();
+    scheduler
+        .push(harbor::payload::Payload::new().requests(requests))
+        .await
+        .unwrap();
+
+    assert_eq!(scheduler.next_requests(4).await.unwrap().len(), 1);
+    scheduler.close().await.unwrap();
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn duplicate_worker_id_is_rejected_until_the_active_worker_closes() {
     let Some(server) = server::Server::connect().await else {
         return;
@@ -97,7 +121,7 @@ async fn a_crashed_worker_id_can_register_after_its_heartbeat_timeout() {
 }
 
 #[tokio::test]
-async fn heartbeat_refreshes_the_mysql_worker_claim_limit() {
+async fn heartbeat_refreshes_the_mysql_worker_limit() {
     let Some(server) = server::Server::connect().await else {
         return;
     };
@@ -110,21 +134,21 @@ async fn heartbeat_refreshes_the_mysql_worker_claim_limit() {
     );
     fixture::open(&scheduler).await;
 
-    sqlx::query("UPDATE workers SET claim_limit = 10 WHERE worker_id = ?")
+    sqlx::query("UPDATE workers SET `limit` = 10 WHERE worker_id = ?")
         .bind("worker-a")
         .execute(database.pool())
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if scheduler.claim_limit(3) == 10 {
+            if scheduler.limit(3) == 10 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("MySQL Worker heartbeat did not refresh claim_limit");
+    .expect("MySQL Worker heartbeat did not refresh limit");
 
     scheduler.close().await.unwrap();
     database.remove().await;

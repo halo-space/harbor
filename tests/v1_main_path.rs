@@ -290,7 +290,7 @@ impl downloader::Download for FlakyDownload {
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if attempt <= self.failures {
-            return Err(downloader::Error::UnsupportedMode("temporary".to_string()));
+            return Err(downloader::Error::Timeout);
         }
         Ok(response(request, 200))
     }

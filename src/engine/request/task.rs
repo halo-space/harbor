@@ -22,6 +22,7 @@ pub(in crate::engine) async fn execute<S, D, E>(
     downloader: Arc<D>,
     executor: Arc<E>,
     registry: Arc<middleware::Registry>,
+    claims: &engine::actor::Claims,
 ) -> Result<(), crate::Error>
 where
     S: scheduler::Scheduler + 'static,
@@ -30,10 +31,18 @@ where
 {
     let mut payload = payload::Payload::for_request(&request, request.leased_by.clone());
     payload.state = crate::net::State::Processing;
+    if claims.stopped() {
+        claims.drain().await;
+        return release_unstarted(scheduler.as_ref(), &payload).await;
+    }
     let expires_at =
         engine::lease::expires_at(scheduler.lease(), claim_started, request.id.as_str())
             .map_err(crate::Error::Scheduler)?;
     match acknowledge(scheduler.as_ref(), &payload, expires_at).await {
+        Ok(Ack::Accepted) if claims.stopped() => {
+            claims.drain().await;
+            return release_unstarted(scheduler.as_ref(), &payload).await;
+        }
         Ok(Ack::Accepted) => {}
         Ok(Ack::Expired) => return release_unstarted(scheduler.as_ref(), &payload).await,
         Err(error) => {
@@ -79,6 +88,16 @@ where
         )
         .await;
 
+        if let Err(error @ crate::Error::Download(downloader::Error::UnsupportedMode(_))) = result {
+            claims.stop();
+            tracing::error!(
+                worker_id = %request.leased_by, request_id = %request.id,
+                task_id = %request.task_id, trace_id = %request.trace_id, mode = ?request.mode,
+                %error, "Worker cannot serve the claimed mode; check Scheduler and Downloader configuration"
+            );
+            return Err(error);
+        }
+
         let mut payload = payload::Payload::for_request(&request, request.leased_by.clone());
         payload.start_time = Some(start_time);
         payload.end_time = Some(crate::utils::time::now_millis());
@@ -90,7 +109,7 @@ where
             ));
         }
         payload.stats = stats.snapshot();
-        payload
+        Ok(payload)
     };
     let settlement_scheduler = scheduler.clone();
     engine::lease::execute_with_lease(
@@ -98,11 +117,22 @@ where
         &request,
         claim_started,
         execution,
-        move |payload| async move {
-            if payload.state == crate::net::State::Failed {
-                retry_failure(settlement_scheduler.as_ref(), &payload).await
-            } else {
-                retry_success(settlement_scheduler.as_ref(), &payload).await
+        move |result| async move {
+            match result {
+                Err(error) => {
+                    claims.drain().await;
+                    if let Err(release_error) =
+                        release_unstarted(settlement_scheduler.as_ref(), &payload).await
+                    {
+                        tracing::error!(request_id = %payload.id, %release_error,
+                            "failed to release Request after unsupported capture mode");
+                    }
+                    Err(error)
+                }
+                Ok(payload) if payload.state == crate::net::State::Failed => {
+                    retry_failure(settlement_scheduler.as_ref(), &payload).await
+                }
+                Ok(payload) => retry_success(settlement_scheduler.as_ref(), &payload).await,
             }
         },
     )
@@ -376,9 +406,7 @@ mod tests {
             _request: crate::net::Request,
         ) -> Result<crate::net::Response, downloader::Error> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(downloader::Error::UnsupportedMode(
-                "the expired acknowledgement must not download".to_string(),
-            ))
+            Err(downloader::Error::UnsupportedMode("browser".to_string()))
         }
     }
 
@@ -403,6 +431,59 @@ mod tests {
         ) -> Result<(), crate::Error> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn unsupported_mode_releases_without_failure_stats_or_retry() {
+        let scheduler = Arc::new(scheduler::Memory::new().with_modes([crate::net::Mode::Browser]));
+        let mut request = crate::net::Request::new("https://example.com")
+            .unwrap()
+            .with_mode(crate::net::Mode::Browser)
+            .with_retry(3, [0])
+            .with_requeue_limit(2);
+        request.task_id = "task-1".into();
+        request.trace_id = "trace-1".into();
+        scheduler
+            .init(
+                request.trace_id.clone(),
+                crate::trace::Snapshot::code(&request.task_id),
+                vec![request],
+            )
+            .await
+            .unwrap();
+        let request = scheduler.next_requests(1).await.unwrap().pop().unwrap();
+        let id = request.id.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let claims = engine::actor::Claims::default();
+        let result = execute(
+            request,
+            tokio::time::Instant::now(),
+            scheduler.clone(),
+            Arc::new(CountingDownload {
+                calls: calls.clone(),
+            }),
+            Arc::new(Executor),
+            Arc::new(middleware::Registry::new()),
+            &claims,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::Download(downloader::Error::UnsupportedMode(
+                _
+            )))
+        ));
+        assert!(claims.stopped());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(scheduler.processing_len(), 0);
+        assert_eq!(scheduler.queued_len(), 1);
+        assert_eq!(scheduler.failed_len(), 0);
+        assert!(scheduler.trace_stats("trace-1").is_empty());
+        assert!(scheduler.errors().is_empty());
+        let returned = scheduler.next_requests(1).await.unwrap().pop().unwrap();
+        assert_eq!(returned.id, id);
+        assert_eq!(returned.requeue_count, 0);
+        assert!(returned.failed_workers.is_empty());
     }
 
     #[tokio::test]
@@ -434,6 +515,7 @@ mod tests {
             Arc::new(PanickingDownload),
             Arc::new(Executor),
             Arc::new(middleware::Registry::new()),
+            &engine::actor::Claims::default(),
         )
         .await
         .unwrap();
@@ -476,6 +558,7 @@ mod tests {
             }),
             Arc::new(Executor),
             Arc::new(middleware::Registry::new()),
+            &engine::actor::Claims::default(),
         )
         .with_subscriber(Events::new(Arc::clone(&events)))
         .await;
@@ -552,6 +635,7 @@ mod tests {
             }),
             Arc::new(Executor),
             Arc::new(middleware::Registry::new()),
+            &engine::actor::Claims::default(),
         )
         .await
         .unwrap();

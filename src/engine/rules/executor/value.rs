@@ -89,6 +89,10 @@ pub(super) fn each(value: &Value) -> &[Value] {
     }
 }
 
+pub(super) fn blank(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
+}
+
 pub(super) fn is_empty(value: &Value) -> bool {
     match value {
         Value::Null => true,

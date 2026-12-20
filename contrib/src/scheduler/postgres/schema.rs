@@ -125,7 +125,7 @@ const COLUMNS: &[(&str, &str, &str, bool)] = &[
     ("workers", "version", "character varying", false),
     ("workers", "modes", "jsonb", false),
     ("workers", "concurrency", "integer", false),
-    ("workers", "claim_limit", "integer", false),
+    ("workers", "limit", "integer", false),
     ("workers", "heartbeat_timeout", "bigint", false),
     ("workers", "last_heartbeat", "bigint", false),
     ("workers", "token", "character varying", false),

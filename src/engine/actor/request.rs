@@ -24,6 +24,7 @@ pub(super) fn spawn<S, D, E, O>(
     O: crate::item::Store + 'static,
 {
     let scheduler = engine.scheduler.clone();
+    let claims = engine.claims.clone();
     let downloader = engine.downloader.clone();
     let executor = engine.executor.clone();
     let registry = engine.registry.clone();
@@ -44,6 +45,7 @@ pub(super) fn spawn<S, D, E, O>(
             downloader,
             executor,
             registry,
+            &claims,
         ))
         .await;
         crate::trace::record_result(&result, crate::trace::error_class);

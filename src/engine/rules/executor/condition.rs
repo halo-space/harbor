@@ -1,3 +1,7 @@
+use std::cmp::Ordering;
+
+use serde_json::Value;
+
 use crate::graph::edge::{Condition, ConditionOp, Predicate};
 
 use super::value::{self, Context};
@@ -56,18 +60,39 @@ fn predicate_matches(predicate: &Predicate, context: &Context<'_>) -> Result<boo
         ConditionOp::Eq => Ok(left == right),
         ConditionOp::Ne => Ok(left != right),
         ConditionOp::Gt | ConditionOp::Gte | ConditionOp::Lt | ConditionOp::Lte => {
-            let (Some(left), Some(right)) = (left.as_f64(), right.as_f64()) else {
+            let Some(order) = numeric_order(&left, &right) else {
                 return Ok(false);
             };
             Ok(match predicate.op {
-                ConditionOp::Gt => left > right,
-                ConditionOp::Gte => left >= right,
-                ConditionOp::Lt => left < right,
-                ConditionOp::Lte => left <= right,
+                ConditionOp::Gt => order.is_gt(),
+                ConditionOp::Gte => order.is_ge(),
+                ConditionOp::Lt => order.is_lt(),
+                ConditionOp::Lte => order.is_le(),
                 _ => unreachable!(),
             })
         }
         ConditionOp::Present | ConditionOp::Absent => unreachable!(),
+    }
+}
+
+fn numeric_order(left: &Value, right: &Value) -> Option<Ordering> {
+    let (Value::Number(left), Value::Number(right)) = (left, right) else {
+        return None;
+    };
+    // i128 covers both signed and unsigned JSON integers without rounding large IDs.
+    match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        (Some(a), None) => integer_float_order(a, right.as_f64()?),
+        (None, Some(b)) => integer_float_order(b, left.as_f64()?).map(Ordering::reverse),
+        (None, None) => left.as_f64()?.partial_cmp(&right.as_f64()?),
+    }
+}
+
+fn integer_float_order(integer: i128, float: f64) -> Option<Ordering> {
+    // A float cast truncates towards zero. Its fraction breaks ties in either direction.
+    match integer.cmp(&(float as i128)) {
+        Ordering::Equal => 0.0_f64.partial_cmp(&float.fract()),
+        order => Some(order),
     }
 }
 
@@ -130,6 +155,49 @@ mod tests {
                 )
                 .unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn comparisons_preserve_integer_precision_and_numeric_order() {
+        let request = crate::net::Request::new("https://example.com").unwrap();
+        let response =
+            crate::net::Response::new(request.clone(), crate::net::StatusCode(200), String::new());
+        let binds = IndexMap::new();
+        for (low, high) in [
+            (
+                json!(9_007_199_254_740_992_u64),
+                json!(9_007_199_254_740_993_u64),
+            ),
+            (json!(i64::MIN), json!(i64::MIN + 1)),
+            (json!(u64::MAX - 1), json!(u64::MAX)),
+            (json!(i64::MAX), json!(i64::MAX as u64 + 1)),
+            (json!(-1), json!(u64::MAX)),
+            (json!(-1.5), json!(-1)),
+            (
+                json!(9_007_199_254_740_992.0_f64),
+                json!(9_007_199_254_740_993_u64),
+            ),
+            (json!(u64::MAX), json!(18_446_744_073_709_551_616.0_f64)),
+            (json!(1), json!(1.25)),
+            (json!(1.25), json!(1.5)),
+        ] {
+            for (op, expected) in [("gt", true), ("gte", true), ("lt", false), ("lte", false)] {
+                let fields = IndexMap::from([("latest".to_string(), high.clone())]);
+                let condition: Condition = serde_json::from_value(json!({
+                    "from": "$fields.latest", "op": op, "value": low
+                }))
+                .unwrap();
+                assert_eq!(
+                    matches(
+                        Some(&condition),
+                        &context(&request, &response, &fields, &binds)
+                    )
+                    .unwrap(),
+                    expected,
+                    "{high} {op} {low}"
+                );
+            }
         }
     }
 

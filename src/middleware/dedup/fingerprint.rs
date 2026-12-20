@@ -105,7 +105,7 @@ fn value(
 ) -> Result<serde_json::Value, crate::middleware::Error> {
     if path == "$request.url" {
         let value = if config.normalize().enabled() {
-            normalize_url(&request.url, config)?
+            normalize_url(request, config)?
         } else {
             request.url.clone()
         };
@@ -121,10 +121,16 @@ fn value(
         .ok_or_else(|| invalid(format!("fingerprint path has no value: {path}")))
 }
 
-fn normalize_url(value: &str, config: &Config) -> Result<String, crate::middleware::Error> {
-    let mut url = url::Url::parse(value)
+fn normalize_url(
+    request: &crate::net::Request,
+    config: &Config,
+) -> Result<String, crate::middleware::Error> {
+    let mut url = url::Url::parse(&request.url)
         .map_err(|error| invalid(format!("URL cannot be normalized: {error}")))?;
-    url.set_fragment(None);
+    // A browser may use the fragment for client-side routing.
+    if request.mode == crate::net::Mode::Http {
+        url.set_fragment(None);
+    }
     let mut query = url
         .query_pairs()
         .into_owned()
@@ -199,6 +205,20 @@ mod tests {
     }
 
     #[test]
+    fn browser_query_normalization_does_not_rewrite_the_fragment() {
+        let rule = config_with(serde_json::json!({
+            "key": ["$request.url"],
+            "normalize": {"drop_query": ["utm_source"]}
+        }));
+        let mut page = request().with_mode(crate::net::Mode::Browser);
+        page.url = "https://example.com/?b=2&utm_source=x&a=1#/list?b=2&utm_source=x&a=1".into();
+        assert_eq!(
+            normalize_url(&page, &rule).unwrap(),
+            "https://example.com/?a=1&b=2#/list?b=2&utm_source=x&a=1"
+        );
+    }
+
+    #[test]
     fn normalization_drops_configured_query_keys_and_preserves_duplicate_order() {
         let mut noisy = request();
         noisy.url =
@@ -233,7 +253,7 @@ mod tests {
 
     #[test]
     fn equal_values_do_not_hide_different_paths_or_path_order() {
-        let request = request().with_vals("a", "same").with_vals("b", "same");
+        let request = request().with_val("a", "same").with_val("b", "same");
         let fingerprint = |paths: &[&str]| config(paths).fingerprint(&request).unwrap().unwrap();
         assert_ne!(fingerprint(&["$vals.a"]), fingerprint(&["$vals.b"]));
         assert_ne!(

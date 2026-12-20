@@ -30,10 +30,10 @@ where
         .edges
         .iter()
         .filter(|edge| edge.from == node_key);
-    let url_fields =
-        field::url_fields(node, edges.clone().filter_map(|edge| edge.request.as_ref()));
+    let (url_fields, url_templates) =
+        field::url_sources(node, edges.clone().filter_map(|edge| edge.request.as_ref()));
     let fields = field::parse(&node.fields, response, &url_fields).await?;
-    let bind = bind::evaluate(node, request, response, &fields)?;
+    let bind = bind::evaluate(node, request, response, &fields, &url_templates)?;
     let context = value::Context {
         request,
         response,
@@ -188,7 +188,7 @@ graph:
         )
         .unwrap();
         let node = &config.graph.nodes["list"];
-        let sources = field::url_fields(
+        let (sources, templates) = field::url_sources(
             node,
             config.graph.edges.iter().filter_map(|e| e.request.as_ref()),
         );
@@ -199,7 +199,7 @@ graph:
             let page =
                 response(&serde_json::json!({"rows": rows, "next_url": "/next"}).to_string());
             let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-            let binds = bind::evaluate(node, &page.request, &page, &fields).unwrap();
+            let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
             let context = Context {
                 request: &page.request,
                 response: &page,
@@ -227,6 +227,137 @@ graph:
             assert_eq!(next.len(), 1);
             assert!(!next[0].vals.contains_key("idx"));
         }
+    }
+
+    #[tokio::test]
+    async fn url_templates_skip_only_incomplete_rows_without_shifting_vals() {
+        let config = config::Config::from_yaml(
+            r#"
+spider:
+  name: funds
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        codes: {extractors: [{kind: json, expr: "$.rows[*].code"}]}
+        titles: {extractors: [{kind: json, expr: "$.rows[*].title"}]}
+      binds:
+        detail:
+          kind: template
+          template: "/detail/{code}.html"
+          vars: {code: {from: $fields.codes}}
+        urls:
+          kind: pipeline
+          from: $binds.detail
+          transforms: [{kind: url_join}]
+        label:
+          kind: template
+          template: "{title} ({code})"
+          vars: {code: {from: $fields.codes}, title: {from: $fields.titles}}
+    detail: {}
+  edges:
+    - from: list
+      kind: request
+      request:
+        node: detail
+        url: {from: $binds.urls}
+        vals: {title: {from: $fields.titles}}
+        headers: {X-Row: "{idx}"}
+"#,
+        )
+        .unwrap();
+        let node = &config.graph.nodes["list"];
+        let edge = &config.graph.edges[0];
+        let (sources, templates) = field::url_sources(node, edge.request.iter());
+        let page = response(
+            r#"{"rows":[
+            {"code":"001","title":"A"},
+            {"code":"","title":"B"},
+            {"code":"003","title":"C"}
+        ]}"#,
+        );
+        let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
+        let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
+        assert_eq!(binds["label"][1], "B ()");
+        let context = Context {
+            request: &page.request,
+            response: &page,
+            fields: &fields,
+            binds: &binds,
+            item: None,
+        };
+        let requests = build::requests(&config, edge, &context).unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, (idx, title)) in requests.iter().zip([(1, "A"), (3, "C")]) {
+            assert_eq!(
+                request.url,
+                format!("https://example.com/detail/{idx:03}.html")
+            );
+            assert_eq!(request.vals["idx"], idx);
+            assert_eq!(request.vals["title"], title);
+            assert_eq!(
+                request.headers.get("X-Row").unwrap().to_str().unwrap(),
+                idx.to_string()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_short_template_names_are_not_shadowed_by_fields_or_binds() {
+        let config = config::Config::from_yaml(
+            r#"
+spider:
+  name: values
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        links: {extractors: [{kind: json, expr: "$.rows[*].url"}]}
+        idx: {extractors: [{kind: json, expr: "$.rows[*].field_idx"}]}
+        topic: {extractors: [{kind: json, expr: "$.rows[*].field_topic"}]}
+      binds:
+        urls: {kind: pipeline, from: $fields.links}
+        idx: {kind: pipeline, from: $fields.idx}
+        topic: {kind: pipeline, from: $fields.topic}
+    detail: {}
+  edges:
+    - from: list
+      kind: request
+      request:
+        node: detail
+        url: {from: $binds.urls}
+        headers:
+          X-Values: "{idx}|{topic}|{fields.idx}|{binds.idx}|{fields.topic}|{binds.topic}"
+"#,
+        )
+        .unwrap();
+        let node = &config.graph.nodes["list"];
+        let edge = &config.graph.edges[0];
+        let (sources, templates) = field::url_sources(node, edge.request.iter());
+        let mut page = response(
+            r#"{"rows":[
+                {"url":"/one","field_idx":"field-one","field_topic":"field-topic"}
+            ]}"#,
+        );
+        page.vals
+            .insert("topic".to_string(), Value::from("request-topic"));
+        let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
+        let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
+        let context = Context {
+            request: &page.request,
+            response: &page,
+            fields: &fields,
+            binds: &binds,
+            item: None,
+        };
+        let requests = build::requests(&config, edge, &context).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("X-Values").unwrap(),
+            "1|request-topic|field-one|field-one|field-topic|field-topic"
+        );
     }
 
     #[tokio::test]
@@ -268,7 +399,7 @@ graph:
         )
         .unwrap();
         let node = &config.graph.nodes["list"];
-        let sources = field::url_fields(
+        let (sources, templates) = field::url_sources(
             node,
             config.graph.edges.iter().filter_map(|e| e.request.as_ref()),
         );
@@ -281,7 +412,7 @@ graph:
                 "<span>example.com</span>{html}<a class='next' href='/next'>Next</a>"
             ));
             let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-            let binds = bind::evaluate(node, &page.request, &page, &fields).unwrap();
+            let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
             let context = Context {
                 request: &page.request,
                 response: &page,
@@ -339,7 +470,7 @@ graph:
         ]}"#,
         );
         let node = &config.graph.nodes["list"];
-        let sources = field::url_fields(
+        let (sources, _) = field::url_sources(
             node,
             config.graph.edges.iter().filter_map(|e| e.request.as_ref()),
         );
@@ -401,7 +532,7 @@ graph:
             {"code":"000004","url":"/000004.html"}
         ]}"#,
         );
-        let sources = field::url_fields(node, edge.request.iter());
+        let (sources, _) = field::url_sources(node, edge.request.iter());
         let fields = field::parse(&node.fields, &response, &sources)
             .await
             .unwrap();
@@ -921,7 +1052,7 @@ graph:
     fn template_renders_declared_field_and_current_response_values() {
         let request = net::Request::new("https://example.com/books")
             .unwrap()
-            .with_vals("edition", 1);
+            .with_val("edition", 1);
         let mut response = net::Response::new(request.clone(), net::StatusCode(200), "");
         response.vals.insert("edition".to_string(), Value::from(2));
         let fields = IndexMap::from([("slug".to_string(), Value::String("rust-book".to_string()))]);
@@ -939,7 +1070,7 @@ graph:
         }))
         .unwrap();
 
-        let rendered = bind::render("{slug}-v{edition}", &vars, &context).unwrap();
+        let rendered = bind::render("{slug}-v{edition}", &vars, &context, false).unwrap();
 
         assert_eq!(rendered, Value::String("rust-book-v2".to_string()));
     }
@@ -963,8 +1094,13 @@ graph:
         }))
         .unwrap();
 
-        let rendered =
-            bind::render("https://example.com/detail/{code}.html", &vars, &context).unwrap();
+        let rendered = bind::render(
+            "https://example.com/detail/{code}.html",
+            &vars,
+            &context,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(
             rendered,
@@ -973,6 +1109,49 @@ graph:
                 "https://example.com/detail/003000.html"
             ])
         );
+    }
+
+    #[test]
+    fn url_templates_check_every_referenced_variable_but_keep_zero_and_false() {
+        use serde_json::json;
+
+        let page = response("");
+        let fields = IndexMap::new();
+        let binds = IndexMap::new();
+        let context = Context {
+            request: &page.request,
+            response: &page,
+            fields: &fields,
+            binds: &binds,
+            item: None,
+        };
+        let render = |code: Value, market: Value| {
+            let vars = serde_json::from_value(json!({
+                "code": {"value": code},
+                "market": {"value": market},
+                "unused": {"value": ""}
+            }))
+            .unwrap();
+            bind::render("/{market}/{code}", &vars, &context, true)
+        };
+        let urls = render(
+            json!(["001", null, "  ", 0, false]),
+            json!(["", "x", "x", "x", "x"]),
+        )
+        .unwrap();
+        assert_eq!(
+            build::extract_urls(&urls).unwrap(),
+            [(3, "/x/0"), (4, "/x/false")]
+        );
+        for urls in [
+            render(json!(""), json!("x")).unwrap(),
+            render(json!(["001", "002"]), json!(" \t")).unwrap(),
+            render(json!(["", null, "   "]), json!("x")).unwrap(),
+        ] {
+            assert!(build::extract_urls(&urls).unwrap().is_empty());
+        }
+        assert!(render(json!(["001"]), json!(["x", "y"])).is_err());
+        assert!(render(json!([{"code": 1}]), json!("x")).is_err());
     }
 
     #[test]
@@ -994,7 +1173,7 @@ graph:
         }))
         .unwrap();
 
-        let rendered = bind::render("{first}-{second}", &vars, &context).unwrap();
+        let rendered = bind::render("{first}-{second}", &vars, &context, false).unwrap();
 
         assert_eq!(rendered, Value::String("{second}-value".to_string()));
     }

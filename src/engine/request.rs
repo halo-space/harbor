@@ -77,6 +77,9 @@ where
         .await
         {
             Ok(response) => break response,
+            Err(error @ downloader::Error::UnsupportedMode(_)) => {
+                return Err(crate::Error::Download(error));
+            }
             Err(downloader::Error::DisallowedRedirect(_)) => {
                 stats.filter(claimed.node_key(), 1);
                 return Ok(());
@@ -427,13 +430,13 @@ mod tests {
                 &self,
                 request: net::Request,
             ) -> Result<net::Response, downloader::Error> {
-                let request = request.with_vals("topic", "untrusted");
+                let request = request.with_val("topic", "untrusted");
                 Ok(net::Response::new(request, net::StatusCode(200), "ok"))
             }
         }
 
         let request = claimed("https://example.com")
-            .with_vals("topic", "original")
+            .with_val("topic", "original")
             .with_retry(0, []);
         let executor = Arc::new(Executor {
             parses: AtomicUsize::new(0),

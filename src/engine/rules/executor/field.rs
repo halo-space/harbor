@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -10,12 +12,13 @@ pub(super) enum UrlField {
     Variable,
 }
 
-// Walk the already validated bindings in reverse dependency order. Variables
-// expand URL templates but do not use blank-link filtering themselves.
-pub(super) fn url_fields<'a>(
+// Follow URL dependencies through pipelines. A template's inputs are still
+// ordinary field values; only the template producing the URL skips blank rows.
+pub(super) fn url_sources<'a>(
     node: &'a graph::node::Config,
     requests: impl Iterator<Item = &'a graph::request::Spec>,
-) -> IndexMap<&'a str, UrlField> {
+) -> (IndexMap<&'a str, UrlField>, HashSet<&'a str>) {
+    let mut templates = HashSet::new();
     let mut sources: IndexMap<_, _> = requests
         .filter_map(|spec| spec.url.from.as_deref())
         .map(|path| (path, UrlField::Direct))
@@ -36,16 +39,20 @@ pub(super) fn url_fields<'a>(
                 }
             }
             graph::rules::Bind::Template { vars, .. } => {
+                if source == UrlField::Direct {
+                    templates.insert(name.as_str());
+                }
                 for path in vars.values().filter_map(|v| v.from.as_deref()) {
                     sources.entry(path).or_insert(UrlField::Variable);
                 }
             }
         }
     }
-    sources
+    let fields = sources
         .into_iter()
         .filter_map(|(path, source)| path.strip_prefix("$fields.").map(|field| (field, source)))
-        .collect()
+        .collect();
+    (fields, templates)
 }
 
 /// 按字段声明依次尝试 extractor，并生成当前 node 的字段值。
@@ -198,8 +205,7 @@ fn empty_urls(value: &Value) -> bool {
         Value::Array(rows) => rows.as_slice(),
         scalar => std::slice::from_ref(scalar),
     };
-    rows.iter()
-        .all(|row| row.is_null() || row.as_str().is_some_and(|url| url.trim().is_empty()))
+    rows.iter().all(value::blank)
 }
 
 fn css_value(node: scrape_core::Tag<'_>, output: graph::rules::CssOutput<'_>) -> Option<Value> {

@@ -275,6 +275,11 @@ impl<C: CookieStore> downloader::Download for Browser<C> {
     }
 
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
+        if request.mode != net::Mode::Browser {
+            return Err(downloader::Error::UnsupportedMode(
+                "Browser cannot handle an HTTP request; use Http or the mixed Downloader".into(),
+            ));
+        }
         let timeout = Duration::from_millis(request.timeout.unwrap_or(net::TIMEOUT_MILLIS));
         let deadline = tokio::time::Instant::now() + timeout;
         net::Mode::Browser
