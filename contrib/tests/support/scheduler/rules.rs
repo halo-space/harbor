@@ -135,6 +135,10 @@ where
         self.0.lease()
     }
 
+    fn limit(&self) -> usize {
+        self.0.limit()
+    }
+
     async fn open(&self, concurrency: usize) -> Result<(), scheduler::Error> {
         self.0.open(concurrency).await
     }

@@ -15,14 +15,7 @@ where
     let ids = context
         .map(|context| context.assign_ids(&mut requests))
         .transpose()?;
-    let mut dedup = middleware::dedup::Batch::default();
-    let requests = crate::trace::operation(
-        "middleware.before_scheduler",
-        None,
-        crate::engine::admission::apply(requests, context, registry.as_ref(), &mut dedup),
-        crate::trace::error_class,
-    )
-    .await?;
+    let (requests, dedup) = crate::engine::admission::prepare(requests, context, &registry).await?;
     if requests.is_empty() {
         if let Some(ids) = ids {
             ids.commit();

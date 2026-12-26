@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 
 use kameo::actor::ActorRef;
@@ -15,6 +16,7 @@ const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 #[derive(Default)]
 pub(in crate::engine) struct Claims {
     stopped: tokio::sync::watch::Sender<bool>,
+    rejected: AtomicBool,
     current: tokio::sync::Mutex<()>,
 }
 
@@ -29,6 +31,16 @@ impl Claims {
 
     pub(in crate::engine) fn stop(&self) {
         self.stopped.send_replace(true);
+    }
+
+    // Only an incompatible Worker must return unstarted requests from an active claim.
+    pub(in crate::engine) fn reject(&self) {
+        self.rejected.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    pub(in crate::engine) fn rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
     }
 
     pub(in crate::engine) async fn drain(&self) {
@@ -285,6 +297,19 @@ mod tests {
         async fn failure(&self, _payload: &payload::Payload) -> Result<(), scheduler::Error> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_claim_retries_without_rejecting_claimed_work() {
+        let scheduler = TestScheduler::new(vec![]);
+        let claims = Claims::default();
+        let mut pending = std::pin::pin!(claim(&scheduler, 1, &claims));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(scheduler.attempts().len(), 1);
+        claims.stop();
+        assert!(pending.await.unwrap().0.is_empty());
+        assert_eq!(scheduler.attempts().len(), 1);
+        assert!(!claims.rejected());
     }
 
     #[tokio::test]

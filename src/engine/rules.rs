@@ -54,15 +54,6 @@ impl<S, D, P, O> Rules<S, D, P, O> {
         self
     }
 
-    /// A dynamic source and a static Rules configuration cannot be used together.
-    pub fn with_load<L>(mut self, load: L) -> Self
-    where
-        L: crate::load::Load + 'static,
-    {
-        self.engine = self.engine.with_load(load);
-        self
-    }
-
     /// Sets the fallback Item Store topic when the DSL does not define one.
     pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
         self.engine = self.engine.with_topic(topic);
@@ -115,7 +106,7 @@ where
         }
         let has_ai = engine.has_ai();
         let schemas = engine.schemas.clone();
-        engine.assemble(|spider| {
+        engine.assemble(|spider, registry| {
             let validation_error = conflict
                 .map(str::to_owned)
                 .or_else(|| validate_ai(&config, has_ai))
@@ -123,6 +114,7 @@ where
             Init {
                 trace_id: config.next_trace_id(),
                 config: Arc::new(config),
+                registry: Arc::clone(registry),
                 schemas,
                 validation_error,
             }
@@ -174,14 +166,9 @@ pub(super) fn validate_loaded_message<'a, P>(
 where
     P: harbor::Spider,
 {
-    message
-        .validate()
-        .map_err(|error| crate::Error::message(error.to_string()))?;
     let config = message
-        .snapshot
-        .dsl
-        .as_ref()
-        .ok_or_else(|| crate::Error::message("loaded task configuration must contain DSL"))?;
+        .config()
+        .map_err(|error| crate::Error::message(error.to_string()))?;
     if let Some(error) = validate_ai(config, has_ai) {
         return Err(crate::Error::message(error));
     }
@@ -197,6 +184,7 @@ where
 #[doc(hidden)]
 pub struct Init {
     config: Arc<config::Config>,
+    registry: Arc<middleware::Registry>,
     trace_id: String,
     schemas: Arc<crate::item::schema::Store>,
     validation_error: Option<String>,
@@ -231,10 +219,12 @@ where
                 Default::default(),
             )
             .map_err(crate::Error::Config)?;
+        let (requests, dedup) = super::admission::prepare(requests, None, &self.registry).await?;
         scheduler
             .init(self.trace_id.clone(), snapshot, requests)
             .await
             .map_err(crate::Error::Scheduler)?;
+        dedup.commit().await;
         Ok(super::init::Output::Consume)
     }
 }
@@ -351,26 +341,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conflicting_sources_fail_before_consuming_either_source() {
+    async fn rules_after_load_fail_before_consuming_either_source() {
         use crate::engine::load::tests::message;
 
-        for rules_first in [false, true] {
-            let engine = crate::engine::Engine::new().with_spider(|tx| ValidationSpider { tx });
-            let config = message("static").snapshot.dsl.unwrap();
-            let mut runtime = if rules_first {
-                engine.with_rules(config).with_load(Unread)
-            } else {
-                engine.with_load(Unread).with_rules(config)
-            }
+        let mut runtime = crate::engine::Engine::new()
+            .with_spider(|tx| ValidationSpider { tx })
+            .with_load(Unread)
+            .with_rules(message("static").snapshot.dsl.unwrap())
             .build();
-            let error = runtime.idle().await.unwrap_err();
-            assert!(
-                error.to_string().contains("with_rules and with_load"),
-                "{error}"
-            );
-            assert_eq!(runtime.scheduler().trace_len(), 0);
-            assert_eq!(runtime.scheduler().queued_len(), 0);
-        }
+        let error = runtime.idle().await.unwrap_err();
+        assert!(
+            error.to_string().contains("with_rules and with_load"),
+            "{error}"
+        );
+        assert_eq!(runtime.scheduler().trace_len(), 0);
+        assert_eq!(runtime.scheduler().queued_len(), 0);
     }
 
     #[cfg(feature = "ai")]

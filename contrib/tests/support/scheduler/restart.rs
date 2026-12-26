@@ -114,8 +114,10 @@ pub(super) async fn failed_worker_stays_excluded<S: Scheduler + Init>(worker: im
 }
 
 pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: S) {
+    assert_eq!(first.limit(), 2);
+    assert_eq!(replacement.limit(), 5);
     first.open(2).await.unwrap();
-    assert_eq!(first.limit(16), 2);
+    assert_eq!(first.limit(), 2);
     other.open(2).await.unwrap();
     let request =
         payload::request("restart", "https://example.com/restart").with_mode(net::Mode::Browser);
@@ -146,7 +148,7 @@ pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: 
 
     // Processing by a different worker does not block reuse of the old ID.
     replacement.open(2).await.unwrap();
-    assert_eq!(replacement.limit(16), 2);
+    assert_eq!(replacement.limit(), 2);
     assert!(
         replacement
             .success(&payload::success(&claimed))
@@ -158,7 +160,7 @@ pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: 
     replacement.close().await.unwrap();
     // A subsequent registration must observe the same persisted limit, not the local 5.
     replacement.open(2).await.unwrap();
-    assert_eq!(replacement.limit(16), 2);
+    assert_eq!(replacement.limit(), 2);
     replacement.close().await.unwrap();
     other.close().await.unwrap();
 }

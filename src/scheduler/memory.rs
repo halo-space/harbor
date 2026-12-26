@@ -18,6 +18,7 @@ const LOCAL_WORKER: &str = "local";
 #[derive(Clone, Debug)]
 pub struct Memory {
     lease: scheduler::Lease,
+    limit: usize,
     modes: Vec<net::Mode>,
     state: Arc<Mutex<State>>,
 }
@@ -26,6 +27,7 @@ impl Memory {
     pub fn new() -> Self {
         Self {
             lease: scheduler::Lease::default(),
+            limit: scheduler::LIMIT,
             modes: vec![net::Mode::Http],
             state: Arc::default(),
         }
@@ -34,6 +36,17 @@ impl Memory {
     pub fn with_lease(mut self, lease: scheduler::Lease) -> Self {
         self.lease = lease;
         self
+    }
+
+    /// Sets the maximum number of Requests returned by one claim.
+    pub fn with_limit(mut self, limit: usize) -> Result<Self, scheduler::Error> {
+        if limit == 0 {
+            return Err(scheduler::Error::Message(
+                "scheduler limit must be positive".to_string(),
+            ));
+        }
+        self.limit = limit;
+        Ok(self)
     }
 
     pub fn with_modes(mut self, modes: impl IntoIterator<Item = net::Mode>) -> Self {
@@ -131,6 +144,10 @@ impl scheduler::Scheduler for Memory {
         Some(self.lease)
     }
 
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
     async fn open(&self, _concurrency: usize) -> Result<(), scheduler::Error> {
         validate_worker(LOCAL_WORKER, &self.modes)?;
         Ok(())
@@ -194,6 +211,7 @@ impl scheduler::Scheduler for Memory {
     }
 
     async fn next_requests(&self, limit: usize) -> Result<Vec<net::Request>, scheduler::Error> {
+        let limit = limit.min(self.limit);
         let mut state = self.state();
         Ok(claim::next(&mut state, limit, LOCAL_WORKER, &self.modes))
     }

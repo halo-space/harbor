@@ -31,7 +31,7 @@ where
 {
     let mut payload = payload::Payload::for_request(&request, request.leased_by.clone());
     payload.state = crate::net::State::Processing;
-    if claims.stopped() {
+    if claims.rejected() {
         claims.drain().await;
         return release_unstarted(scheduler.as_ref(), &payload).await;
     }
@@ -39,7 +39,7 @@ where
         engine::lease::expires_at(scheduler.lease(), claim_started, request.id.as_str())
             .map_err(crate::Error::Scheduler)?;
     match acknowledge(scheduler.as_ref(), &payload, expires_at).await {
-        Ok(Ack::Accepted) if claims.stopped() => {
+        Ok(Ack::Accepted) if claims.rejected() => {
             claims.drain().await;
             return release_unstarted(scheduler.as_ref(), &payload).await;
         }
@@ -89,7 +89,7 @@ where
         .await;
 
         if let Err(error @ crate::Error::Download(downloader::Error::UnsupportedMode(_))) = result {
-            claims.stop();
+            claims.reject();
             tracing::error!(
                 worker_id = %request.leased_by, request_id = %request.id,
                 task_id = %request.task_id, trace_id = %request.trace_id, mode = ?request.mode,
@@ -474,6 +474,7 @@ mod tests {
             )))
         ));
         assert!(claims.stopped());
+        assert!(claims.rejected());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(scheduler.processing_len(), 0);
         assert_eq!(scheduler.queued_len(), 1);

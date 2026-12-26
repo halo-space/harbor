@@ -18,7 +18,6 @@ pub(super) use shutdown::Shutdown;
 
 pub(super) struct Config {
     concurrency: usize,
-    limit: usize,
     idle_interval: std::time::Duration,
     tracing: crate::trace::Tracing,
     exit_when_idle: bool,
@@ -27,14 +26,12 @@ pub(super) struct Config {
 impl Config {
     pub(super) fn new(
         concurrency: usize,
-        limit: usize,
         idle_interval: std::time::Duration,
         tracing: crate::trace::Tracing,
         exit_when_idle: bool,
     ) -> Self {
         Self {
             concurrency,
-            limit,
             idle_interval,
             tracing,
             exit_when_idle,
@@ -136,7 +133,6 @@ where
 
     /// Starts eligible work and reports when a requested or error-driven shutdown has drained.
     fn advance(&mut self, actor_ref: &ActorRef<Self>) -> bool {
-        let limit = self.scheduler.limit(self.config.limit).max(1);
         let capacity = self.config.concurrency;
         if self.startup.is_none()
             && self.claim.is_none()
@@ -147,7 +143,12 @@ where
             && self.requests.len() < capacity
         {
             let available = capacity - self.requests.len();
-            claim::spawn(self, actor_ref.clone(), limit.min(available));
+            let limit = self.scheduler.limit();
+            if limit == 0 {
+                self.record_error(crate::Error::message("scheduler limit must be positive"));
+            } else {
+                claim::spawn(self, actor_ref.clone(), limit.min(available));
+            }
         }
 
         if !self.stopping && self.error.is_none() {

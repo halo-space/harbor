@@ -60,38 +60,39 @@ where
     require_snapshot(claimed)?;
     executor.validate(claimed)?;
 
-    let before_download = async {
-        registry
-            .before_download(claimed.clone())
-            .await
-            .map_err(crate::Error::Middleware)
-    };
-    let mut request = match crate::trace::operation(
-        "middleware.before_download",
-        None,
-        before_download,
-        crate::trace::error_class,
-    )
-    .await?
-    {
-        middleware::registry::Output::Continue(request) => request,
-        middleware::registry::Output::Skip { .. } => {
+    let mut download_attempt = 0;
+    let (request, response) = loop {
+        // Each attempt acquires its own rate limit without stacking transport changes.
+        let before_download = async {
+            registry
+                .before_download(claimed.clone())
+                .await
+                .map_err(crate::Error::Middleware)
+        };
+        let mut request = match crate::trace::operation(
+            "middleware.before_download",
+            Some(download_attempt + 1),
+            before_download,
+            crate::trace::error_class,
+        )
+        .await?
+        {
+            middleware::registry::Output::Continue(request) => request,
+            middleware::registry::Output::Skip { .. } => {
+                stats.filter(claimed.node_key(), 1);
+                return Ok(());
+            }
+        };
+        require_snapshot(&request)?;
+
+        let allowed_domains = executor.allowed_domains(&request).await?;
+        request.set_allowed_domains(allowed_domains);
+        if !is_allowed(&request) {
             stats.filter(claimed.node_key(), 1);
             return Ok(());
         }
-    };
-    require_snapshot(&request)?;
 
-    let allowed_domains = executor.allowed_domains(&request).await?;
-    request.set_allowed_domains(allowed_domains);
-    if !is_allowed(&request) {
-        stats.filter(claimed.node_key(), 1);
-        return Ok(());
-    }
-
-    let download_retry = registry.download_retry(&request)?;
-    let mut download_attempt = 0;
-    let response = loop {
+        let download_retry = registry.download_retry(&request)?;
         let error = match download(
             &request,
             downloader.as_ref(),
@@ -100,7 +101,7 @@ where
         )
         .await
         {
-            Ok(middleware::registry::Output::Continue(response)) => break response,
+            Ok(middleware::registry::Output::Continue(response)) => break (request, response),
             Ok(middleware::registry::Output::Skip { .. })
             | Err(crate::Error::Download(downloader::Error::DisallowedRedirect(_))) => {
                 stats.filter(claimed.node_key(), 1);
@@ -419,6 +420,74 @@ mod tests {
         request.trace_id = "trace-1".to_string();
         request.set_snapshot(Arc::new(crate::trace::Snapshot::code("task-1")));
         request
+    }
+
+    #[tokio::test]
+    async fn retries_reacquire_rate_limit_from_the_original_request() {
+        struct Mark(Arc<AtomicUsize>);
+        #[async_trait]
+        impl middleware::Middleware for Mark {
+            async fn before_download(
+                &self,
+                request: net::Request,
+                _: &middleware::Spec,
+            ) -> Result<middleware::Next<net::Request>, middleware::Error> {
+                assert!(!request.vals.contains_key("attempt"));
+                let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(middleware::Next::Continue(
+                    request.with_val("attempt", attempt),
+                ))
+            }
+        }
+
+        struct Busy;
+        impl downloader::Download for Busy {
+            async fn open(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn fetch(
+                &self,
+                request: net::Request,
+            ) -> Result<net::Response, downloader::Error> {
+                let code = if request.vals["attempt"] == 0 {
+                    503
+                } else {
+                    200
+                };
+                Ok(net::Response::new(request, net::StatusCode(code), "body"))
+            }
+        }
+
+        let registry = Arc::new(middleware::Registry::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        registry.register("mark", Mark(attempts.clone()));
+        let request = claimed("https://example.com")
+            .with_middleware(middleware::Spec::new("mark").hook("before_download"))
+            .with_middleware(
+                middleware::Spec::new("rate_limit")
+                    .hook("before_download")
+                    .args(serde_json::json!({"group": "api", "qps": 10})),
+            )
+            .with_retry(1, [0]);
+        let executor = Arc::new(Executor {
+            parses: AtomicUsize::new(0),
+        });
+        let start = std::time::Instant::now();
+        execute(
+            &request,
+            Arc::new(Busy),
+            executor.clone(),
+            registry,
+            Arc::default(),
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= std::time::Duration::from_millis(100));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(executor.parses.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.6" }
+halo = { package = "halo-harbor", version = "=0.4.7" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.6", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.7", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.6" }
+worker = { package = "halo-harbor-worker", version = "=0.5.7" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -54,11 +54,12 @@ serde-saphyr = "3.0.0-rc.1"
 |---|---|---|
 | 浏览器导航、等待、滚动或登录 | 本地使用 `halo`，常驻服务使用 `worker` | `["browser"]` |
 | AI 提取 | 本地使用 `halo`，常驻服务使用 `worker` | `["ai"]`，再用 `.with_ai(openai)` 注入提供方 |
+| Request 执行链路采样 | 本地使用 `halo`，常驻服务使用 `worker` | `["runtime-tracing"]`，再用 `.with_tracing(...)` 设置采样比例 |
 | Redis 队列、存储、去重或限流 | `halo_harbor_contrib` | `["redis"]` |
 | Redis 共享浏览器 Cookie | `halo_harbor_contrib` | `["redis", "browser"]`，Worker 同时启用 `browser` |
 | MySQL 或 PostgreSQL 调度器 | `halo_harbor_contrib` | `["mysql"]` 或 `["postgres"]` |
 
-`worker` 会将 `browser` 和 `ai` 转发给核心库。校验 DSL 的生产端也要启用该任务用到的能力，
+`worker` 会将所选功能转发给核心库。校验 DSL 的生产端也要启用该任务用到的能力，
 包括后续节点。比如东财列表用 HTTP，详情用 Browser，整个配置需要 `browser`。
 未启用时配置校验会报错。启用 `browser` 后，还要在调度器上选择可领取的抓取模式。
 
@@ -96,10 +97,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_worker_id("worker-01")?
         .with_worker_host("worker-host")?
         .with_worker_version("worker-example")?
+        .with_limit(2)? // 新 Worker 每次最多领取 2 条 Request。
         .with_modes([net::Mode::Http])?;
     let load = RedisLoad::new(redis_url, "harbor:task-config")?;
 
-    Engine::new(Config::default())
+    // 允许多次领取，最多同时执行 8 条 Request。
+    Engine::new(Config { concurrency: 8, ..Config::default() })
         .with_scheduler(scheduler)
         .with_load(load)
         .run()
@@ -111,6 +114,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Cron 或任务生产者将校验通过的 `load::Message` 写入 Redis 列表 `harbor:task-config`。Worker
 消费配置后创建 Trace 和初始 Request，再通过注入的 Scheduler 领取 Request。Worker 本身不创建
 任务。每个在线进程使用唯一的 Worker ID，使用 Ctrl-C 或 SIGTERM 停止。
+
+如果起始地址写成 `url: {from: "$vals.entry"}`，提交前将完整地址放入 `message.snapshot.params["entry"]`。
+`Message::validate()` 和 Redis Load 的 `push` 会检查所有起始地址、`vals` 引用及请求头、Cookie 和请求体模板。
+校验失败时配置不会写入 Redis。
 
 在工作区根目录运行，两个终端使用相同的 Redis 地址（默认 `redis://127.0.0.1:6379`）：
 
@@ -130,7 +137,9 @@ cargo run -p examples --features redis --bin submit
 `.with_spider(...)` 注入注册了 `save` 的 Spider，见 [报纸示例](../examples/src/bin/rules.rs)。
 AI 提取器使用 `worker::Engine::new(config).with_ai(openai)` 注入提供方。
 不同解析能力的 Worker 请使用独立的配置队列和 Request 队列，抓取模式只区分 HTTP 和 Browser。
-静态 `.with_rules(rules)` 与动态 `.with_load(load)` 二选一，不能同时配置。
+核心 Engine 的配置来源二选一：传入固定 DSL 用 `.with_rules(rules)`，从队列读取用 `.with_load(load)`。
+选定静态规则后没有 `with_load` 入口。先设置 `with_load` 再调用 `with_rules`，会在启动时、
+读取第一条配置前报错。常驻 Worker 使用 `.with_load(load)` 接收动态配置。
 
 使用内置 Memory 调度器时，通过 `Config::with_modes(...)` 选择抓取模式。使用外部调度器时，
 只在调度器上配置 `.with_modes(...)`。静态 Rules 和动态加载的任务都按 `spider.topic`、
@@ -148,6 +157,29 @@ Memory 只在当前进程内保留队列，重启进程不能恢复。不要用�
 自定义 `Load::load()` 时，队列暂时为空就等待；返回 `Ok(None)` 表示数据源已结束，Worker
 不再读取配置，仍会继续领取 Request。返回 `Ok(Some(message))` 时消息已消费，校验或初始化
 失败不会自动回队列。收到停止信号后，Worker 停止读取新配置，等待已取得的配置完成初始化。
+
+需要查看请求各阶段耗时时，在 `worker` 依赖上启用 `features = ["runtime-tracing"]`，并添加
+`fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }`。
+沿用上例的 `scheduler` 和 `load`，在应用入口替换启动 Worker 的部分：
+
+```rust
+use halo::harbor::trace::Tracing;
+
+// 整个进程只安装一次 Reporter；下面将链路记录输出到标准错误。
+fastrace::set_reporter(fastrace::collector::ConsoleReporter, Default::default());
+let result = Engine::new(Config { concurrency: 8, ..Config::default() })
+    .with_scheduler(scheduler)
+    .with_load(load)
+    .with_tracing(Tracing::sample(0.1)?) // 约 10% 的请求；全量使用 Tracing::all()。
+    .run()
+    .await;
+// 即使 Worker 返回错误，也先刷新已完成的链路。
+fastrace::flush();
+result?;
+```
+
+只启用 feature 不会采样。省略 `with_tracing` 或使用 `Tracing::sample(0.0)?` 即关闭采样。
+采样不改变普通日志、业务 `trace_id`、统计或请求执行结果，无需配置 DSL。
 
 例如，应用已有 Tokio 通道时，可以用它传递任务配置，并用 Memory 调度 Request：
 
@@ -180,8 +212,13 @@ let engine = worker::Engine::new(worker::Config::default())
 只有已离开队列、不在执行、且所有版本的完成时间都早于截止时间的 Request 才会清理。
 返回值是清理的 Request 数，累计完成和失败计数不变。单独调用 `Memory::new()` 会创建另一条独立队列。
 
-持久 Scheduler 首次注册使用调度器的 `.with_limit(...)`（默认 5）。同 ID 重启时
-立即使用存储中的 `limit`，运行中按心跳同步，实际领取还受空闲并发数限制。
+`worker::Config.concurrency` 控制同时执行的 Request 数。Memory、Redis、MySQL 和
+PostgreSQL 都在调度器上用 `.with_limit(n)?` 设置单次领取上限，默认 5，必须大于 0。
+每次最多领取 `min(空闲并发数, scheduler.limit())` 条。例如并发为 8、上限为 2 时，
+可以分四次领满 8 条；已有 7 条在执行时，下一次最多领 1 条。
+
+持久化调度器只在首次注册 Worker ID 时使用配置值。同 ID 重启时立即使用存储中的
+`limit`，运行中通过心跳同步调整。直接调用 `next_requests(n)` 也受调度器上限约束。
 
 Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进程已离线。如果它仍有
 `processing` 请求，新进程注册会被拒绝，即使新进程支持的抓取模式不同。通过同一 `namespace` 中另一个已打开的
@@ -199,6 +236,9 @@ Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进
 500、502、503、504、509、512 至 599（包括 514）时，当前 Worker 最多再试 3 次，依次等待
 1、3、5 秒。有效的 `Retry-After`（秒数或 HTTP 日期）指定更长等待时间时，按它等待。
 POST、PATCH 不自动重发，确认请求可以安全重复后再显式配置。解析和 Item 不继承这组默认值。
+
+每次抓取尝试都从领取时的 Request 重新执行 `before_download`。重试先等待退避，再遵守
+`rate_limit` 的间隔。自定义中间件每次都要设置本次所需的参数，不会继承上次尝试对 Request 的改写。
 
 在起始请求或后续请求的 `middlewares` 中配置 `error_download` 可覆盖默认值。例如只对
 429 和 503 重试，并在第一次失败后等待至少 2 秒：
@@ -311,9 +351,13 @@ docker run -d --name harbor-postgres \
 ### Worker 与本地文件
 
 每个在线 Worker 都必须使用唯一且稳定的 Worker ID，不能让两个在线进程共用同一个 ID。正常停止
-请发送 SIGINT 或 SIGTERM，让 Worker 停止领取新任务、完成已接受的工作并关闭 Scheduler；日常部署
-不要使用 `SIGKILL`。如果 Item 输出或人工处理文件需要跨容器保留，应把配置的 JSONL 目录以及
-`data/items/snapshots` 挂载到持久化存储。
+请发送 SIGINT（Ctrl-C）或 SIGTERM。Worker 停止读取新配置和发起新的领取，已发出的领取仍等到返回。
+已领取的 Request 按原策略执行到成功或重试耗尽，完成 Item 提交及请求结算后再关闭 Scheduler。
+停机本身不会导致 Request 归还或重新入队。若收到信号时仍需退避 60 秒，Worker 会等完再重试。
+部署时请为退避、`Retry-After`、限速和实际处理预留足够的退出时间，避免日常使用 `SIGKILL`。
+
+如果 Item 输出或人工处理文件需要跨容器保留，应把配置的 JSONL 目录以及 `data/items/snapshots`
+挂载到持久化存储。
 
 Browser 模式还需要 Worker 能访问兼容的 Chrome/Chromium 和 WebDriver；纯 HTTP 部署不需要这些
 依赖。Browser Session 是 Worker 本地临时状态，Worker 重启后不会从 Scheduler 恢复浏览器进程或
@@ -590,6 +634,9 @@ spider:
 自定义下载器和中间件可以更新业务字段，但不能新增、删除或改写 `vals.topic`。
 `start` 和 Request edge 不能覆盖这个值。
 
+`spider.start` 和后续 Request 都在入队前执行各自配置的 `before_scheduler`。起始地址需要去重时，
+在对应的 `start` 项上配置 `dedup`；未配置的入口不会自动去重。
+
 `start` 中可以配置完整 Request：
 
 ```yaml
@@ -705,6 +752,7 @@ fields:
 ```yaml
 fields:
   titles:
+    default: []
     extractors:
       - kind: json
         # JSONPath 直接保留原始 JSON 类型。
@@ -728,7 +776,10 @@ fields:
 ```
 
 提取出的 `titles` 为 `["基金A", "", "基金C"]`，`$.data.total` 仍是整页共用的标量。
-整列都为空时，继续尝试下一个 extractor，再执行原有的必填检查或使用默认值。
+JSON 列和 CSS 文本或属性列配置 `default: []` 后，没有匹配到行才返回 `[]`。
+匹配到三行但都缺少标题时，保留 `["", "", ""]`；只匹配到一行且缺少标题时，保留 `[""]`。
+整列为空时先尝试后续提取规则，仍为空且 `required: true` 则报错。
+不同来源的两列实际行数不一致时，生成详情请求仍会报错，不自动补齐。
 
 以[东财行情接口](https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6)为例，`secids` 指定六只证券，
 `pn=1&pz=6` 取第一页的六条记录，`fields=f12,f14` 只请求代码和名称。
@@ -871,8 +922,29 @@ CSS 或正则提取的动态链接如果需要行号，可以在请求模板中�
 列表链接和逐行字段要选中同一组节点。例如用 `a.detail::attr(href)` 提取链接，
 用 `a.detail::attr(data-code)` 提取编号。两行中只有第二行有编号 B 时，
 编号为 `["", "B"]`，第一条请求仍会生成。不要用 `a.detail[data-code]` 提取编号，
-它会先排除缺少属性的行，导致原始位置丢失。空链接只跳过对应行，后续行的 `idx` 不变。
-`when` 在展开链接前对整条 Edge 判断一次。
+它会先排除缺少属性的行，导致原始位置丢失。`when` 在展开链接前对整条 Edge 判断一次。
+
+生成后续 Request 时，空链接和 `mailto:`、`tel:`、`javascript:`、`data:` 等非 HTTP(S) 链接
+只跳过对应行，不改变提取结果或同页 Item。例如 `["/detail/1", "mailto:editor@example.com", "/detail/3"]`
+生成两条请求，`idx` 分别是 1、3，`vals` 也取第 1、3 行。相对链接按页面最终地址解析。
+
+只跟进特定地址时，在 `spider.start[*]` 或 `graph.edges[*].request` 的 `url` 旁配置
+`allow_url_pattern`。例如，列表页只跟进数字编号的详情页和指定的文章页：
+
+```yaml
+request:
+  node: detail
+  url: {from: "$fields.links"}
+  allow_url_pattern:
+    - '^https://example\.com/detail/\d+\.html$'
+    - '^https://example\.com/article/\d+\?view=full#content$'
+```
+
+省略或填 `[]` 表示不限制。正则只作用于当前入口或这一条 Edge，不传给下一跳。
+在去重前逐条匹配补全后的完整 URL，包括查询参数和 fragment。任意一条命中就放行，
+未命中不入队、不重试，原始行号和字段对应关系不变。无效正则在加载配置时报错。
+例如 `/detail/42.html?page=1` 不匹配第一条；如需忽略参数和 fragment，可把末尾的
+`\.html$` 改为 `\.html(?:[?#].*)?$`。YAML 单引号会保留正则中的反斜杠。
 
 ### 8.2 条件 Edge
 
@@ -1254,9 +1326,9 @@ Browser 保留这部分。例如 `/fundranking.html#ddesc` 和 `/fundranking.htm
 按顺序列出参与去重的字段路径。实例 `key`、字段路径或顺序不同，去重记录就不共用。
 例如分别按 `$item.title` 和 `$item.code` 去重，标题 `A` 不会拦截编号 `A`。
 
-对通过 `Tx::request` 提交的请求，`before_scheduler` 查询已有指纹，同一批中只保留首条
-通过全部中间件的相同请求。`Scheduler::push` 成功后才写入指纹；请求被跳过或入队失败时
-不写，后续仍可提交相同 URL。DSL 的初始请求由 `Scheduler::init` 创建，不经过这一步。
+对配置了去重的请求，`before_scheduler` 查询已有指纹，同一批中只保留首条通过全部中间件的相同请求。
+Rules 初始请求在 `Scheduler::init` 成功后写入指纹，`Tx::request` 提交的请求在 `Scheduler::push`
+成功后写入。跳过请求或写入队列失败时不记指纹，后续仍可提交相同 URL。
 
 Item 在 `before_item` 查询指纹，同批只保留首条通过所有中间件的记录。
 `Store::submit` 成功后才写入指纹。校验跳过、提交失败时不记指纹，修正后仍可提交。
@@ -1400,8 +1472,9 @@ let engine = halo::harbor::engine::Engine::new()
 ```
 
 Redis、MySQL 和 PostgreSQL Scheduler 在代码模式下只消费已初始化的 Request，不会自动
-调用 `start_urls`。下面的消费者在队列为空时会等待。使用 Rules 任务时，参照上面的
-Worker 服务示例注入 `Load`，或通过静态 `.with_rules(rules)` 初始化任务。
+调用 `start_urls`。下面的消费者在队列为空时会等待。使用 Rules 任务时，常驻 Worker 通过
+`worker::Engine::new(config).with_load(load)` 读取动态配置；固定 DSL 则用核心
+`halo::harbor::engine::Engine::new().with_rules(rules)` 初始化。
 
 ```rust
 use halo_harbor_contrib::scheduler::redis::Redis;
@@ -1494,7 +1567,7 @@ let postgres = Postgres::new(postgres_url)?
 | --- | --- | --- |
 | `Init::initializes_run()` | `false` | 不带 `Load` 的代码模式需要从本地 Spider 启动时返回 `true`。 |
 | `lease()` | `None`，Engine 不续租 | 使用租约时返回 `Some(Lease)`，指定超时和续租间隔。 |
-| `limit(configured)` | 使用传入的上限 | 后端动态管理 Worker 领取上限时返回当前生效值。 |
+| `limit()` | 每次最多 5 条 | 自定义单次领取上限时返回当前生效的正整数；包装现有调度器时转发给它。 |
 | `recover_worker(worker_id)` | 返回不支持的错误 | 支持离线回收时先确认 Worker 已离线，再回收其持有的请求并返回数量。不能仅凭租约超时回收。 |
 
 - 代码模式下，`Memory` 返回 `true`：Engine 先用空请求列表调用 `init`，再由 Spider 通过 `push` 提交起始请求。
@@ -1597,8 +1670,8 @@ impl Scheduler for Queue {
         self.inner.lease()
     }
 
-    fn limit(&self, configured: usize) -> usize {
-        self.inner.limit(configured)
+    fn limit(&self) -> usize {
+        self.inner.limit()
     }
 
     async fn recover_worker(&self, worker_id: &str) -> Result<usize, Error> {
@@ -1639,7 +1712,7 @@ impl Books {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 同一 Worker 的所有操作使用同一个调度器实例。
     let queue = Queue {
-        inner: Memory::new(),
+        inner: Memory::new().with_limit(2)?,
         claimed: AtomicUsize::new(0),
     };
     worker::Engine::new(worker::Config::default())

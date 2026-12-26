@@ -19,6 +19,14 @@ where
         if let Some(poll) = self.poll.take() {
             poll.abort();
         }
+        if !self.requests.is_empty() || self.claim.is_some() || !self.outputs.is_empty() {
+            tracing::info!(
+                active_requests = self.requests.len(),
+                active_outputs = self.outputs.len(),
+                pending_claim = self.claim.is_some(),
+                "stopped claiming; waiting for accepted work, including retry backoff and settlement"
+            );
+        }
         if self.advance(ctx.actor_ref()) {
             ctx.stop();
         }

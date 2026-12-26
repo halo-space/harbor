@@ -14,6 +14,8 @@ use crate::rules::{RulesSpider, rules};
 pub struct Engine<S = harbor::scheduler::Memory, D = Downloader, P = RulesSpider, O = Jsonl> {
     config: Config,
     engine: engine::Engine<S, D, P, O>,
+    #[cfg(feature = "runtime-tracing")]
+    tracing: harbor::trace::Tracing,
 }
 
 impl Engine<harbor::scheduler::Memory, Downloader, RulesSpider, Jsonl> {
@@ -28,7 +30,12 @@ impl Engine<harbor::scheduler::Memory, Downloader, RulesSpider, Jsonl> {
             .with_downloader(downloader)
             .with_store(Jsonl::with_dir(&config.store_dir))
             .with_spider(rules);
-        Self { config, engine }
+        Self {
+            config,
+            engine,
+            #[cfg(feature = "runtime-tracing")]
+            tracing: harbor::trace::Tracing::default(),
+        }
     }
 }
 
@@ -37,6 +44,8 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         Engine {
             config: self.config,
             engine: self.engine.with_scheduler(scheduler),
+            #[cfg(feature = "runtime-tracing")]
+            tracing: self.tracing,
         }
     }
 
@@ -44,6 +53,8 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         Engine {
             config: self.config,
             engine: self.engine.with_downloader(downloader),
+            #[cfg(feature = "runtime-tracing")]
+            tracing: self.tracing,
         }
     }
 
@@ -51,9 +62,9 @@ impl<S, D, P, O> Engine<S, D, P, O> {
     where
         L: harbor::load::Load + 'static,
     {
-        Engine {
-            config: self.config,
+        Self {
             engine: self.engine.with_load(load),
+            ..self
         }
     }
 
@@ -64,6 +75,8 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         Engine {
             config: self.config,
             engine: self.engine.with_spider(spider),
+            #[cfg(feature = "runtime-tracing")]
+            tracing: self.tracing,
         }
     }
 
@@ -71,7 +84,17 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         Engine {
             config: self.config,
             engine: self.engine.with_store(store),
+            #[cfg(feature = "runtime-tracing")]
+            tracing: self.tracing,
         }
+    }
+
+    /// Selects Request span sampling for this Worker. Sampling is off by default.
+    /// The application installs and flushes the process-wide fastrace reporter.
+    #[cfg(feature = "runtime-tracing")]
+    pub fn with_tracing(mut self, tracing: harbor::trace::Tracing) -> Self {
+        self.tracing = tracing;
+        self
     }
 
     /// Supplies the provider for AI extractors in dynamically loaded rules.
@@ -82,9 +105,9 @@ impl<S, D, P, O> Engine<S, D, P, O> {
     }
 
     pub fn with_topic(self, topic: impl Into<String>) -> Self {
-        Engine {
-            config: self.config,
+        Self {
             engine: self.engine.with_topic(topic),
+            ..self
         }
     }
 
@@ -92,9 +115,9 @@ impl<S, D, P, O> Engine<S, D, P, O> {
     where
         M: middleware::Middleware + 'static,
     {
-        Engine {
-            config: self.config,
+        Self {
             engine: self.engine.with_middleware(name, middleware),
+            ..self
         }
     }
 
@@ -108,16 +131,16 @@ impl<S, D, P, O> Engine<S, D, P, O> {
     where
         A: harbor::item::attachment::AttachmentDownloader + 'static,
     {
-        Engine {
-            config: self.config,
+        Self {
             engine: self.engine.with_attachment_downloader(downloader),
+            ..self
         }
     }
 
     pub fn with_spider_middleware(self, spec: Spec) -> Self {
-        Engine {
-            config: self.config,
+        Self {
             engine: self.engine.with_spider_middleware(spec),
+            ..self
         }
     }
 }
@@ -132,11 +155,17 @@ where
     /// Runs the configured Worker until shutdown, waiting for work when the queue is empty.
     pub async fn run(self) -> Result<(), harbor::Error> {
         // Avoid retaining a partially moved Engine, including space for the Store, across await.
-        let Self { engine, config } = self;
-        let mut runtime = engine
-            .build()
-            .with_concurrency(config.concurrency)
-            .with_limit(config.limit);
+        let Self {
+            engine,
+            config,
+            #[cfg(feature = "runtime-tracing")]
+            tracing,
+        } = self;
+        let mut runtime = engine.build().with_concurrency(config.concurrency);
+        #[cfg(feature = "runtime-tracing")]
+        {
+            runtime = runtime.with_tracing(tracing);
+        }
         Box::pin(runtime.start()).await
     }
 }

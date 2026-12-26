@@ -314,7 +314,7 @@ struct FailingErrorItemMiddleware {
     calls: Arc<AtomicUsize>,
 }
 
-struct RejectSeedAdmission;
+struct RejectStart;
 
 struct UpdatePage;
 
@@ -350,14 +350,14 @@ impl Middleware for UpdatePage {
 }
 
 #[async_trait]
-impl Middleware for RejectSeedAdmission {
+impl Middleware for RejectStart {
     async fn before_scheduler(
         &self,
         _request: net::Request,
         _spec: &Spec,
     ) -> Result<Next<net::Request>, middleware::Error> {
         Err(middleware::Error::Message(
-            "Rules seed admission must not run".to_string(),
+            "start request rejected".to_string(),
         ))
     }
 }
@@ -659,11 +659,37 @@ graph:
 }
 
 #[tokio::test]
-async fn rules_seeds_bypass_admission_but_runtime_requests_use_dedup() {
+async fn rules_rejected_start_aborts_before_trace_creation() {
     let config = halo::harbor::config::Config::from_yaml(
         r#"
 spider:
-  name: rules-seed-publication
+  name: books
+  start:
+    - node: index
+      url: https://example.com/
+      middlewares:
+        - {name: reject, hook: before_scheduler}
+graph: {nodes: {index: {}}}
+"#,
+    )
+    .unwrap();
+    let mut engine = engine::Engine::new()
+        .with_rules(config)
+        .with_middleware("reject", RejectStart)
+        .with_spider(RulesSpider::new())
+        .with_downloader(TestDownload)
+        .build();
+    let error = engine.idle().await.unwrap_err();
+    assert!(error.to_string().contains("start request rejected"));
+    assert_eq!(engine.scheduler().trace_len(), 0);
+}
+
+#[tokio::test]
+async fn rules_start_and_child_requests_only_deduplicate_when_configured() {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: rules-admission
   start:
     - node: index
       url: https://example.com/article
@@ -673,8 +699,6 @@ spider:
           args:
             key: ["$request.url"]
             ttl: -1
-        - name: reject-seed-admission
-          hook: before_scheduler
     - node: index
       url: https://example.com/article
       middlewares:
@@ -683,11 +707,21 @@ spider:
           args:
             key: ["$request.url"]
             ttl: -1
+    - node: index
+      url: https://example.com/article
 graph:
   nodes:
     index: {}
     detail: {}
   edges:
+    - from: index
+      kind: request
+      request:
+        node: detail
+        url: {from: $response.url}
+        allow_url_pattern: ['^https://example\.com/books/']
+        middlewares:
+          - {name: dedup, hook: before_scheduler, args: {key: ["$request.url"], ttl: -1}}
     - from: index
       kind: request
       request:
@@ -704,10 +738,10 @@ graph:
     .unwrap();
     let mut engine = engine::Engine::new()
         .with_rules(config)
-        .with_middleware("reject-seed-admission", RejectSeedAdmission)
         .with_spider(RulesSpider::new())
         .with_downloader(TestDownload)
-        .build();
+        .build()
+        .with_concurrency(1);
 
     engine.idle().await.unwrap();
 
@@ -715,7 +749,12 @@ graph:
     assert_eq!(engine.scheduler().done_len(), 3);
     assert_eq!(engine.scheduler().failed_len(), 0);
     let trace_id = engine.scheduler().trace_ids().pop().unwrap();
-    assert_eq!(engine.scheduler().trace_stats(&trace_id)["detail"].dedup, 1);
+    let stats = engine.scheduler().trace_stats(&trace_id);
+    assert_eq!(stats["index"].done, 2);
+    assert_eq!(stats["detail"].total, 4);
+    assert_eq!(stats["detail"].filter, 2);
+    assert_eq!(stats["detail"].done, 1);
+    assert_eq!(stats["detail"].dedup, 1);
 }
 
 struct RulesDownload;
@@ -744,6 +783,8 @@ impl downloader::Download for RulesDownload {
                <a class="detail" href="">Blank</a>
                <a class="detail">Missing</a>
                <a class="detail" href="  ">Whitespace</a>
+               <a class="detail" href="mailto:editor@example.com">Editor</a>
+               <a class="detail" href="/preview/2">Preview</a>
                <a class="detail" href="/detail/2" data-code=" B "></a>"#
         } else if request.url.ends_with("/detail/1") {
             "<h1> First Book </h1>"
@@ -1002,6 +1043,57 @@ item:
 }
 
 #[tokio::test]
+async fn rules_filtering_every_detail_keeps_the_list_item() {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: list-only
+  start: [{node: list, url: https://example.com/list}]
+graph:
+  nodes:
+    list:
+      fields:
+        links:
+          extractors: [{kind: css, expr: "a.detail::attr(href)"}]
+    detail: {}
+  edges:
+    - from: list
+      kind: request
+      request:
+        node: detail
+        url: {from: $fields.links}
+        allow_url_pattern: ['^https://example\.com/books/']
+    - from: list
+      kind: item
+      vals: {url: {from: $response.url}}
+item:
+  schema:
+    fields:
+      url: {type: string, rules: [required]}
+"#,
+    )
+    .unwrap();
+    let pushed = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = engine::Engine::new()
+        .with_scheduler(RecordingScheduler::new(pushed.clone(), Default::default()))
+        .with_rules(config)
+        .with_spider(RulesSpider::new())
+        .with_downloader(RulesDownload)
+        .build();
+    engine.idle().await.unwrap();
+
+    let scheduler = &engine.scheduler().inner;
+    assert!(pushed.lock().unwrap().is_empty());
+    assert_eq!(scheduler.done_len(), 1);
+    assert_eq!(scheduler.failed_len(), 0);
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert_eq!(stats["detail"].total, 2);
+    assert_eq!(stats["detail"].filter, 2);
+    assert_eq!(stats["detail"].done, 0);
+    assert_eq!(stats["items"].done, 1);
+}
+
+#[tokio::test]
 async fn rules_mode_expands_list_requests_and_submits_items() {
     let config = halo::harbor::config::Config::from_yaml(
         r#"
@@ -1055,11 +1147,17 @@ graph:
       request:
         node: detail
         url: {from: $binds.urls}
+        allow_url_pattern: ['^https://example\.com/detail/\d+$']
         vals:
           label: {from: $fields.titles}
           code: {from: $binds.codes}
           category: {from: $fields.category}
         method: GET
+    - from: list
+      kind: item
+      vals:
+        title: {from: $fields.category}
+        url: {from: $response.url}
     - from: detail
       kind: item
       vals:
@@ -1095,10 +1193,14 @@ item:
 
     assert_eq!(engine.scheduler().inner.done_len(), 3);
     assert_eq!(engine.scheduler().inner.failed_len(), 0);
+    let scheduler = &engine.scheduler().inner;
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert_eq!(stats["items"].done, 3);
+    assert_eq!(stats["detail"].filter, 1);
     let batches = pushed.lock().unwrap();
     assert_eq!(batches.len(), 1);
     let requests = &batches[0].1;
-    let expected = [(1, "/detail/1", "One", ""), (5, "/detail/2", "", "B")];
+    let expected = [(1, "/detail/1", "One", ""), (7, "/detail/2", "", "B")];
     assert_eq!(requests.len(), expected.len());
     for (request, (idx, path, label, code)) in requests.iter().zip(expected) {
         assert_eq!(request.url, format!("https://example.com{path}"));
@@ -2708,6 +2810,10 @@ struct FlakyScheduler {
 }
 
 impl Scheduler for FlakyScheduler {
+    fn limit(&self) -> usize {
+        self.inner.limit()
+    }
+
     fn lease(&self) -> Option<halo::harbor::scheduler::Lease> {
         self.inner.lease()
     }
@@ -4792,7 +4898,7 @@ async fn engine_retries_the_same_failure_payload_after_a_lost_response() {
 #[tokio::test]
 async fn claim_returning_after_a_request_error_still_executes_its_request() {
     let scheduler = FlakyScheduler {
-        inner: halo::harbor::Memory::new(),
+        inner: halo::harbor::Memory::new().with_limit(1).unwrap(),
         fail_next: AtomicBool::new(false),
         fail_after_commit: AtomicBool::new(true),
         transient_after_commit: false,
@@ -4815,8 +4921,7 @@ async fn claim_returning_after_a_request_error_still_executes_its_request() {
         .with_downloader(TestDownload)
         .with_spider(EmptySpider::new())
         .build()
-        .with_concurrency(2)
-        .with_limit(1);
+        .with_concurrency(2);
 
     let error = tokio::time::timeout(std::time::Duration::from_secs(1), engine.idle())
         .await

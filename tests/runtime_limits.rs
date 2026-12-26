@@ -34,7 +34,7 @@ impl ClaimScheduler {
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
             transient: AtomicUsize::new(transient),
-            dynamic_limit: AtomicUsize::new(0),
+            dynamic_limit: AtomicUsize::new(halo::harbor::scheduler::LIMIT),
             opened_concurrency: AtomicUsize::new(0),
             local: true,
         }
@@ -63,9 +63,8 @@ impl Scheduler for ClaimScheduler {
         self.inner.lease()
     }
 
-    fn limit(&self, configured: usize) -> usize {
-        let limit = self.dynamic_limit.load(Ordering::SeqCst);
-        if limit == 0 { configured } else { limit }
+    fn limit(&self) -> usize {
+        self.dynamic_limit.load(Ordering::SeqCst)
     }
 
     async fn open(&self, concurrency: usize) -> Result<(), halo::harbor::scheduler::Error> {
@@ -310,8 +309,28 @@ fn ai_downloader() -> SlowDownload {
 }
 
 #[tokio::test]
+async fn memory_caps_direct_claims_by_both_limits() {
+    use halo::harbor::Memory;
+
+    assert_eq!(Memory::new().limit(), 5);
+    assert!(Memory::new().with_limit(0).is_err());
+    let scheduler = Memory::new().with_limit(2).unwrap();
+    scheduler.open(16).await.unwrap();
+    init_run(&scheduler).await;
+    scheduler
+        .push(payload::Payload::new().requests(requests(6)))
+        .await
+        .unwrap();
+    assert_eq!(scheduler.limit(), 2);
+    assert_eq!(scheduler.next_requests(10).await.unwrap().len(), 2);
+    assert_eq!(scheduler.next_requests(1).await.unwrap().len(), 1);
+    assert_eq!(scheduler.queued_len(), 3);
+    scheduler.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn limit_fills_concurrency_in_multiple_single_claims() {
-    let scheduler = ClaimScheduler::new(0);
+    let scheduler = ClaimScheduler::new(0).with_dynamic_limit(4);
     init_run(&scheduler).await;
     scheduler
         .push(payload::Payload::new().requests(requests(16)))
@@ -327,8 +346,7 @@ async fn limit_fills_concurrency_in_multiple_single_claims() {
         })
         .with_spider(EmptySpider::new())
         .build()
-        .with_concurrency(16)
-        .with_limit(4);
+        .with_concurrency(16);
 
     runtime.idle().await.unwrap();
 
@@ -366,8 +384,7 @@ async fn scheduler_limit_cannot_raise_request_concurrency() {
         })
         .with_spider(EmptySpider::new())
         .build()
-        .with_concurrency(4)
-        .with_limit(4);
+        .with_concurrency(4);
 
     runtime.idle().await.unwrap();
 
@@ -470,8 +487,7 @@ async fn transient_claim_failure_is_retried_without_losing_requests() {
         })
         .with_spider(EmptySpider::new())
         .build()
-        .with_concurrency(1)
-        .with_limit(1);
+        .with_concurrency(1);
 
     runtime.idle().await.unwrap();
 
@@ -617,16 +633,16 @@ async fn zero_runtime_limits_are_rejected_before_startup() {
     );
 
     let mut claim = engine::Engine::new()
+        .with_scheduler(ClaimScheduler::new(0).with_dynamic_limit(0))
         .with_spider(EmptySpider::new())
-        .build()
-        .with_limit(0);
+        .build();
     assert!(
         claim
             .start()
             .await
             .unwrap_err()
             .to_string()
-            .contains("claim limit must be positive")
+            .contains("scheduler limit must be positive")
     );
 
     let mut events = engine::Engine::new()

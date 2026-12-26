@@ -119,6 +119,7 @@ impl MySql {
         Ok(self)
     }
 
+    /// Sets the initial claim limit for a new Worker ID. Existing IDs use the stored limit.
     pub fn with_limit(mut self, limit: usize) -> Result<Self, scheduler::Error> {
         self.require_configurable()?;
         self.worker.set_limit(limit)?;
@@ -199,8 +200,8 @@ impl scheduler::Scheduler for MySql {
         Some(self.lease)
     }
 
-    fn limit(&self, configured: usize) -> usize {
-        self.worker.limit(configured)
+    fn limit(&self) -> usize {
+        self.worker.limit()
     }
 
     async fn open(&self, concurrency: usize) -> Result<(), scheduler::Error> {
@@ -275,7 +276,7 @@ impl scheduler::Scheduler for MySql {
         if !self.worker.can_claim() {
             return Ok(Vec::new());
         }
-        let limit = limit.min(self.worker.limit(limit));
+        let limit = limit.min(self.limit());
         self.claim(limit, self.worker.id()?, self.worker.modes())
             .await
     }

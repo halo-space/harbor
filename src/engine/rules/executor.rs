@@ -43,6 +43,8 @@ where
     };
 
     let mut requests = Vec::new();
+    let mut filtered = Vec::new();
+    let mut invalid = 0;
     let mut handler = None;
     for edge in edges {
         if !condition::matches(edge.when.as_ref(), &context)? {
@@ -50,7 +52,13 @@ where
         }
         match edge.kind {
             crate::graph::edge::Kind::Request => {
-                requests.extend(build::requests(config, edge, &context)?)
+                let (batch, count) = build::requests(config, edge, &context)?;
+                requests.extend(batch);
+                if count > 0
+                    && let Some(spec) = &edge.request
+                {
+                    filtered.push((spec.node.as_str(), count));
+                }
             }
             crate::graph::edge::Kind::Item => {
                 let item = config.item.as_ref().ok_or_else(|| {
@@ -61,9 +69,10 @@ where
                         "rules node {node_key} has more than one item edge"
                     )));
                 }
-                let (items, invalid) =
+                let (items, count) =
                     build::items::<P::Item>(node, item, edge, &context, &schemas).await?;
-                handler = Some((edge.function.as_deref().unwrap_or("item"), items, invalid));
+                invalid = count;
+                handler = Some((edge.function.as_deref().unwrap_or("item"), items));
             }
         }
     }
@@ -71,10 +80,9 @@ where
     if !requests.is_empty() {
         spider.tx().request(requests).await?;
     }
-    let Some((name, items, invalid)) = handler else {
-        return Ok(());
-    };
-    if !items.is_empty() {
+    if let Some((name, items)) = handler
+        && !items.is_empty()
+    {
         let function = spider.item_fn(name).ok_or_else(|| {
             crate::Error::message(format!(
                 "Rules item function is not registered by current Spider: {name}"
@@ -82,13 +90,19 @@ where
         })?;
         function.call_many(spider, items).await?;
     }
-    // These rows never reached before_item. Count them only once after parsing succeeds.
-    if invalid != 0
+    // Rows skipped before middleware count only after the whole parse succeeds.
+    if (invalid != 0 || !filtered.is_empty())
         && let Some(context) = spider.tx().context()
         && let Some(stats) = context.stats()
     {
-        stats.total("items", invalid);
-        stats.validate("items", invalid);
+        for (target, count) in filtered {
+            stats.total(target, count);
+            stats.filter(target, count);
+        }
+        if invalid != 0 {
+            stats.total("items", invalid);
+            stats.validate("items", invalid);
+        }
     }
     Ok(())
 }
@@ -124,6 +138,44 @@ mod tests {
             let error = build::extract_urls(&input).unwrap_err();
             assert!(error.to_string().contains("row 2 must be a string or null"));
         }
+    }
+
+    #[test]
+    fn url_edges_skip_non_web_schemes_without_filtering_relative_paths() {
+        use serde_json::json;
+
+        for links in [
+            json!(" mailto:editor@example.com "),
+            json!([
+                "JaVaScRiPt:void(0)",
+                "tel:123",
+                "data:text/plain,x",
+                "ftp://example.com/a",
+                "app:open"
+            ]),
+        ] {
+            assert!(build::extract_urls(&links).unwrap().is_empty());
+        }
+        let links = json!([
+            "http://example.com/a",
+            "mailto:editor@example.com",
+            "https://example.com/b",
+            "//example.com/c",
+            "../d",
+            "/e?next=mailto:editor@example.com",
+            "?at=12:34"
+        ]);
+        assert_eq!(
+            build::extract_urls(&links).unwrap(),
+            [
+                (0, "http://example.com/a"),
+                (2, "https://example.com/b"),
+                (3, "//example.com/c"),
+                (4, "../d"),
+                (5, "/e?next=mailto:editor@example.com"),
+                (6, "?at=12:34")
+            ]
+        );
     }
 
     #[test]
@@ -208,7 +260,7 @@ graph:
                 item: None,
             };
             for (edge_index, edge) in config.graph.edges[..2].iter().enumerate() {
-                let requests = build::requests(&config, edge, &context).unwrap();
+                let (requests, _) = build::requests(&config, edge, &context).unwrap();
                 assert_eq!(requests.len(), count);
                 for (i, request) in requests.iter().enumerate() {
                     let idx = i + 1;
@@ -223,7 +275,7 @@ graph:
                     }
                 }
             }
-            let next = build::requests(&config, &config.graph.edges[2], &context).unwrap();
+            let (next, _) = build::requests(&config, &config.graph.edges[2], &context).unwrap();
             assert_eq!(next.len(), 1);
             assert!(!next[0].vals.contains_key("idx"));
         }
@@ -287,7 +339,7 @@ graph:
             binds: &binds,
             item: None,
         };
-        let requests = build::requests(&config, edge, &context).unwrap();
+        let (requests, _) = build::requests(&config, edge, &context).unwrap();
         assert_eq!(requests.len(), 2);
         for (request, (idx, title)) in requests.iter().zip([(1, "A"), (3, "C")]) {
             assert_eq!(
@@ -352,7 +404,7 @@ graph:
             binds: &binds,
             item: None,
         };
-        let requests = build::requests(&config, edge, &context).unwrap();
+        let (requests, _) = build::requests(&config, edge, &context).unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].headers.get("X-Values").unwrap(),
@@ -420,12 +472,12 @@ graph:
                 binds: &binds,
                 item: None,
             };
-            let detail = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+            let (detail, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
             assert_eq!(detail.len(), count);
             assert_eq!(detail[0].url, "https://example.com/book");
             assert_eq!(detail[0].vals["idx"], 1);
             assert_eq!(detail[0].headers.get("X-Row").unwrap(), "1");
-            let next = build::requests(&config, &config.graph.edges[1], &context).unwrap();
+            let (next, _) = build::requests(&config, &config.graph.edges[1], &context).unwrap();
             assert_eq!(next.len(), 1);
             assert!(!next[0].vals.contains_key("idx"));
         }
@@ -446,6 +498,9 @@ graph:
           extractors: [{kind: json, expr: "$.rows[1:4].url"}]
         titles:
           extractors: [{kind: json, expr: "$.rows[1:4].info.title"}]
+        nicknames:
+          default: []
+          extractors: [{kind: json, expr: "$.rows[1:4].nickname"}]
         section:
           extractors: [{kind: json, expr: "$.section"}]
     detail: {}
@@ -457,6 +512,7 @@ graph:
         url: {from: $fields.links}
         vals:
           title: {from: $fields.titles}
+          nickname: {from: $fields.nicknames}
           section: {from: $fields.section}
 "#,
         )
@@ -482,13 +538,14 @@ graph:
             binds: &IndexMap::new(),
             item: None,
         };
-        let requests = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].vals["title"], "First");
         assert_eq!(requests[1].url, "https://example.com/three");
         assert_eq!(requests[1].vals["title"], "");
         assert_eq!(requests[1].vals["idx"], 3);
         assert!(requests.iter().all(|r| r.vals["section"] == "news"));
+        assert!(requests.iter().all(|r| r.vals["nickname"] == ""));
     }
 
     #[tokio::test]
@@ -514,6 +571,9 @@ graph:
       request:
         node: detail
         url: {from: $fields.urls}
+        allow_url_pattern:
+          - '^https://example\.com/\d+\.html$'
+          - '^https://example\.com/\d+\.html\?tab=nav#history$'
         vals:
           code: {from: $fields.codes}
           source: {from: $response.url}
@@ -529,7 +589,10 @@ graph:
             {"code":"000001","url":"/000001.html"},
             {"code":"000002","url":"/000002.html"},
             {"code":"000003","url":""},
-            {"code":"000004","url":"/000004.html"}
+            {"code":"000004","url":"mailto:editor@example.com"},
+            {"code":"000005","url":"/preview/000005.html"},
+            {"code":"000006","url":"../000006.html?tab=nav#history"},
+            {"code":"000007","url":"//example.com/000007.html?tab=nav#other"}
         ]}"#,
         );
         let (sources, _) = field::url_sources(node, edge.request.iter());
@@ -544,11 +607,17 @@ graph:
             item: None,
         };
         assert!(condition::matches(edge.when.as_ref(), &context).unwrap());
-        let requests = build::requests(&config, edge, &context).unwrap();
+        assert_eq!(fields["urls"][3], "mailto:editor@example.com");
+        let (requests, filtered) = build::requests(&config, edge, &context).unwrap();
+        assert_eq!(filtered, 2);
         assert_eq!(requests.len(), 3);
-        for (request, idx) in requests.iter().zip([1, 2, 4]) {
+        for (request, idx) in requests.iter().zip([1, 2, 6]) {
             let code = format!("{idx:06}");
-            assert_eq!(request.url, format!("https://example.com/{code}.html"));
+            let suffix = if idx == 6 { "?tab=nav#history" } else { "" };
+            assert_eq!(
+                request.url,
+                format!("https://example.com/{code}.html{suffix}")
+            );
             assert_eq!(request.vals["idx"], idx);
             assert_eq!(request.vals["code"], code);
             assert_eq!(request.vals["source"], response.url);
@@ -605,7 +674,7 @@ graph:
             item: None,
         };
 
-        let requests = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
 
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].vals["idx"], Value::from(1));
@@ -663,7 +732,7 @@ graph:
             item: None,
         };
 
-        let mut requests = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let (mut requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
         let first_url = url::Url::parse(&requests[0].url).unwrap();
         let second_url = url::Url::parse(&requests[1].url).unwrap();
         assert_eq!(requests[0].cookies.get(&first_url, "sid"), Some("shared"));
@@ -729,7 +798,7 @@ graph:
             item: None,
         };
 
-        let requests = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
 
         assert_eq!(requests[0].headers.get("X-Row").unwrap(), "1:One");
         assert_eq!(requests[1].headers.get("X-Row").unwrap(), "2:Two");
@@ -830,7 +899,7 @@ graph:
             item: None,
         };
 
-        let requests = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
 
         assert_eq!(requests.len(), 1);
         assert!(!requests[0].vals.contains_key("idx"));

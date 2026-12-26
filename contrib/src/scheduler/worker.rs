@@ -6,7 +6,6 @@ use sha2::{Digest as _, Sha256};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
-const CLAIM_LIMIT: usize = 5;
 
 #[derive(Debug)]
 pub(super) struct Config {
@@ -26,7 +25,7 @@ impl Default for Config {
             host: None,
             version: None,
             modes: vec![net::Mode::Http],
-            limit: CLAIM_LIMIT,
+            limit: scheduler::LIMIT,
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_timeout: HEARTBEAT_TIMEOUT,
         }
@@ -81,7 +80,7 @@ impl Config {
     pub(super) fn set_limit(&mut self, limit: usize) -> Result<(), scheduler::Error> {
         if limit == 0 {
             return Err(scheduler::Error::Message(
-                "worker claim limit must be positive".to_string(),
+                "scheduler limit must be positive".to_string(),
             ));
         }
         self.limit = limit;
@@ -145,7 +144,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(config.modes, [net::Mode::Http]);
-        assert_eq!(config.limit, CLAIM_LIMIT);
+        assert_eq!(config.limit, scheduler::LIMIT);
         assert_eq!(config.heartbeat_interval, HEARTBEAT_INTERVAL);
         assert_eq!(config.heartbeat_timeout, HEARTBEAT_TIMEOUT);
     }

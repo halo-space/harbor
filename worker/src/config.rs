@@ -4,8 +4,8 @@ use harbor::net::Mode;
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Maximum number of Requests executing at once. The Scheduler sets the per-claim limit.
     pub concurrency: usize,
-    pub limit: usize,
     pub store_dir: PathBuf,
     pub download_modes: Vec<Mode>,
     #[cfg(feature = "browser")]
@@ -16,7 +16,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             concurrency: 5,
-            limit: 5,
             store_dir: PathBuf::from("."),
             download_modes: vec![Mode::Http],
             #[cfg(feature = "browser")]

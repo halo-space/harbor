@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::config::Error;
 use crate::middleware;
-use crate::net::{Method, Mode, Request, Scroll};
+use crate::net::{Body, Cookies, Headers, Method, Mode, Request, Scroll};
 
 use super::{body, template, transport};
 
@@ -214,6 +214,22 @@ impl Config {
             request.mode = self.mode().map_err(Error::Message)?;
         }
 
+        let url = url::Url::parse(&request.url)
+            .map_err(|error| Error::Message(format!("invalid request URL: {error}")))?;
+        request.body = self.render(&url, &mut request.headers, &mut request.cookies, resolve)?;
+        request.proxy = transport::proxy(self.proxy.as_ref())?;
+        request.tls = transport::tls(self.tls.as_ref())?;
+        request.middlewares.clone_from(&self.middlewares);
+        Ok(())
+    }
+
+    pub(crate) fn render(
+        &self,
+        url: &url::Url,
+        headers: &mut Headers,
+        cookies: &mut Cookies,
+        resolve: impl Fn(&str) -> Option<Value>,
+    ) -> Result<Body, Error> {
         for (key, value) in &self.headers {
             if key.eq_ignore_ascii_case("cookie") {
                 return Err(Error::Message(
@@ -222,31 +238,24 @@ impl Config {
             }
             let value = template::render(value, &resolve)?;
             let value = template::scalar(&value, &format!("header {key}"))?;
-            request.headers.try_set(key, &value).map_err(|error| {
+            headers.try_set(key, &value).map_err(|error| {
                 Error::Message(format!("invalid request header {key}: {error}"))
             })?;
         }
-        let url = url::Url::parse(&request.url)
-            .map_err(|error| Error::Message(format!("invalid request URL: {error}")))?;
         for (key, value) in &self.cookies {
             let value = template::render(value, &resolve)?;
             let value = template::scalar(&value, &format!("cookie {key}"))?;
-            request.cookies.insert(&url, key, &value).map_err(|error| {
+            cookies.insert(url, key, &value).map_err(|error| {
                 Error::Message(format!("invalid request cookie {key}: {error}"))
             })?;
         }
 
-        request.body = self
-            .body
+        self.body
             .as_ref()
             .map(|body| template::render(body, &resolve))
             .transpose()?
             .as_ref()
-            .map_or_else(|| body::build(None), |value| body::build(Some(value)))?;
-        request.proxy = transport::proxy(self.proxy.as_ref())?;
-        request.tls = transport::tls(self.tls.as_ref())?;
-        request.middlewares.clone_from(&self.middlewares);
-        Ok(())
+            .map_or_else(|| body::build(None), |value| body::build(Some(value)))
     }
 }
 

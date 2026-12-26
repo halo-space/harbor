@@ -5,7 +5,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::load::{Load, Message};
-use crate::{Error, harbor, scheduler};
+use crate::{Error, harbor, middleware, scheduler};
 
 const ATTEMPTS: usize = 5;
 const BACKOFF: Duration = Duration::from_millis(100);
@@ -22,6 +22,7 @@ pub(super) fn bind<S, P>(
     spider: &Arc<P>,
     schemas: &Arc<crate::item::schema::Store>,
     has_ai: bool,
+    registry: &Arc<middleware::Registry>,
 ) -> Option<Loader<S>>
 where
     S: scheduler::Init + 'static,
@@ -30,6 +31,7 @@ where
     let source = source?;
     let spider = Arc::clone(spider);
     let schemas = Arc::clone(schemas);
+    let registry = Arc::clone(registry);
     let prepare = move |message: &Message| {
         let config =
             super::rules::validate_loaded_message(message, spider.as_ref(), has_ai, &schemas)?;
@@ -45,7 +47,12 @@ where
     Some(Box::new(move |scheduler, stop| {
         tokio::spawn(consume(source, stop, move |message| {
             let requests = prepare(&message);
-            initialize(Arc::clone(&scheduler), message, requests)
+            initialize(
+                Arc::clone(&scheduler),
+                message,
+                requests,
+                Arc::clone(&registry),
+            )
         }))
     }))
 }
@@ -54,6 +61,7 @@ async fn initialize<S: scheduler::Init>(
     scheduler: Arc<S>,
     message: Message,
     requests: Result<Vec<crate::Request>, Error>,
+    registry: Arc<middleware::Registry>,
 ) {
     let task_id = &message.task_id;
     let trace_id = &message.trace_id;
@@ -65,7 +73,15 @@ async fn initialize<S: scheduler::Init>(
             return;
         }
     };
-    // Prepare once so a transient failure never regenerates request IDs.
+    // Retry only the scheduler write, keeping request IDs and admission decisions stable.
+    let (requests, dedup) = match super::admission::prepare(requests, None, &registry).await {
+        Ok(batch) => batch,
+        Err(error) => {
+            tracing::error!(%task_id, %trace_id, phase = "before_scheduler", %error,
+                "failed to prepare initial requests");
+            return;
+        }
+    };
     if let Err((attempts, error)) = retry(&message, || {
         scheduler.init(trace_id.clone(), message.snapshot.clone(), requests.clone())
     })
@@ -73,7 +89,9 @@ async fn initialize<S: scheduler::Init>(
     {
         tracing::error!(%task_id, %trace_id, phase = "scheduler_init", attempts, %error,
             "failed to initialize loaded task");
+        return;
     }
+    dedup.commit().await;
 }
 
 async fn consume<F>(

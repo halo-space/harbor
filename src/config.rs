@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::graph;
 use crate::harbor;
-use crate::net::Request;
+use crate::net::{Cookies, Headers, Request};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -73,47 +73,80 @@ impl Config {
 
         let task_id = task_id.into();
         let trace_id = trace_id.into();
+        let mut requests = Vec::with_capacity(self.spider.start.len());
+        for spec in &self.spider.start {
+            let url = start_url(spec, &vals)?;
+            if !spec.allow_url_pattern.is_empty() {
+                let parsed =
+                    Request::parse_url(&url).map_err(|error| Error::Message(error.to_string()))?;
+                if !spec.allows(parsed.as_str()) {
+                    continue;
+                }
+            }
+            let mut request =
+                Request::new(url.clone()).map_err(|error| Error::Message(error.to_string()))?;
+            request.set_node(spec.node.clone());
+            request.task_id.clone_from(&task_id);
+            request.trace_id.clone_from(&trace_id);
+            request.priority = spec.priority.or(self.spider.priority).unwrap_or_default();
+            let request_vals = self.start_vals(spec, &vals, fallback_topic)?;
+            spec.transport.apply_with(&mut request, |name| {
+                resolve_start(name, &url, &spec.node, &request_vals)
+            })?;
+            request.vals = request_vals;
+            request.scroll = spec.scroll.clone();
+            requests.push(request);
+        }
+        Ok(requests)
+    }
+
+    pub(crate) fn validate_start(&self, params: &HashMap<String, Value>) -> Result<(), Error> {
+        for spec in &self.spider.start {
+            let url = start_url(spec, params)?;
+            let parsed = Request::parse_url(&url)
+                .map_err(|error| Error::Message(format!("invalid spider.start URL: {error}")))?;
+            // Only an explicit DSL topic is known before the Worker supplies its fallback.
+            let vals = self.start_vals(spec, params, Some("value"))?;
+            spec.transport
+                .render(&parsed, &mut Headers::new(), &mut Cookies::new(), |name| {
+                    resolve_start(name, &url, &spec.node, &vals)
+                })?;
+        }
+        Ok(())
+    }
+
+    fn start_vals(
+        &self,
+        spec: &graph::request::Spec,
+        params: &HashMap<String, Value>,
+        fallback_topic: Option<&str>,
+    ) -> Result<HashMap<String, Value>, Error> {
+        let mut vals = params.clone();
         let topic = self
             .spider
             .topic
             .as_deref()
             .or(fallback_topic)
-            .unwrap_or(self.spider.name.as_str())
-            .to_string();
-        self.spider
-            .start
-            .iter()
-            .map(|spec| {
-                let mut request = Request::new(start_url(spec, &vals)?)
-                    .map_err(|error| Error::Message(error.to_string()))?;
-                request.set_node(spec.node.clone());
-                request.task_id.clone_from(&task_id);
-                request.trace_id.clone_from(&trace_id);
-                request.vals.clone_from(&vals);
-                request
-                    .vals
-                    .insert("topic".to_string(), Value::String(topic.clone()));
-                for (name, value) in &spec.vals {
-                    request
-                        .vals
-                        .insert(name.clone(), start_value(value, &vals)?);
-                }
-                request.priority = spec.priority.or(self.spider.priority).unwrap_or_default();
-                let request_url = request.url.clone();
-                let request_node = request.node_key().to_string();
-                let request_vals = request.vals.clone();
-                spec.transport.apply_with(&mut request, |name| match name {
-                    "request.url" => Some(Value::String(request_url.clone())),
-                    "request.node" => Some(Value::String(request_node.clone())),
-                    name if !name.contains('.') => request_vals.get(name).cloned(),
-                    name => name
-                        .strip_prefix("vals.")
-                        .and_then(|name| request_vals.get(name).cloned()),
-                })?;
-                request.scroll = spec.scroll.clone();
-                Ok(request)
-            })
-            .collect()
+            .unwrap_or(&self.spider.name);
+        vals.insert("topic".into(), Value::from(topic));
+        for (name, value) in &spec.vals {
+            vals.insert(name.clone(), start_value(value, params)?);
+        }
+        Ok(vals)
+    }
+}
+
+fn resolve_start(
+    name: &str,
+    url: &str,
+    node: &str,
+    vals: &HashMap<String, Value>,
+) -> Option<Value> {
+    match name {
+        "request.url" => Some(Value::from(url)),
+        "request.node" => Some(Value::from(node)),
+        name if !name.contains('.') => vals.get(name).cloned(),
+        name => vals.get(name.strip_prefix("vals.")?).cloned(),
     }
 }
 
@@ -508,6 +541,76 @@ item:
         );
         let error = Config::from_yaml(&unknown).unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn start_patterns_are_local_and_survive_snapshot_roundtrips() {
+        let config = Config::from_yaml(
+            r#"
+spider:
+  name: books
+  start:
+    - node: index
+      url: {from: "$vals.entry"}
+      allow_url_pattern: ['^https://example\.com/books$', '^https://example\.com/detail/\d+\.html\?id=1#info$']
+    - node: index
+      url: 'https://example.com/detail/2.html?id=1#info'
+      allow_url_pattern: ['^https://example\.com/detail/\d+\.html$']
+    - node: index
+      url: https://example.com/other
+      allow_url_pattern: []
+graph: {nodes: {index: {}}}
+"#,
+        ).unwrap();
+        let snapshot = crate::trace::Snapshot::rules("books", config);
+        let stored = serde_json::to_value(snapshot).unwrap();
+        let patterns = &stored["dsl"]["spider"]["start"][0]["allow_url_pattern"];
+        assert_eq!(
+            patterns[1],
+            r"^https://example\.com/detail/\d+\.html\?id=1#info$"
+        );
+        let restored: crate::trace::Snapshot = serde_json::from_value(stored).unwrap();
+        let url = "https://example.com/detail/1.html?id=1#info";
+        let requests = restored
+            .dsl
+            .unwrap()
+            .initial_requests(
+                "books",
+                "trace",
+                HashMap::from([("entry".into(), Value::from(url))]),
+            )
+            .unwrap();
+        assert_eq!(
+            requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+            [url, "https://example.com/other"]
+        );
+    }
+
+    #[test]
+    fn invalid_start_and_edge_patterns_are_rejected_while_loading_rules() {
+        for (start, child) in [("['ok', '(']", "[]"), ("[]", "['ok', '(']")] {
+            let yaml = format!(
+                r#"
+spider:
+  name: list
+  start:
+    - node: index
+      url: https://example.com/
+      allow_url_pattern: {start}
+graph:
+  nodes: {{index: {{}}, detail: {{}}}}
+  edges:
+    - from: index
+      kind: request
+      request:
+        node: detail
+        url: /detail/1
+        allow_url_pattern: {child}
+"#
+            );
+            let error = Config::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains("allow_url_pattern[1]"), "{error}");
+        }
     }
 
     #[test]

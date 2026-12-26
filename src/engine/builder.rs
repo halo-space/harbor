@@ -102,6 +102,15 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         }
     }
 
+    /// Selects a static configuration instead of a dynamic [`Self::with_load`] source.
+    ///
+    /// ```compile_fail,E0599
+    /// use halo::harbor::{config::Config, engine::Engine, load::Load};
+    ///
+    /// fn configure(rules: Config, source: impl Load + 'static) {
+    ///     Engine::new().with_rules(rules).with_load(source);
+    /// }
+    /// ```
     pub fn with_rules(self, config: config::Config) -> super::rules::Rules<S, D, P, O> {
         super::rules::Rules {
             engine: self,
@@ -126,6 +135,8 @@ impl<S, D, P, O> Engine<S, D, P, O> {
         }
     }
 
+    /// Loads configurations dynamically. Adding [`Self::with_rules`] afterwards
+    /// fails at startup before any configuration is consumed.
     pub fn with_load<L>(mut self, load: L) -> Self
     where
         L: crate::load::Load + 'static,
@@ -198,7 +209,7 @@ where
         let start = self.load.is_none() && self.scheduler.initializes_run();
         let attachment = self.attachment.take();
         let topic = self.topic.clone();
-        self.assemble(|spider| {
+        self.assemble(|spider, _| {
             let trace = start.then(|| {
                 let task_id = spider.name().to_string();
                 let trace_id = crate::trace::next_id();
@@ -214,13 +225,21 @@ where
 
     pub(super) fn assemble<I>(
         self,
-        init: impl FnOnce(&P) -> I,
+        init: impl FnOnce(&P, &Arc<middleware::Registry>) -> I,
     ) -> Runtime<S, D, engine::executor::Executor<P>, I, O> {
         let (tx, events) = tx::channel(EVENT_LIMIT);
         let has_ai = self.has_ai();
         let spider = Arc::new((self.spider)(tx));
-        let init = init(&spider);
-        let load = super::load::bind(self.load, self.topic, &spider, &self.schemas, has_ai);
+        let registry = Arc::new(self.registry);
+        let init = init(&spider, &registry);
+        let load = super::load::bind(
+            self.load,
+            self.topic,
+            &spider,
+            &self.schemas,
+            has_ai,
+            &registry,
+        );
         let executor = engine::executor::Executor::new(
             spider,
             self.schemas,
@@ -234,7 +253,7 @@ where
             executor,
             store: self.store,
             events,
-            registry: self.registry,
+            registry,
             middlewares: self.middlewares,
             load,
         })

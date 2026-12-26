@@ -67,6 +67,7 @@ pub(super) async fn parse(
     for (name, field) in fields_config {
         let source = url_fields.get(name.as_str());
         let is_url = source == Some(&UrlField::Direct);
+        let empty_list = matches!(&field.default, Some(Value::Array(values)) if values.is_empty());
         let mut field_value = None;
         let mut empty_rows = None;
         for extractor in &field.extractors {
@@ -85,7 +86,7 @@ pub(super) async fn parse(
                     )
                     .map(|nodes| {
                         // Align by matched node, not by the number of non-empty values.
-                        if nodes.len() > 1
+                        if (nodes.len() > 1 || (empty_list && nodes.len() == 1))
                             && (is_url || field.kind == crate::item::config::Kind::Text)
                         {
                             let missing = if is_url { Value::Null } else { Value::from("") };
@@ -186,14 +187,16 @@ pub(super) async fn parse(
             }
         }
 
-        let value = match field_value {
-            Some(value) => value,
+        let value = match (field_value, empty_rows) {
+            (Some(value), _) => value,
             _ if field.required => {
                 return Err(crate::Error::message(format!(
                     "required field is empty: {name}"
                 )));
             }
-            _ => field.default.clone().or(empty_rows).unwrap_or(Value::Null),
+            // An empty list means no rows, not a matched column of missing values.
+            (None, Some(rows)) if empty_list => rows,
+            (None, rows) => field.default.clone().or(rows).unwrap_or(Value::Null),
         };
         fields.insert(name.clone(), value);
     }
@@ -351,6 +354,62 @@ mod tests {
         fields["codes"].required = true;
         let error = parse(&fields, &page, &[]).await.unwrap_err();
         assert!(error.to_string().contains("required field is empty: codes"));
+    }
+
+    #[tokio::test]
+    async fn empty_list_default_preserves_matched_json_and_css_rows() {
+        use serde_json::json;
+
+        for (kind, expr, fallback, none, one, all, partial) in [
+            (
+                "json",
+                "$[*].title",
+                "$[*].code",
+                "[]",
+                "[{}]",
+                r#"[{"code":"001"},{"code":"002","title":null},{"code":"003"}]"#,
+                r#"[{"title":"A"},{},{"title":"C"}]"#,
+            ),
+            (
+                "css",
+                "a::attr(title)",
+                "a::text",
+                "<p>none</p>",
+                "<a></a>",
+                "<a>001</a><a>002</a><a>003</a>",
+                r#"<a title="A"></a><a></a><a title="C"></a>"#,
+            ),
+        ] {
+            let mut fields: graph::rules::Fields = serde_json::from_value(json!({
+                "titles": {"default": [], "extractors": [{"kind":kind, "expr":expr}]}
+            }))
+            .unwrap();
+            for (body, expected) in [
+                (none, json!([])),
+                (one, json!([""])),
+                (all, json!(["", "", ""])),
+                (partial, json!(["A", "", "C"])),
+            ] {
+                let selected = parse(&fields, &response(body), &[]).await.unwrap();
+                assert_eq!(selected["titles"], expected, "{kind}: {body}");
+            }
+
+            fields["titles"].required = true;
+            let error = parse(&fields, &response(all), &[]).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("required field is empty: titles")
+            );
+            fields["titles"].extractors.push(
+                serde_json::from_value(json!({
+                    "kind":kind, "expr":fallback
+                }))
+                .unwrap(),
+            );
+            let selected = parse(&fields, &response(all), &[]).await.unwrap();
+            assert_eq!(selected["titles"], json!(["001", "002", "003"]));
+        }
     }
 
     #[tokio::test]

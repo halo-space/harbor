@@ -141,7 +141,7 @@ async fn heartbeat_refreshes_the_mysql_worker_limit() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if scheduler.limit(3) == 10 {
+            if scheduler.limit() == 10 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

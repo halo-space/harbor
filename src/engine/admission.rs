@@ -1,8 +1,24 @@
 use crate::harbor::tx::Context;
 use crate::{middleware, net, stats};
 
-/// Applies Request middleware before work enters the Scheduler.
-pub(super) async fn apply(
+/// Commit the returned fingerprints only after the Scheduler accepts the batch.
+pub(super) async fn prepare(
+    requests: Vec<net::Request>,
+    context: Option<&Context>,
+    registry: &middleware::Registry,
+) -> Result<(Vec<net::Request>, middleware::dedup::Batch), crate::Error> {
+    let mut dedup = middleware::dedup::Batch::default();
+    let requests = crate::trace::operation(
+        "middleware.before_scheduler",
+        None,
+        apply(requests, context, registry, &mut dedup),
+        crate::trace::error_class,
+    )
+    .await?;
+    Ok((requests, dedup))
+}
+
+async fn apply(
     requests: Vec<net::Request>,
     context: Option<&Context>,
     registry: &middleware::Registry,

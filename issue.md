@@ -852,8 +852,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - [x] 49. Worker 示例与能力：默认只注册 item，示例的 fn: save 需要自定义 Spider。
   Worker 已支持 with_ai。用 submit 向 Redis 提交两次，常驻 Worker 实际抓到两条
   Example Domain 并写入 JSONL；未注册的 save 在校验日志中带 task_id、trace_id 和 phase。
-- [x] 50. with_rules 和 with_load 同时配置会静默忽略静态规则。两个调用顺序都应在启动时
-  明确报错，不能先消费队列。
+- [x] 50. 静态规则与动态配置不能互相覆盖。混用时不消费队列，具体入口约束见第 104 项。
 - [x] 51. 混合 Downloader 只能接收内存 Cookie Store 的 Browser。验证注入 Redis Cookie Store
   后仍可按模式分发 HTTP 和 Browser，不改变 Download 接口。
 
@@ -1060,6 +1059,58 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   Middleware Spec 增加 `.skip()`，与 `hook()`、`key()`、`order()`、`args()` 保持一致。未引入批量参数抽象。
 - [x] 95. 中英文使用手册已区分 Rules 和代码模式的 topic 回退顺序，说明 `vals` 跨节点传递、
   `kwargs` 仅用于当前请求与响应。两份手册的示例检查均通过。
+
+## 起始请求、重试与 Worker 接入复查
+
+复查版本：halo-harbor 0.4.6、contrib 0.7.6、worker 0.5.6。
+
+### P1
+
+- [x] 96. 静态 Rules 与动态 Load 的起始 Request 复用普通请求的 `before_scheduler` 准入。
+  批内去重，初始化重试复用已准备好的请求，`Scheduler::init` 成功后才写指纹。
+  两条相同的东财起始地址都配置去重后，Memory 与 Redis Worker 均只抓取一次，返回 HTTP 200。
+  起始准入发生在 Trace 创建前，被跳过的入口不计入执行阶段的 `trace_stats.dedup`。
+- [x] 97. 每次抓取都从领取时的 Request 执行 `before_download`，退避和 `Retry-After` 后再次限速，
+  不叠加上次改写。GitHub API 显式重试 404、`qps: 0.25` 时，两次抓取间隔从 1.978 秒变为 4.002 秒。
+- [x] 98. `Message::validate()` 校验起始地址、`vals` 引用及请求头、Cookie、请求体模板，
+  不在生产端创建 Request。实测缺少 `$vals.entry` 时校验和 Redis 入队均被拒绝，队列长度为 0；
+  补齐参数后正常入队并消费。不改变 Worker 的 topic 回退和取走即消费语义。
+
+### P2
+
+- [x] 99. Ctrl-C / SIGTERM 停止读取新配置、发起新领取和重试失败的领取。等待已发出的领取返回，
+  已领取的 Request 按原策略完成退避、重试、Item 提交和结算后退出。停机本身不归还或重新入队。
+  有工作待完成时记录 INFO 日志。已覆盖重试成功和耗尽两种结果，并保留 #87 的配置错误归还规则。
+  实测 Redis Worker 在 12 秒退避中收到 Ctrl-C 后完成一次重试，最终 404 只记一次失败，
+  `requeue_count=0`。停机后新投递的配置保留到同 ID 重启，东财抓取返回 200。
+- [x] 100. JSON 和 CSS 文本列的 `default: []` 不再覆盖已匹配行的空位。零行返回 `[]`，
+  一行缺失保留 `[""]`，多行按原顺序保留。后续提取规则、必填检查和真实列长校验不变。
+  使用 GitHub API 实测三行均缺少 `nickname` 时，生成三个候选请求，`idx` 为 1、2、3，值均为 `""`。
+- [x] 101. Request Edge 生成后续请求时逐行跳过非 HTTP(S) 链接，保留原始提取值、
+  `idx` 和 `vals` 对齐关系，同页 Item 正常提交。已构造的 Request 批次仍严格校验。
+  独立消费者实测 Rust 官网安全页正文的 35 个链接：跳过 8 个 `mailto:`，其余 27 个
+  按原行号到达 `before_scheduler`，验收钩子在此停止跟进，列表页执行成功。
+- [x] 102. Worker 只配置执行并发数 `concurrency`；单次领取上限统一由 Scheduler 的
+  `.with_limit(n)?` 设置，默认 5。Engine 最多领取 `min(空闲并发数, scheduler.limit())` 条。
+  已验证 Memory 直接领取上限，Redis、MySQL、PostgreSQL 首次注册取配置值，同 ID 重启
+  以存储值为准，运行时由心跳同步。中英文手册中的 Worker 和自定义 Scheduler 示例已编译通过。
+
+### P3
+
+- [x] 103. Worker 通过 `runtime-tracing` 启用核心采样能力，`.with_tracing(...)` 透传给
+  Runtime，不配置时关闭。应用负责安装和刷新 Reporter，普通日志、业务统计和 DSL 不变。
+  独立消费者对同一网页实测：两次 HTTP 200，各写入一条 JSONL，默认关闭时无追踪记录，
+  全量采样时生成 13 条，覆盖抓取、解析、Item 写入和调度结算。
+- [x] 104. 移除 `Rules::with_load`，静态规则后再接动态来源时编译失败。
+  反向调用 `.with_load(...).with_rules(...)` 保留启动校验。独立消费者实测 Redis 原消息
+  仍在队列中，未创建 Trace 或 Request。
+- [x] 105. 支持 `allow_url_pattern` 正则列表，例如
+  `allow_url_pattern: ['^https://example\.com/detail/.+\.html$']`。仅作用于当前起始请求
+  或 Request Edge，在 URL 补全、规范化后且去重前逐条匹配。未配置时不限制，
+  配置时对包含查询参数和 fragment 的完整 URL 匹配，命中任一正则即放行，其余跳过，
+  保留原行号与参数。无效正则在加载配置时报错。独立消费者使用 Redis Load、Scheduler、
+  Worker 和 Redis Store 实测：Rust 官网安全页的 27 条网页候选链接中，26 条被过滤，
+  第 34 行 Rust 手册链接抓取成功，写入 1 条包含原行号、标题和 URL 的 Item。
 
 ## 外部验收测试
 

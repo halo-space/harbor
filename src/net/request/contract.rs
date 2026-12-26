@@ -216,11 +216,8 @@ pub struct Request {
 }
 
 impl Request {
-    /// Creates an independent Request from an absolute HTTP or HTTPS URL.
-    /// Use [`Response::follow`](crate::net::Response::follow) to follow a link from a page.
-    pub fn new(url: impl Into<String>) -> Result<Self, Error> {
-        let url = url.into();
-        let parsed = Url::parse(&url)?;
+    pub(crate) fn parse_url(url: &str) -> Result<Url, Error> {
+        let parsed = Url::parse(url)?;
 
         if !parsed.has_host() {
             return Err(Error::UrlNotAbsolute);
@@ -229,18 +226,24 @@ impl Request {
             return Err(Error::UrlCredentials);
         }
 
-        let protocol = match parsed.scheme() {
-            "http" | "https" => Protocol::Http,
-            scheme => return Err(Error::UnsupportedProtocol(scheme.to_string())),
-        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(Error::UnsupportedProtocol(parsed.scheme().to_owned()));
+        }
+        Ok(parsed)
+    }
 
+    /// Creates an independent Request from an absolute HTTP or HTTPS URL.
+    /// Use [`Response::follow`](crate::net::Response::follow) to follow a link from a page.
+    pub fn new(url: impl Into<String>) -> Result<Self, Error> {
+        let url = url.into();
+        Self::parse_url(&url)?;
         let id = next_id();
         Ok(Self {
             id: id.clone(),
             task_id: String::new(),
             trace_id: String::new(),
             version: 0,
-            protocol,
+            protocol: Protocol::Http,
             url,
             method: Method::Get,
             headers: Headers::new(),

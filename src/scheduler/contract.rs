@@ -8,13 +8,10 @@ pub trait Scheduler: Send + Sync {
         None
     }
 
-    /// Returns the current upper bound for one claim and its local execution window.
-    ///
-    /// Backends without a remotely mutable Worker limit keep the Engine-provided value.
-    /// A control-plane-backed backend may replace it after a heartbeat without changing the
-    /// Engine or the Request contract.
-    fn limit(&self, configured: usize) -> usize {
-        configured
+    /// Returns the positive per-claim limit, including any updates from heartbeats.
+    /// The Engine also caps each claim by the available execution slots.
+    fn limit(&self) -> usize {
+        super::LIMIT
     }
 
     /// 打开调度器持有的连接、存储或运行期资源。
@@ -44,7 +41,7 @@ pub trait Scheduler: Send + Sync {
     /// 按 Scheduler 自己持有的 Worker 身份和能力领取并恢复下一批可执行 Request。
     /// 持久化调度排除该 Request 失败过的 Worker ID，只有一个 Worker 时也不例外。
     /// 进程内 Memory 只有 `local` 一个执行者，允许它重新领取。
-    /// `limit` 是本次最多领取条数。
+    /// 本次最多领取 `min(limit, self.limit())` 条，即使调用方没有通过 Engine 领取。
     fn next_requests(
         &self,
         limit: usize,

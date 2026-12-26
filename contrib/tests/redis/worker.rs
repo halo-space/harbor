@@ -109,7 +109,7 @@ async fn registration_stores_worker_metadata_and_close_marks_it_offline() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if scheduler.limit(3) == 10 {
+            if scheduler.limit() == 10 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

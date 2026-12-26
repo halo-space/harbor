@@ -8,21 +8,92 @@ use tracing::instrument::WithSubscriber;
 
 use super::*;
 
+struct Books(crate::Tx);
+impl crate::Spider for Books {
+    type Item = crate::item::Map;
+    fn name(&self) -> &str {
+        "books"
+    }
+    fn tx(&self) -> &crate::Tx {
+        &self.0
+    }
+}
+
+#[tokio::test]
+async fn static_and_loaded_starts_share_admission_and_commit_only_after_init() {
+    use crate::engine::init::Init;
+    use crate::engine::load::tests::Queue;
+    use crate::scheduler::Scheduler;
+
+    struct Mark;
+    #[async_trait]
+    impl middleware::Middleware for Mark {
+        async fn before_scheduler(
+            &self,
+            request: crate::Request,
+            _: &middleware::Spec,
+        ) -> Result<middleware::Next<crate::Request>, middleware::Error> {
+            assert!(!request.vals.contains_key("marked"));
+            Ok(middleware::Next::Continue(request.with_val("marked", true)))
+        }
+    }
+
+    let mut config = crate::config::Config::from_yaml(
+        r#"
+spider:
+  name: books
+  start:
+    - node: index
+      url: https://example.com/books
+      allow_url_pattern: ['^https://example\.com/catalog/']
+      middlewares:
+        - {name: dedup, hook: before_scheduler, args: {key: ["$request.url"], ttl: -1}}
+    - node: index
+      url: https://example.com/books
+      allow_url_pattern: ['^https://example\.com/books$']
+      middlewares:
+        - {name: mark, hook: before_scheduler}
+        - {name: dedup, hook: before_scheduler, args: {key: ["$request.url"], ttl: -1}}
+graph: {nodes: {index: {}}}
+"#,
+    )
+    .unwrap();
+    config.spider.start.push(config.spider.start[1].clone());
+    let engine = || {
+        engine::Engine::new()
+            .with_spider(Books)
+            .with_middleware("mark", Mark)
+    };
+    let runtime = engine().with_rules(config.clone()).build();
+    runtime.init.init(runtime.scheduler.clone()).await.unwrap();
+    let starts = runtime.scheduler.next_requests(10).await.unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].vals["marked"], true);
+
+    let snapshot = crate::trace::Snapshot::rules("books", config);
+    let messages = ["conflict", "accepted", "duplicate"]
+        .map(|id| crate::load::Message::new("books", id, snapshot.clone()));
+    let mut runtime = engine().with_load(Queue::new(messages)).build();
+    let scheduler = runtime.scheduler.clone();
+    // A rejected initialization must not suppress the next valid trace.
+    crate::scheduler::Init::init(&*scheduler, "conflict".into(), snapshot, vec![])
+        .await
+        .unwrap();
+    let (_stop, stopped) = oneshot::channel();
+    runtime.load.take().unwrap()(scheduler.clone(), stopped)
+        .await
+        .unwrap();
+    assert_eq!(scheduler.trace_len(), 3);
+    let starts = scheduler.next_requests(10).await.unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].trace_id, "accepted");
+    assert_eq!(starts[0].vals["marked"], true);
+}
+
 #[tokio::test]
 async fn engine_with_load_validates_before_init_and_resolves_topics() {
     use crate::engine::load::tests::{Queue, message};
     use crate::scheduler::Scheduler;
-
-    struct Books(crate::Tx);
-    impl crate::Spider for Books {
-        type Item = crate::item::Map;
-        fn name(&self) -> &str {
-            "books"
-        }
-        fn tx(&self) -> &crate::Tx {
-            &self.0
-        }
-    }
 
     let mut missing_ai = message("ai");
     missing_ai.snapshot.dsl = Some(
@@ -677,7 +748,7 @@ async fn loader_panic_stops_the_actor_and_closes_the_downloader() {
         executor: TestExecutor,
         store: TestStore,
         events,
-        registry: middleware::Registry::new(),
+        registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
         load: Some(Box::new(|_, _| {
             tokio::spawn(async { panic!("load failed") })
@@ -711,7 +782,7 @@ async fn signal_during_init_preserves_initial_requests_without_starting_the_acto
         executor: TestExecutor,
         store: TestStore,
         events,
-        registry: middleware::Registry::new(),
+        registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
         load: None,
     })
@@ -828,7 +899,7 @@ async fn unsupported_mode_stops_load_and_drains_the_active_claim_before_release(
         executor: TestExecutor,
         store: TestStore,
         events,
-        registry: middleware::Registry::new(),
+        registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
         load: Some(Box::new(move |_, stop| {
             tokio::spawn(async move {
@@ -870,6 +941,95 @@ async fn unsupported_mode_stops_load_and_drains_the_active_claim_before_release(
 }
 
 #[tokio::test]
+async fn shutdown_during_backoff_finishes_retries_before_close() {
+    struct Busy {
+        first: Arc<Notify>,
+        calls: Mutex<Vec<(String, Instant)>>,
+        last_status: u16,
+    }
+
+    impl downloader::Download for Busy {
+        async fn open(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), downloader::Error> {
+            assert_eq!(self.calls.lock().unwrap().len(), 2);
+            Ok(())
+        }
+
+        async fn fetch(
+            &self,
+            request: crate::Request,
+        ) -> Result<crate::Response, downloader::Error> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((request.id.clone(), Instant::now()));
+            let status = if calls.len() == 1 {
+                self.first.notify_one();
+                503
+            } else {
+                self.last_status
+            };
+            Ok(crate::Response::new(
+                request,
+                crate::net::StatusCode(status),
+                "body",
+            ))
+        }
+    }
+
+    let config = crate::config::Config::from_yaml(
+        r#"
+spider:
+  name: books
+  start:
+    - node: index
+      url: https://example.com/first
+      priority: 10
+      middlewares:
+        - {name: retry, hook: error_download, args: {count: 1, backoff: [100]}}
+    - {node: index, url: https://example.com/second}
+graph: {nodes: {index: {}}}
+"#,
+    )
+    .unwrap();
+    for last_status in [200, 503] {
+        let first = Arc::new(Notify::new());
+        let mut runtime = engine::Engine::new()
+            .with_spider(Books)
+            .with_rules(config.clone())
+            .with_downloader(Busy {
+                first: first.clone(),
+                calls: Mutex::default(),
+                last_status,
+            })
+            .with_store(TestStore)
+            .build()
+            .with_concurrency(1);
+        let mut shutdown: ShutdownSignal = Box::pin(async move {
+            first.notified().await;
+            Ok(())
+        });
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.start_with_shutdown(false, &mut shutdown),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let calls = runtime.downloader.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, calls[1].0);
+        assert!(calls[1].1.duration_since(calls[0].1) >= Duration::from_millis(100));
+        let scheduler = runtime.scheduler();
+        assert_eq!(scheduler.done_len(), usize::from(last_status == 200));
+        assert_eq!(scheduler.failed_len(), usize::from(last_status == 503));
+        assert_eq!(scheduler.processing_len(), 0);
+        assert_eq!(scheduler.queued_len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn signal_drains_every_request_from_an_active_claim_without_claiming_again() {
     let claim_started = Arc::new(Notify::new());
     let release_claim = Arc::new(Notify::new());
@@ -898,7 +1058,7 @@ async fn signal_drains_every_request_from_an_active_claim_without_claiming_again
         executor: TestExecutor,
         store: TestStore,
         events,
-        registry: middleware::Registry::new(),
+        registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
         load: None,
     });
@@ -942,7 +1102,7 @@ async fn idle_uses_the_configured_idle_interval() {
         executor: TestExecutor,
         store: TestStore,
         events,
-        registry: middleware::Registry::new(),
+        registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
         load: None,
     })
@@ -971,7 +1131,7 @@ async fn close_returns_the_first_error_and_logs_later_failures() {
         executor: TestExecutor,
         store: FailingStore,
         events,
-        registry: middleware::Registry::new(),
+        registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
         load: None,
     });
@@ -1010,7 +1170,7 @@ async fn lifecycle_returns_the_first_error_and_logs_cleanup_failures() {
         executor: TestExecutor,
         store: TestStore,
         events,
-        registry,
+        registry: Arc::new(registry),
         middlewares: vec![middleware::Spec::new("failing-lifecycle")],
         load: None,
     });

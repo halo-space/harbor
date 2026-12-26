@@ -22,7 +22,7 @@ pub(super) struct Setup<S, D, E, O> {
     pub(super) executor: E,
     pub(super) store: O,
     pub(super) events: Events,
-    pub(super) registry: middleware::Registry,
+    pub(super) registry: Arc<middleware::Registry>,
     pub(super) middlewares: Vec<middleware::Spec>,
     pub(super) load: Option<engine::load::Loader<S>>,
 }
@@ -37,7 +37,6 @@ pub struct Runtime<S, D, E, N = engine::NoInit, O = crate::item::Jsonl> {
     middlewares: Arc<Vec<middleware::Spec>>,
     load: Option<engine::load::Loader<S>>,
     concurrency: usize,
-    limit: Option<usize>,
     event_limit: usize,
     idle_interval: std::time::Duration,
     tracing: crate::trace::Tracing,
@@ -55,11 +54,10 @@ where
             executor: Arc::new(setup.executor),
             store: Arc::new(setup.store),
             events: Some(setup.events),
-            registry: Arc::new(setup.registry),
+            registry: setup.registry,
             middlewares: Arc::new(setup.middlewares),
             load: setup.load,
             concurrency: CONCURRENCY,
-            limit: None,
             event_limit: EVENT_LIMIT,
             idle_interval: IDLE_INTERVAL,
             tracing: crate::trace::Tracing::default(),
@@ -80,7 +78,6 @@ impl<S, D, E, N, O> Runtime<S, D, E, N, O> {
             middlewares: self.middlewares,
             load: self.load,
             concurrency: self.concurrency,
-            limit: self.limit,
             event_limit: self.event_limit,
             idle_interval: self.idle_interval,
             tracing: self.tracing,
@@ -105,11 +102,6 @@ where
 {
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency;
-        self
-    }
-
-    pub fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
         self
     }
 
@@ -347,13 +339,13 @@ where
             events.clone(),
             engine::actor::Config::new(
                 self.concurrency,
-                self.limit.unwrap_or(self.concurrency),
                 self.idle_interval,
                 self.tracing,
                 exit_when_idle,
             ),
         );
-        let mut stopped_claims = actor.claims.subscribe();
+        let claims = actor.claims.clone();
+        let mut stopped_claims = claims.subscribe();
         let prepared =
             engine::actor::Engine::<S, D, E, O>::prepare_with_mailbox(kameo::mailbox::unbounded());
         let actor_ref = prepared.actor_ref().clone();
@@ -387,7 +379,8 @@ where
                 }
             }
         };
-        // Stop new reads first. A configuration already popped owns its initialization.
+        // Fence new reads and claim retries before the Actor processes its shutdown message.
+        claims.stop();
         let _ = stop.send(());
         let result = match actor_result {
             Some(result) => result,
@@ -418,11 +411,6 @@ where
         if self.concurrency == 0 {
             return Err(crate::Error::message(
                 "Request concurrency must be positive",
-            ));
-        }
-        if self.limit == Some(0) {
-            return Err(crate::Error::message(
-                "Request claim limit must be positive",
             ));
         }
         if self.event_limit == 0 {

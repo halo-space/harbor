@@ -320,9 +320,9 @@ impl Worker {
         self.runtime().concurrency
     }
 
-    pub(super) fn limit(&self, configured: usize) -> usize {
+    pub(super) fn limit(&self) -> usize {
         let limit = self.limit.load(Ordering::Acquire);
-        if limit == 0 { configured } else { limit }
+        if limit == 0 { self.config.limit } else { limit }
     }
 
     #[cfg(test)]

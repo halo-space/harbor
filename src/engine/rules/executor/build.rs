@@ -4,12 +4,12 @@ use serde_json::Value;
 use super::value::{self, Context};
 use crate::{config, graph, item, net};
 
-/// 根据 request edge 构造下一组可调度 Request。
+/// Return the accepted requests and the number of links rejected by this edge.
 pub(super) fn requests(
     config: &config::Config,
     edge: &graph::edge::Spec,
     context: &Context<'_>,
-) -> Result<Vec<net::Request>, crate::Error> {
+) -> Result<(Vec<net::Request>, usize), crate::Error> {
     let spec = edge
         .request
         .as_ref()
@@ -23,7 +23,7 @@ pub(super) fn requests(
     let source = value::resolve(&spec.url, context)?;
     let urls = extract_urls(&source)?;
     if urls.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     // A single CSS or regex match is scalar. Number it only when a dynamic
@@ -68,63 +68,68 @@ pub(super) fn requests(
         }
     }
 
-    urls.into_iter()
-        .map(|(index, url)| {
-            let mut request = context
-                .response
-                .follow(url)
-                .map_err(|error| crate::Error::message(error.to_string()))?;
-            request.set_node(target);
-            if let Some(snapshot) = context.request.snapshot().cloned() {
-                request.set_snapshot(snapshot);
-            }
-            request.task_id.clone_from(&context.request.task_id);
-            request.trace_id.clone_from(&context.request.trace_id);
-            for (name, value) in &vals {
-                let value = value
-                    .as_array()
-                    .map_or_else(|| value.clone(), |values| values[index].clone());
-                request.vals.insert((*name).clone(), value);
-            }
-            if row_count.is_some() {
-                request
-                    .vals
-                    .insert("idx".to_string(), Value::from(index + 1));
-            }
-            request.priority = spec.priority.or(config.spider.priority).unwrap_or_default();
-            let request_url = request.url.clone();
-            let request_node_key = request.node_key().to_string();
-            let request_vals = request.vals.clone();
-            spec.transport
-                .apply_with(&mut request, |name| match name {
-                    "request.url" => Some(Value::String(request_url.clone())),
-                    "request.node" => Some(Value::String(request_node_key.clone())),
-                    "response.url" => Some(Value::String(context.response.url.clone())),
-                    "response.status" => Some(Value::from(context.response.status.0)),
-                    name @ ("idx" | "topic") => request_vals.get(name).cloned(),
-                    name if !name.contains('.') => context
-                        .binds
-                        .get(name)
-                        .or_else(|| context.fields.get(name))
-                        .cloned()
-                        .or_else(|| request_vals.get(name).cloned()),
-                    name => name
-                        .strip_prefix("binds.")
-                        .and_then(|name| context.binds.get(name).cloned())
-                        .or_else(|| {
-                            name.strip_prefix("fields.")
-                                .and_then(|name| context.fields.get(name).cloned())
-                        })
-                        .or_else(|| {
-                            name.strip_prefix("vals.")
-                                .and_then(|name| request_vals.get(name).cloned())
-                        }),
-                })
-                .map_err(crate::Error::Config)?;
-            request.scroll = spec.scroll.clone();
-            Ok(request)
-        })
-        .collect()
+    let mut requests = Vec::with_capacity(urls.len());
+    let mut filtered = 0;
+    for (index, url) in urls {
+        let mut request = context
+            .response
+            .follow(url)
+            .map_err(|error| crate::Error::message(error.to_string()))?;
+        if !spec.allows(&request.url) {
+            filtered += 1;
+            continue;
+        }
+        request.set_node(target);
+        if let Some(snapshot) = context.request.snapshot().cloned() {
+            request.set_snapshot(snapshot);
+        }
+        request.task_id.clone_from(&context.request.task_id);
+        request.trace_id.clone_from(&context.request.trace_id);
+        for (name, value) in &vals {
+            let value = value
+                .as_array()
+                .map_or_else(|| value.clone(), |values| values[index].clone());
+            request.vals.insert((*name).clone(), value);
+        }
+        if row_count.is_some() {
+            request
+                .vals
+                .insert("idx".to_string(), Value::from(index + 1));
+        }
+        request.priority = spec.priority.or(config.spider.priority).unwrap_or_default();
+        let request_url = request.url.clone();
+        let request_node_key = request.node_key().to_string();
+        let request_vals = request.vals.clone();
+        spec.transport
+            .apply_with(&mut request, |name| match name {
+                "request.url" => Some(Value::String(request_url.clone())),
+                "request.node" => Some(Value::String(request_node_key.clone())),
+                "response.url" => Some(Value::String(context.response.url.clone())),
+                "response.status" => Some(Value::from(context.response.status.0)),
+                name @ ("idx" | "topic") => request_vals.get(name).cloned(),
+                name if !name.contains('.') => context
+                    .binds
+                    .get(name)
+                    .or_else(|| context.fields.get(name))
+                    .cloned()
+                    .or_else(|| request_vals.get(name).cloned()),
+                name => name
+                    .strip_prefix("binds.")
+                    .and_then(|name| context.binds.get(name).cloned())
+                    .or_else(|| {
+                        name.strip_prefix("fields.")
+                            .and_then(|name| context.fields.get(name).cloned())
+                    })
+                    .or_else(|| {
+                        name.strip_prefix("vals.")
+                            .and_then(|name| request_vals.get(name).cloned())
+                    }),
+            })
+            .map_err(crate::Error::Config)?;
+        request.scroll = spec.scroll.clone();
+        requests.push(request);
+    }
+    Ok((requests, filtered))
 }
 
 pub(super) async fn items<I: item::Item>(
@@ -221,12 +226,21 @@ pub(super) fn extract_urls(value: &Value) -> Result<Vec<(usize, &str)>, crate::E
         Value::Array(rows) => rows.as_slice(),
         scalar => std::slice::from_ref(scalar),
     };
-    // Index before skipping blanks: both vals and idx refer to the original row.
+    // Skip rows without renumbering: vals and idx both refer to the original row.
     let mut urls = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         match row {
             row if value::blank(row) => {}
-            Value::String(url) => urls.push((index, url.as_str())),
+            Value::String(link) => {
+                // Relative links and malformed HTTP URLs still go through Response::follow.
+                if link.contains(':')
+                    && let Ok(url) = url::Url::parse(link)
+                    && !matches!(url.scheme(), "http" | "https")
+                {
+                    continue;
+                }
+                urls.push((index, link.as_str()));
+            }
             _ => {
                 return Err(crate::Error::message(format!(
                     "request edge url at row {} must be a string or null",
