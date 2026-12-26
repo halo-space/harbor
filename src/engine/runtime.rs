@@ -128,6 +128,9 @@ where
         for spec in self.middlewares.iter() {
             middleware::check_spider(spec).map_err(crate::Error::Middleware)?;
         }
+        self.registry
+            .check_bindings(&self.middlewares, middleware::SPIDER_HOOKS)
+            .map_err(crate::Error::Middleware)?;
         protect(async {
             self.scheduler
                 .open(self.concurrency)

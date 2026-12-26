@@ -9,6 +9,37 @@ use harbor::scheduler::Lease;
 use super::{conformance, fixture, server};
 
 #[tokio::test]
+async fn scheduler_uses_read_committed_even_when_connections_start_serializable() {
+    use sqlx::Connection;
+
+    let Some(server) = server::Server::connect().await else {
+        return;
+    };
+    let database = server.database("isolation").await;
+    let mut url = url::Url::parse(database.url()).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", "-c default_transaction_isolation=serializable");
+    let mut independent = sqlx::PgConnection::connect(url.as_str()).await.unwrap();
+    // Check the isolation inside the scheduler's own worker registration transaction.
+    sqlx::query::<sqlx::Postgres>(
+        "ALTER TABLE workers ADD CHECK (current_setting('transaction_isolation') = 'read committed')",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let scheduler = fixture::scheduler(url.as_str(), "isolation");
+    fixture::open(&scheduler).await;
+    let level: String = sqlx::query_scalar("SHOW transaction_isolation")
+        .fetch_one(&mut independent)
+        .await
+        .unwrap();
+    assert_eq!(level, "serializable");
+    independent.close().await.unwrap();
+    scheduler.close().await.unwrap();
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn direct_claim_respects_worker_limit() {
     let Some(server) = server::Server::connect().await else {
         return;

@@ -435,7 +435,11 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_mode_releases_without_failure_stats_or_retry() {
-        let scheduler = Arc::new(scheduler::Memory::new().with_modes([crate::net::Mode::Browser]));
+        let scheduler = Arc::new(
+            scheduler::Memory::new()
+                .with_modes([crate::net::Mode::Browser])
+                .unwrap(),
+        );
         let mut request = crate::net::Request::new("https://example.com")
             .unwrap()
             .with_mode(crate::net::Mode::Browser)

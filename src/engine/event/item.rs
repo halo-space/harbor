@@ -153,20 +153,18 @@ mod tests {
     use crate::middleware::Spec;
     use serde_json::json;
 
-    fn article(title: &str) -> Box<dyn Item> {
+    fn article(title: &str, schema: item::SchemaKey) -> Box<dyn Item> {
         let mut article = item::Map::new(item::Values::from([
             ("code".into(), json!(42)),
             ("title".into(), json!(title)),
         ]));
         *article.id_mut() = uuid::Uuid::now_v7().to_string();
-        article.middlewares_mut().extend([
+        article.state_mut().set_schema(Some(schema));
+        article.middlewares_mut().push(
             Spec::new("dedup")
                 .hook("before_item")
                 .args(json!({"key": ["$item.code"]})),
-            Spec::new("validate")
-                .hook("before_item")
-                .args(json!({"required": ["title"]})),
-        ]);
+        );
         Box::new(article)
     }
 
@@ -174,7 +172,15 @@ mod tests {
     async fn item_dedup_only_commits_stored_items() {
         let dir = std::env::temp_dir().join(format!("harbor-{}", uuid::Uuid::now_v7()));
         let store = Arc::new(item::Jsonl::with_dir(&dir));
-        let registry = Arc::new(middleware::Registry::new());
+        let schemas = Arc::new(item::schema::Store::new());
+        let schema = schemas
+            .register(&json!({"fields": {
+                "title": {"type":"string", "rules":["required"]},
+                "code": {"type":"int"}
+            }}))
+            .unwrap();
+        let article = |title: &str| article(title, schema);
+        let registry = Arc::new(middleware::Registry::with_schemas(schemas));
         let context = Context::trace("task", "trace");
         let submit = |items| handle(items, Some(&context), store.clone(), registry.clone());
         // A closed Store rejects the whole batch without committing its fingerprints.

@@ -109,8 +109,7 @@ where
         engine.assemble(|spider, registry| {
             let validation_error = conflict
                 .map(str::to_owned)
-                .or_else(|| validate_ai(&config, has_ai))
-                .or_else(|| validate_item_functions(spider, &config));
+                .or_else(|| validate_rules(spider, &config, has_ai, registry).err());
             Init {
                 trace_id: config.next_trace_id(),
                 config: Arc::new(config),
@@ -120,6 +119,35 @@ where
             }
         })
     }
+}
+
+fn validate_rules(
+    spider: &impl harbor::Spider,
+    config: &config::Config,
+    has_ai: bool,
+    registry: &middleware::Registry,
+) -> Result<(), String> {
+    if let Some(error) =
+        validate_ai(config, has_ai).or_else(|| validate_item_functions(spider, config))
+    {
+        return Err(error);
+    }
+    let children = config
+        .graph
+        .edges
+        .iter()
+        .filter_map(|edge| edge.request.as_ref());
+    for request in config.spider.start.iter().chain(children) {
+        registry
+            .check_bindings(&request.transport.middlewares, middleware::REQUEST_HOOKS)
+            .map_err(|error| format!("Request node {}: {error}", request.node))?;
+    }
+    for (name, node) in &config.graph.nodes {
+        registry
+            .check_bindings(&node.middlewares, middleware::ITEM_HOOKS)
+            .map_err(|error| format!("Item node {name}: {error}"))?;
+    }
+    Ok(())
 }
 
 fn validate_ai(config: &config::Config, has_ai: bool) -> Option<String> {
@@ -162,6 +190,7 @@ pub(super) fn validate_loaded_message<'a, P>(
     spider: &P,
     has_ai: bool,
     schemas: &crate::item::schema::Store,
+    registry: &middleware::Registry,
 ) -> Result<&'a config::Config, crate::Error>
 where
     P: harbor::Spider,
@@ -169,12 +198,7 @@ where
     let config = message
         .config()
         .map_err(|error| crate::Error::message(error.to_string()))?;
-    if let Some(error) = validate_ai(config, has_ai) {
-        return Err(crate::Error::message(error));
-    }
-    if let Some(error) = validate_item_functions(spider, config) {
-        return Err(crate::Error::message(error));
-    }
+    validate_rules(spider, config, has_ai, registry).map_err(crate::Error::message)?;
     if let Some(item) = &config.item {
         schemas.register(&item.schema).map_err(crate::Error::Item)?;
     }
@@ -207,10 +231,11 @@ where
                 .register(&item.schema)
                 .map_err(crate::Error::Item)?;
         }
-        let snapshot = crate::trace::Snapshot::rules(
+        let mut snapshot = crate::trace::Snapshot::rules(
             self.config.spider.name.clone(),
             self.config.as_ref().clone(),
         );
+        snapshot.sort_binds().map_err(crate::Error::message)?;
         let requests = self
             .config
             .initial_requests(
@@ -388,6 +413,7 @@ graph:
             &validation_spider(),
             false,
             &crate::item::schema::Store::new(),
+            &middleware::Registry::new(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("no AI provider"));
@@ -425,6 +451,7 @@ item:
             &validation_spider(),
             false,
             &crate::item::schema::Store::new(),
+            &middleware::Registry::new(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("not registered"));

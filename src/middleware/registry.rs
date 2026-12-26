@@ -325,6 +325,25 @@ impl Registry {
         Ok(policy)
     }
 
+    pub(crate) fn check_bindings(&self, specs: &[Spec], hooks: &[&str]) -> Result<(), Error> {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let registered = self.read();
+        // Built-in defaults are registered at construction. Do not call user code during validation.
+        for &hook in hooks {
+            for (_, spec) in effective(specs.iter(), hook)? {
+                if !registered.contains_key(&spec.name) {
+                    return Err(Error::InvalidConfig {
+                        name: spec.name.clone(),
+                        message: format!("middleware is not registered for {hook}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(
         &self,
         specs: &[Spec],
@@ -881,7 +900,7 @@ mod tests {
         item.state.middlewares_mut().push(
             Spec::new("validate")
                 .hook("before_item")
-                .args(serde_json::json!({"required": "title"})),
+                .args(serde_json::json!({"required": ["title"]})),
         );
 
         let error = match registry.before_item(Box::new(item), None).await {

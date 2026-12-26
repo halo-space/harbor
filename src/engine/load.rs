@@ -32,9 +32,15 @@ where
     let spider = Arc::clone(spider);
     let schemas = Arc::clone(schemas);
     let registry = Arc::clone(registry);
-    let prepare = move |message: &Message| {
-        let config =
-            super::rules::validate_loaded_message(message, spider.as_ref(), has_ai, &schemas)?;
+    let prepare = move |message: &mut Message, registry: &middleware::Registry| {
+        message.snapshot.sort_binds().map_err(Error::message)?;
+        let config = super::rules::validate_loaded_message(
+            message,
+            spider.as_ref(),
+            has_ai,
+            &schemas,
+            registry,
+        )?;
         config
             .initial_requests_with_topic(
                 &message.task_id,
@@ -45,8 +51,8 @@ where
             .map_err(Error::Config)
     };
     Some(Box::new(move |scheduler, stop| {
-        tokio::spawn(consume(source, stop, move |message| {
-            let requests = prepare(&message);
+        tokio::spawn(consume(source, stop, move |mut message| {
+            let requests = prepare(&mut message, &registry);
             initialize(
                 Arc::clone(&scheduler),
                 message,

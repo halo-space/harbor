@@ -65,6 +65,16 @@ impl Snapshot {
         }
     }
 
+    // A Rust caller may have constructed or edited the configuration after loading it.
+    pub(crate) fn sort_binds(&mut self) -> Result<(), String> {
+        if let Some(config) = &mut self.dsl {
+            for (name, node) in &mut config.graph.nodes {
+                node.sort_binds(name)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.task_id.is_empty() {
             return Err("Trace Snapshot task_id must not be empty".to_string());

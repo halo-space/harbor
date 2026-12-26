@@ -117,7 +117,11 @@ async fn eastmoney_fund_rules_run_full_graph() {
     let downloader = Downloader::new().with_browser(browser);
 
     let mut engine = engine::Engine::new()
-        .with_scheduler(Memory::new().with_modes([Mode::Http, Mode::Browser]))
+        .with_scheduler(
+            Memory::new()
+                .with_modes([Mode::Http, Mode::Browser])
+                .unwrap(),
+        )
         .with_downloader(downloader)
         .with_rules(config)
         .with_spider(|tx| EastMoneySpider { tx })

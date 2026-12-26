@@ -181,6 +181,33 @@ pub enum Bind {
     },
 }
 
+impl Bind {
+    pub(super) fn dependencies(&self) -> impl Iterator<Item = &str> {
+        let (source, steps, vars) = match self {
+            Self::Pipeline { from, transforms } => {
+                (Some(from.as_str()), transforms.as_slice(), None)
+            }
+            Self::Template { vars, .. } => (None, &[][..], Some(vars)),
+        };
+        source
+            .into_iter()
+            .chain(steps.iter().filter_map(|step| {
+                let arg = match step.kind.as_str() {
+                    "add" => "value",
+                    "url_join" => "base_url",
+                    _ => return None,
+                };
+                step.args.get(arg)?.as_str()
+            }))
+            .chain(
+                vars.into_iter()
+                    .flat_map(|vars| vars.values())
+                    .filter_map(|var| var.from.as_deref()),
+            )
+            .filter_map(|path| path.strip_prefix("$binds."))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Transform {
     pub kind: String,

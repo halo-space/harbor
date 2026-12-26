@@ -91,6 +91,89 @@ graph: {nodes: {index: {}}}
 }
 
 #[tokio::test]
+async fn rules_check_active_middleware_before_creating_any_trace() {
+    use crate::engine::load::tests::{Queue, message};
+
+    let config = crate::config::Config::from_yaml(
+        r#"
+spider: {name: books, start: [{node: index, url: "https://example.com/books"}]}
+graph:
+  nodes:
+    index:
+      middlewares:
+        - {name: missing, hook: before_item, key: export}
+    detail: {}
+  edges:
+    - {from: index, kind: request, request: {node: detail, url: /detail}}
+    - {from: index, kind: item}
+item:
+  schema:
+    fields: {title: {type: string}}
+"#,
+    )
+    .unwrap();
+    let engine = || engine::Engine::new().with_spider(Books);
+    let runtime = engine().with_rules(config.clone()).build();
+    let error = runtime.open().await.unwrap_err().to_string();
+    for part in ["index", "missing", "before_item"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(runtime.scheduler().trace_len(), 0);
+    assert_eq!(runtime.scheduler().queued_len(), 0);
+
+    let mut invalid = message("invalid");
+    invalid.snapshot.dsl = Some(config.clone());
+    invalid.validate().unwrap();
+    let mut skipped = message("skipped");
+    let mut config = config;
+    let specs = &mut config.graph.nodes.get_mut("index").unwrap().middlewares;
+    let mut skip = specs[0].clone();
+    skip.skip = true;
+    specs.push(skip);
+    skipped.snapshot.dsl = Some(config);
+    let mut runtime = engine().with_load(Queue::new([invalid, skipped])).build();
+    let (_stop, stopped) = oneshot::channel();
+    let scheduler = runtime.scheduler.clone();
+    runtime.load.take().unwrap()(scheduler.clone(), stopped)
+        .await
+        .unwrap();
+    assert_eq!(scheduler.trace_ids(), ["skipped"]);
+    assert_eq!(scheduler.queued_len(), 1);
+}
+
+#[tokio::test]
+async fn rules_check_start_and_child_request_hooks_including_error_handlers() {
+    use crate::engine::load::tests::message;
+
+    let mut config = message("books").snapshot.dsl.unwrap();
+    let mut child = config.spider.start[0].clone();
+    child
+        .transport
+        .middlewares
+        .push(middleware::Spec::new("child").hook("error_parse"));
+    config.graph.edges.push(
+        serde_json::from_value(serde_json::json!({
+            "from": "index", "kind": "request", "request": child
+        }))
+        .unwrap(),
+    );
+    config.spider.start[0]
+        .transport
+        .middlewares
+        .push(middleware::Spec::new("start").hook("after_download"));
+    for hook in ["after_download", "error_parse"] {
+        let runtime = engine::Engine::new()
+            .with_spider(Books)
+            .with_rules(config.clone())
+            .build();
+        let error = runtime.open().await.unwrap_err().to_string();
+        assert!(error.contains(hook), "{error}");
+        assert_eq!(runtime.scheduler().trace_len(), 0);
+        config.spider.start[0].transport.middlewares.clear();
+    }
+}
+
+#[tokio::test]
 async fn engine_with_load_validates_before_init_and_resolves_topics() {
     use crate::engine::load::tests::{Queue, message};
     use crate::scheduler::Scheduler;

@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.7" }
+halo = { package = "halo-harbor", version = "=0.4.8" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.7", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.8", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.7" }
+worker = { package = "halo-harbor-worker", version = "=0.5.8" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -141,8 +141,11 @@ AI 提取器使用 `worker::Engine::new(config).with_ai(openai)` 注入提供方
 选定静态规则后没有 `with_load` 入口。先设置 `with_load` 再调用 `with_rules`，会在启动时、
 读取第一条配置前报错。常驻 Worker 使用 `.with_load(load)` 接收动态配置。
 
-使用内置 Memory 调度器时，通过 `Config::with_modes(...)` 选择抓取模式。使用外部调度器时，
-只在调度器上配置 `.with_modes(...)`。静态 Rules 和动态加载的任务都按 `spider.topic`、
+抓取模式只在 Scheduler 上配置。Memory、Redis、MySQL 和 PostgreSQL 默认只领取 HTTP 请求。
+`.with_modes([...])?` 替换整个模式集合，重复值自动去重，空列表在配置时直接报错。
+通过 `.with_scheduler(scheduler)` 把配置好的调度器传给 Worker；不传时使用默认 Memory。
+
+静态 Rules 和动态加载的任务都按 `spider.topic`、
 Engine 的 `.with_topic(...)`、`spider.name` 的顺序选择第一个已配置的存储主题。
 
 `with_modes(...)` 只声明可领取的抓取模式，不控制附件下载。使用 `Http::new()` 时只声明
@@ -821,6 +824,10 @@ fields:
 
 ## 7. Binds 派生字段
 
+同一节点的 `binds` 按引用关系计算，与书写顺序无关。例如 `page_url` 引用
+`$binds.page` 时，即使 `page_url` 写在前面，也会先计算 `page`。同一条 pipeline 的
+`transforms` 仍按列表顺序执行。引用不存在的字段或循环引用会在加载配置时报错。
+
 ### 7.1 Pipeline
 
 ```yaml
@@ -942,7 +949,8 @@ request:
 
 省略或填 `[]` 表示不限制。正则只作用于当前入口或这一条 Edge，不传给下一跳。
 在去重前逐条匹配补全后的完整 URL，包括查询参数和 fragment。任意一条命中就放行，
-未命中不入队、不重试，原始行号和字段对应关系不变。无效正则在加载配置时报错。
+未命中不入队、不重试，原始行号和字段对应关系不变。列表中的空字符串、纯空白和
+无效正则会在加载配置时报错，错误中包含对应的下标。
 例如 `/detail/42.html?page=1` 不匹配第一条；如需忽略参数和 fragment，可把末尾的
 `\.html$` 改为 `\.html(?:[?#].*)?$`。YAML 单引号会保留正则中的反斜杠。
 
@@ -1108,6 +1116,12 @@ item:
 - `kind` 表示爬虫如何处理字段：`text`、`image`、`video`、`audio`
 - `type` 表示字段数据类型，例如 `string`、`array`
 
+把 Item 的必填、长度和格式规则写在 `item.schema.fields.<字段名>.rules`。
+内置 `before_item.validate` 默认执行 Schema 校验，不接受校验参数。要跳过该步骤，
+在节点的 `middlewares` 中配置 `{name: validate, hook: before_item, skip: true}`。
+Rust 代码直接产生的 Item 如果没有 Schema，内置校验直接放行；业务校验可用自定义
+`before_item` 中间件实现。提取字段的 `required: true` 只控制提取阶段。
+
 使用 `each` 时，默认按行校验。例如 `title` 声明了 `required`，三行中有一行缺少标题，
 这行计入 `items.validate`，另外两行仍可提交。`item::Map` 和自定义 Rust Item 都适用。
 
@@ -1211,7 +1225,8 @@ let engine = worker::Engine::new(worker::Config::default())
     .with_middleware("language", Language);
 ```
 
-注册后，在需要的请求上使用相同的名称和钩子。把这份配置交给上述 Worker 的 `Load`：
+静态 Rules 和动态 Load 都会在创建 Trace 前检查生效的中间件。只需在执行任务的
+Worker 上注册自定义实现；已跳过的实例不需要注册。下面的配置可交给上述 Worker 的 `Load`：
 
 ```yaml
 spider:
@@ -1399,8 +1414,10 @@ use halo_harbor_contrib::browser::RedisCookieStore;
 let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
 let browser = Browser::new().with_cookie_store(store);
 let downloader = halo::harbor::downloader::Downloader::new().with_browser(browser);
-let config = worker::Config::default().with_modes([Mode::Http, Mode::Browser]);
-let engine = worker::Engine::new(config).with_downloader(downloader);
+let scheduler = halo::harbor::Memory::new().with_modes([Mode::Http, Mode::Browser])?;
+let engine = worker::Engine::new(worker::Config::default())
+    .with_scheduler(scheduler)
+    .with_downloader(downloader);
 ```
 
 自定义 `CookieStore` 时直接实现 `async fn load` 和 `async fn save`，不加

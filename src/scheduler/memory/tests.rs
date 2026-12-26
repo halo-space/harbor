@@ -39,7 +39,7 @@ fn memory_with_lease(lease: scheduler::Lease) -> Memory {
 }
 
 fn browser_memory() -> Memory {
-    let scheduler = Memory::new().with_modes(BROWSER.iter().cloned());
+    let scheduler = Memory::new().with_modes(BROWSER.iter().cloned()).unwrap();
     add_trace(&scheduler);
     scheduler
 }

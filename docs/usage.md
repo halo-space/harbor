@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.7" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.7", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.7" }
+halo = { package = "halo-harbor", version = "=0.4.8" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.8", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.8" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -146,8 +146,12 @@ dynamic configurations. The static builder has no `with_load` method. Calling `w
 `with_load` fails at startup before the first configuration is read. Use `.with_load(load)` on the
 Worker to receive configurations from a queue.
 
-Use `Config::with_modes(...)` for the built-in Memory scheduler. For an injected scheduler, set
-`.with_modes(...)` on the scheduler itself. Loaded tasks use the first configured Store topic in
+Configure capture modes only on the Scheduler. Memory, Redis, MySQL and PostgreSQL claim only
+HTTP requests by default. `.with_modes([...])?` replaces the set, removes duplicates and rejects
+an empty list immediately. Pass the Scheduler to the Worker with `.with_scheduler(scheduler)`.
+Omit it to use the default Memory scheduler.
+
+Loaded tasks use the first configured Store topic in
 this order: DSL `spider.topic`, Engine `.with_topic(...)`, DSL `spider.name`. Static Rules use the same order.
 
 `with_modes(...)` selects eligible capture modes, not attachment downloads. With `Http::new()`,
@@ -927,6 +931,10 @@ Array-valued `request.vals` must match the original URL array length. For exampl
 with codes `["A", "B", "C"]` produces A at index 1 and C at index 3. Mismatched lengths and URL
 values other than strings or null still fail.
 
+Within a node, `binds` follow their dependencies regardless of declaration order. For example,
+`page_url` can reference `$binds.page` even if `page` is declared later. Pipeline transforms
+still run in list order. Missing references and cycles are rejected when loading the rules.
+
 When a `binds` template supplies `request.url`, a null, empty or whitespace-only value in any
 referenced variable skips that row. With `/detail/{code}.html` and `["001", "", "003"]`, only
 `/detail/001.html` and `/detail/003.html` are requested, at `vals.idx` 1 and 3. Other values stay
@@ -974,7 +982,8 @@ request:
 Omit the list or use `[]` to allow all URLs. Patterns apply only to the current start entry or
 edge. Before deduplication, Harbor checks the resolved URL including its query and fragment.
 Any match allows the link. Unmatched links are neither queued nor retried, and the remaining
-rows keep their original indices and values. Invalid patterns fail when loading the configuration.
+rows keep their original indices and values. Empty, whitespace-only or invalid patterns fail
+when loading the configuration. The error identifies the list index.
 For example, `/detail/42.html?page=1` does not match the first pattern. To allow any query or
 fragment, change `\.html$` to `\.html(?:[?#].*)?$`. Single-quoted YAML preserves backslashes.
 
@@ -984,6 +993,12 @@ source. For example, `title: {from: $item.title}` keeps an empty title even if t
 use the same name in `binds`, then `fields`. Use `required` in `item.schema` to reject missing values.
 Rules constructs the Spider's Rust Item via the derived `Item::from_values`, assigns its SchemaKey,
 and calls the built-in `item` function or the edge's `fn`.
+
+Define required fields, lengths, and formats in `item.schema.fields.<field>.rules`.
+The built-in `before_item.validate` runs the schema by default and takes no rule arguments.
+To skip it, add `{name: validate, hook: before_item, skip: true}` to the node's `middlewares`.
+Rust Items without a schema pass through. Use custom `before_item` middleware for business
+checks. An extractor field's `required: true` only applies during extraction.
 
 With `each`, a missing required title filters just that row and increments `items.validate`.
 Other rows can still be submitted, whether you use `item::Map` or a typed Rust Item.
@@ -1094,8 +1109,9 @@ let engine = worker::Engine::new(worker::Config::default())
     .with_middleware("language", Language);
 ```
 
-Register the implementation on the Worker that consumes these rules. Select the same
-name and hook on each request that needs the header:
+Register custom implementations on the Worker that runs the rules. Both static rules and
+rules from `Load` check active middleware before creating a Trace. Skipped instances need
+no registration. Use the same name and hook on each request that needs the header:
 
 ```yaml
 spider:
@@ -1275,8 +1291,8 @@ The executable depends directly on `fastrace` to install a Reporter. For a Worke
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.7" }
-worker = { package = "halo-harbor-worker", version = "=0.5.7", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.8" }
+worker = { package = "halo-harbor-worker", version = "=0.5.8", features = ["runtime-tracing"] }
 ```
 
 The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`
@@ -1525,8 +1541,10 @@ use halo_harbor_contrib::browser::RedisCookieStore;
 let store = RedisCookieStore::new("redis://127.0.0.1:6379")?;
 let browser = Browser::new().with_cookie_store(store);
 let downloader = halo::harbor::downloader::Downloader::new().with_browser(browser);
-let config = worker::Config::default().with_modes([Mode::Http, Mode::Browser]);
-let engine = worker::Engine::new(config).with_downloader(downloader);
+let scheduler = halo::harbor::Memory::new().with_modes([Mode::Http, Mode::Browser])?;
+let engine = worker::Engine::new(worker::Config::default())
+    .with_scheduler(scheduler)
+    .with_downloader(downloader);
 ```
 
 For a custom `CookieStore`, implement `async fn load` and `async fn save` directly, without
@@ -1552,10 +1570,9 @@ the document height has not grown for that many rounds. Without `scroll`, Browse
 `scroll` is Browser-only; HTTP rejects it during configuration or download rather than silently ignoring it.
 HTML next-page links remain ordinary Rules pagination: extract the link with a CSS field and create the
 next Request through `when` and a Request edge. API pagination uses the same edge flow with JSON fields.
-Memory uses the internal identity `local`, defaults to HTTP mode, and can replace its capability set
-with `Memory::with_modes(...)`; it does not register or heartbeat. Redis, MySQL, and PostgreSQL require stable Worker
-ID, host, and version values on the Scheduler, while `with_modes(...)` freezes their capture
-capabilities. Missing metadata or an empty mode set is rejected during Scheduler configuration/open.
+Memory uses the internal identity `local` and does not register or heartbeat. For Redis, MySQL,
+and PostgreSQL, set the Worker ID, host, and version on the Scheduler before opening it.
+All four schedulers reject an empty mode list immediately in `with_modes`.
 
 Media normalization does not download files by itself. Choose one source of attachment settings:
 

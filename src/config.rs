@@ -588,7 +588,12 @@ graph: {nodes: {index: {}}}
 
     #[test]
     fn invalid_start_and_edge_patterns_are_rejected_while_loading_rules() {
-        for (start, child) in [("['ok', '(']", "[]"), ("[]", "['ok', '(']")] {
+        for (start, child) in [
+            ("['ok', '(']", "[]"),
+            ("[]", "['ok', '(']"),
+            ("['ok', '']", "[]"),
+            ("[]", "['ok', '   ']"),
+        ] {
             let yaml = format!(
                 r#"
 spider:
@@ -670,6 +675,19 @@ graph:
     }
 
     #[test]
+    fn rules_reject_field_constraints_on_validate_middleware() {
+        let rules = RULES.replace(
+            "      binds: {}",
+            "      middlewares:\n        - {name: validate, hook: before_item, args: {required: [code]}}",
+        );
+        let error = Config::from_yaml(&rules).unwrap_err().to_string();
+        assert!(
+            error.contains("validate") && error.contains("item.schema.fields"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn missing_start_spec_node_is_rejected() {
         let rules = RULES.replace("    - node: index", "    - node: missing");
         let error = Config::from_yaml(&rules).unwrap_err();
@@ -722,14 +740,98 @@ graph:
     }
 
     #[test]
-    fn bind_forward_reference_is_rejected() {
+    fn bind_forward_reference_is_evaluated_in_dependency_order() {
         let rules = RULES.replace(
             "      binds: {}",
             "      binds:\n        first:\n          kind: pipeline\n          from: $binds.second\n        second:\n          kind: pipeline\n          from: $response.url",
         );
-        let error = Config::from_yaml(&rules).unwrap_err();
+        let config = Config::from_yaml(&rules).unwrap();
+        assert!(
+            config.graph.nodes["index"]
+                .binds
+                .keys()
+                .map(String::as_str)
+                .eq(["second", "first"])
+        );
+        let error = Config::from_yaml(&rules.replace("from: $response.url", "from: $binds.first"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("index") && error.contains("first -> second -> first"),
+            "{error}"
+        );
+        let error = Config::from_yaml(&rules.replace("$binds.second", "$binds.first"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("first -> first"), "{error}");
+        let error = Config::from_yaml(&rules.replace("$binds.second", "$binds.absent"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("undefined value reference: $binds.absent"),
+            "{error}"
+        );
+    }
 
-        assert!(error.to_string().contains("$binds.second"));
+    #[test]
+    fn binds_follow_template_and_transform_dependencies_after_snapshot_restore() {
+        let rules = RULES.replace(
+            "      binds: {}",
+            r#"
+      binds:
+        link:
+          kind: pipeline
+          from: $binds.path
+          transforms: [{kind: url_join, base_url: $binds.base}]
+        path:
+          kind: template
+          template: "/list?p={p}&copy={copy}"
+          vars: {p: {from: $binds.next_page}, copy: {from: $binds.next_page}}
+        next_page:
+          kind: pipeline
+          from: $vals.page
+          transforms: [{kind: add, value: $binds.step}]
+        base: {kind: pipeline, from: $response.url}
+        step: {kind: pipeline, from: $vals.step}
+"#,
+        );
+        let mut config = Config::from_yaml(&rules).unwrap();
+        let node = config.graph.nodes.get_mut("index").unwrap();
+        assert!(node.binds.keys().map(String::as_str).eq([
+            "step",
+            "next_page",
+            "path",
+            "base",
+            "link"
+        ]));
+        node.binds.reverse();
+        config.validate().unwrap();
+        let snapshot = crate::trace::Snapshot::rules("books", config);
+        let encoded = serde_json::to_value(snapshot).unwrap();
+        assert!(encoded["dsl"]["graph"]["nodes"]["index"]["binds"].is_object());
+        let restored: crate::trace::Snapshot = serde_json::from_value(encoded).unwrap();
+        restored.validate().unwrap();
+        let config = restored.dsl.unwrap();
+        let binds = &config.graph.nodes["index"].binds;
+        for (dependency, dependent) in [
+            ("step", "next_page"),
+            ("next_page", "path"),
+            ("path", "link"),
+            ("base", "link"),
+        ] {
+            assert!(
+                binds.get_index_of(dependency).unwrap() < binds.get_index_of(dependent).unwrap()
+            );
+        }
+        for (from, to) in [
+            ("$vals.step", "$binds.path"),
+            ("$response.url", "$binds.link"),
+        ] {
+            let error = Config::from_yaml(&rules.replace(from, to))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("cyclic binds"), "{error}");
+        }
     }
 
     #[test]

@@ -10,6 +10,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct Articles(harbor::Tx, String);
 
+struct CheckTitle;
+
+#[async_trait::async_trait]
+impl harbor::middleware::Middleware for CheckTitle {
+    async fn before_item(
+        &self,
+        item: Box<dyn harbor::Item>,
+        _: &Spec,
+    ) -> Result<Next<Box<dyn harbor::Item>>, harbor::middleware::Error> {
+        let article = item.downcast_ref::<harbor::item::Map>().unwrap();
+        if article.fields()["title"] == "" {
+            return Ok(Next::Skip);
+        }
+        Ok(Next::Continue(item))
+    }
+}
+
 impl harbor::Spider for Articles {
     type Item = harbor::item::Map;
 
@@ -39,9 +56,7 @@ impl harbor::Spider for Articles {
                     .key("by_title")
                     .hook("before_item")
                     .args(json!({"key": ["$item.title"]})),
-                Spec::new("validate")
-                    .hook("before_item")
-                    .args(json!({"required": ["title"]})),
+                Spec::new("check_title").hook("before_item").order(200),
             ]);
             item
         };
@@ -79,6 +94,7 @@ async fn item_dedup_only_records_successful_submissions_per_rule() {
         .with_spider(move |tx| Articles(tx, task))
         .with_topic("articles")
         .with_store(store)
+        .with_middleware("check_title", CheckTitle)
         .with_middleware(
             "dedup",
             Dedup::new(&url, Options::new(10_000, 0.001).unwrap()).unwrap(),

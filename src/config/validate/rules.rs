@@ -147,7 +147,9 @@ fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
         }
     }
 
-    let mut available_bind = HashSet::new();
+    // Rust callers can also construct or edit a graph without deserializing it.
+    node.bind_order(name).map_err(Error::Message)?;
+    let available_bind = node.binds.keys().map(String::as_str).collect();
     for (bind_name, bind) in &node.binds {
         match bind {
             graph::rules::Bind::Pipeline { from, transforms } => {
@@ -202,7 +204,6 @@ fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
                 }
             }
         }
-        available_bind.insert(bind_name.as_str());
     }
     Ok(())
 }

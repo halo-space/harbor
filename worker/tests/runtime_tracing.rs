@@ -18,7 +18,7 @@ async fn worker_samples_only_when_requested() {
         Some(Tracing::sample(0.0).unwrap()),
     ] {
         // A mode mismatch stops the long-running Worker after one claim, without network or signals.
-        let scheduler = Memory::new().with_modes([Mode::Browser]);
+        let scheduler = Memory::new().with_modes([Mode::Browser]).unwrap();
         let mut request = Request::new("https://example.com/")
             .unwrap()
             .with_mode(Mode::Browser);

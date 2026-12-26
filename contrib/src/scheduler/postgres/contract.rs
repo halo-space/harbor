@@ -176,7 +176,7 @@ impl Postgres {
             .after_connect(|connection, _| {
                 Box::pin(async move {
                     sqlx::query::<SqlPostgres>(
-                        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
                     )
                     .execute(connection)
                     .await?;

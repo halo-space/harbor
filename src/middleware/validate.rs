@@ -92,28 +92,22 @@ impl Middleware for Validate {
     async fn before_item(
         &self,
         item: Box<dyn crate::item::Item>,
-        spec: &Spec,
+        _spec: &Spec,
     ) -> Result<Next<Box<dyn crate::item::Item>>, Error> {
+        let Some(key) = item.state().schema() else {
+            return Ok(Next::Continue(item));
+        };
         let value = serde_json::to_value(item.as_ref())
             .map_err(|error| Error::Message(format!("item cannot be serialized: {error}")))?;
-
-        if let Some(key) = item.state().schema() {
-            match self
-                .schemas
-                .validate(key, &value)
-                .await
-                .map_err(|error| Error::Message(error.to_string()))?
-            {
-                crate::item::schema::Output::Valid => {}
-                crate::item::schema::Output::Invalid(_) => {
-                    return Ok(Next::Skip);
-                }
-            }
-        } else if required_field_is_missing(&value, &spec.args) {
-            return Ok(Next::Skip);
+        match self
+            .schemas
+            .validate(key, &value)
+            .await
+            .map_err(|error| Error::Message(error.to_string()))?
+        {
+            crate::item::schema::Output::Valid => Ok(Next::Continue(item)),
+            crate::item::schema::Output::Invalid(_) => Ok(Next::Skip),
         }
-
-        Ok(Next::Continue(item))
     }
 }
 
@@ -132,30 +126,10 @@ pub(super) fn check(spec: &Spec) -> Result<(), Error> {
             "hook must be before_scheduler, before_download, after_download, before_parse, or before_item",
         ));
     }
-    if spec.skip {
-        return Ok(());
-    }
-    let Some(args) = spec.args.as_object() else {
-        if spec.args.is_null() {
-            return Ok(());
-        }
-        return Err(invalid_config("args must be an object"));
-    };
-    if args.keys().any(|name| name != "required") {
-        return Err(invalid_config("only required is supported"));
-    }
-    if let Some(required) = args.get("required") {
-        let values = required
-            .as_array()
-            .ok_or_else(|| invalid_config("required must be an array of field names"))?;
-        if values
-            .iter()
-            .any(|value| value.as_str().is_none_or(|value| value.trim().is_empty()))
-        {
-            return Err(invalid_config(
-                "required must contain non-empty field names",
-            ));
-        }
+    if !spec.args.is_null() && !spec.args.as_object().is_some_and(|args| args.is_empty()) {
+        return Err(invalid_config(
+            "validate accepts no arguments; define Item rules in item.schema.fields",
+        ));
     }
     Ok(())
 }
@@ -164,28 +138,6 @@ fn invalid_config(message: &str) -> Error {
     Error::InvalidConfig {
         name: "validate".to_string(),
         message: message.to_string(),
-    }
-}
-
-fn required_field_is_missing(value: &serde_json::Value, args: &serde_json::Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return true;
-    };
-    args.get("required")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .any(|name| object.get(name).is_none_or(value_is_empty))
-}
-
-fn value_is_empty(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => true,
-        serde_json::Value::String(value) => value.is_empty(),
-        serde_json::Value::Array(value) => value.is_empty(),
-        serde_json::Value::Object(value) => value.is_empty(),
-        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
     }
 }
 
@@ -271,17 +223,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validate_takes_no_field_rules_on_any_hook() {
+        let spec = Spec::new("validate");
+        check(&spec.clone().args(serde_json::json!({}))).unwrap();
+        check(&spec.clone().skip()).unwrap();
+        for hook in [
+            "before_scheduler",
+            "before_download",
+            "after_download",
+            "before_parse",
+            "before_item",
+        ] {
+            let invalid = spec
+                .clone()
+                .hook(hook)
+                .args(serde_json::json!({"required": ["value"]}));
+            assert!(
+                check(&invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("item.schema.fields")
+            );
+            assert!(check(&invalid.skip()).is_err());
+        }
+    }
+
     #[tokio::test]
-    async fn skips_item_when_required_field_is_missing() {
+    async fn item_without_schema_passes_through() {
         let item = Box::new(TestItem {
             state: crate::item::State::default(),
             value: None,
         });
-        let spec = Spec::new("validate").args(serde_json::json!({"required": ["value"]}));
+        let spec = Spec::new("validate");
 
         let next = Validate::default().before_item(item, &spec).await.unwrap();
 
-        assert!(matches!(next, Next::Skip));
+        assert!(matches!(next, Next::Continue(_)));
     }
 
     #[tokio::test]

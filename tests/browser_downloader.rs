@@ -355,7 +355,9 @@ async fn engine_routes_http_and_browser_requests_together() {
         .with_idle_timeout(Duration::from_secs(30))
         .unwrap();
     let downloader = Downloader::new().with_browser(browser);
-    let scheduler = halo::harbor::Memory::new().with_modes([Mode::Http, Mode::Browser]);
+    let scheduler = halo::harbor::Memory::new()
+        .with_modes([Mode::Http, Mode::Browser])
+        .unwrap();
     let mut engine = engine::Engine::new()
         .with_scheduler(scheduler)
         .with_downloader(downloader)

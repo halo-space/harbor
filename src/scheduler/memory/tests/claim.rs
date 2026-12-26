@@ -5,11 +5,20 @@ async fn open_accepts_the_local_worker_and_default_http_mode() {
     memory().open(8).await.unwrap();
 }
 
-#[tokio::test]
-async fn open_rejects_an_empty_worker_capability_set() {
-    let result = Memory::new().with_modes(std::iter::empty()).open(8).await;
+#[test]
+fn modes_reject_an_empty_set_before_open() {
+    assert!(Memory::new().with_modes([]).is_err());
+}
 
-    assert!(result.is_err());
+#[test]
+fn modes_replace_the_http_default_and_remove_duplicates() {
+    use net::Mode::{Browser, Http};
+    let scheduler = Memory::new();
+    assert_eq!(scheduler.modes, [Http]);
+    let scheduler = scheduler.with_modes([Browser, Browser]).unwrap();
+    assert_eq!(scheduler.modes, [Browser]);
+    let scheduler = scheduler.with_modes([Http, Browser, Http]).unwrap();
+    assert_eq!(scheduler.modes, [Http, Browser]);
 }
 
 #[tokio::test]
@@ -244,7 +253,9 @@ async fn pending_check_includes_compatible_processing_work() {
 
 #[tokio::test]
 async fn claim_uses_the_configured_modes_and_local_worker_identity() {
-    let scheduler = Memory::new().with_modes([net::Mode::Http, net::Mode::Browser]);
+    let scheduler = Memory::new()
+        .with_modes([net::Mode::Http, net::Mode::Browser])
+        .unwrap();
     add_trace(&scheduler);
     let http = request("https://example.com/http");
     let browser = request("https://example.com/browser").with_mode(net::Mode::Browser);

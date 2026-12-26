@@ -7,7 +7,7 @@ use crate::graph::rules::{Bind, Transform, ValueRef};
 use crate::utils::template::{self, Part};
 use crate::{graph, net};
 
-/// 按声明顺序计算 bind，后一个 bind 可以引用前一个 bind。
+/// 使用加载配置时排好的依赖顺序，同一页的每个 bind 只计算一次。
 pub(super) fn evaluate(
     node: &graph::node::Config,
     request: &net::Request,

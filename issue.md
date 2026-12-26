@@ -116,14 +116,12 @@
 当前实现：
 
 - `Memory::new()` 默认只声明 HTTP 能力。
-- Worker 默认 Downloader 同时包含 HTTP 和 Browser Downloader。
-- Worker 配置通过 `download_modes` 声明默认 Memory Scheduler 支持的下载模式。
+- 只在 Scheduler 上声明可领取的抓取模式，使用者确保 Downloader 支持所选模式。
 
 相关代码：
 
 - `src/scheduler/memory.rs`
 - `worker/src/builder.rs`
-- `worker/src/config.rs`
 
 问题：
 
@@ -131,13 +129,14 @@ DSL 生成 Browser Request 后，默认 Memory Scheduler 不会领取，Request 
 
 修复方向：
 
-默认 Worker 使用 HTTP；需要 Browser 时通过 `Config::with_modes([Mode::Http, Mode::Browser])` 显式开启。用户传入自定义 Scheduler 后，由自定义 Scheduler 自己管理能力范围。
+默认 Worker 使用只领取 HTTP 的 Memory；同时抓取两种模式时，使用
+`Memory::new().with_modes([Mode::Http, Mode::Browser])?` 并通过 `.with_scheduler(...)` 注入。
 
 验证：
 
 - HTTP Worker 不领取 Browser Request。
 - Browser Worker 可以领取 Browser Request。
-- 默认 Worker 的 `download_modes` 与 Memory Scheduler 能力保持一致。
+- 替换 Scheduler 后，只按新 Scheduler 声明的模式领取。
 
 ### 4. Request 状态编码与数字状态约定不一致
 
@@ -818,8 +817,8 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 ### P3
 
 - [x] 40. 命名：IDLE_INTERVAL、TIMEOUT_MILLIS、MAX_BODY_BYTES、NAMESPACE；
-  统一 Worker 和 Scheduler 的 with_modes，Redis Store 的 with_namespace 改为链式。
-  Worker 自带模式仅影响 Memory，外部 Scheduler 自己声明能力。同步示例和手册。
+  Scheduler 通过 `with_modes` 声明抓取模式，Redis Store 的 `with_namespace` 改为链式。
+  同步示例和手册。
 - [x] 41. 动态初始化重复组装，task_initializer 与 init_task 分工不清。合并公共路径；
   增加通过构建入口的测试，不仅测试内部函数。
 - [x] 42. Browser 运行错误被标成 HTTP 配置错误。区分配置错误和驱动运行错误。
@@ -1111,6 +1110,43 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   保留原行号与参数。无效正则在加载配置时报错。独立消费者使用 Redis Load、Scheduler、
   Worker 和 Redis Store 实测：Rust 官网安全页的 27 条网页候选链接中，26 条被过滤，
   第 34 行 Rust 手册链接抓取成功，写入 1 条包含原行号、标题和 URL 的 Item。
+
+## 独立消费者复查（106 至 113）
+
+### P1
+
+- [x] 106. 同一节点的 `binds` 按依赖排序，DSL 和快照保持原结构。加载和恢复时处理
+  pipeline 来源、`add.value`、`url_join.base_url` 和模板变量的引用，拒绝缺失引用和循环。
+  独立消费者将 `link` 写在 `next_page` 之前，使用 Memory、Redis、MySQL、PostgreSQL
+  分别抓取 GitHub 公开列表前两页，每种调度均向 Redis 写入 2 条 Item，页码与请求 URL 一致。
+  MySQL 和 PostgreSQL 各 2 条 Request 全部为 done。
+- [x] 107. Worker、contrib 的范围依赖可能解析到不匹配的核心版本。两个包均已精确锁定
+  配套核心，Cargo 元数据和本地打包后的两份清单均验证为 `=0.4.7`。已发布的历史包不变。
+- [x] 108. 静态 Rules 和动态 Load 在创建 Trace 前检查生效的 Request、Item 中间件注册；
+  Spider 生命周期在启动时检查，跳过的实例无需注册。独立消费者实测：列表节点的 Item
+  中间件拼错时 0 Trace、0 请求；修正后抓取 Rust 官网列表和详情，Redis 写入 1 条 Item。
+  已验证动态 Load 跳过错误配置后继续处理下一条，不要求生产端注册实现。
+
+### P2
+
+- [x] 109. Item 字段规则统一由 `item.schema.fields` 声明。DSL 和 Rust 的内置 `validate`
+  均不接受规则参数；无 Schema 的 Rust Item 直接放行，业务校验使用自定义中间件。
+  独立消费者实测 Rust 官网：缺少必填 code 时 Request 完成，`items.validate` 增加 1，
+  Redis 写入 0 条；`skip: true` 时写入 1 条。提取阶段的 `required: true` 不变。
+- [x] 110. PostgreSQL 使用会话级设置。真实 PostgreSQL 17 默认隔离为 repeatable read，
+  即使连接参数指定 serializable，Scheduler 注册事务实测为 read committed，独立连接仍为
+  serializable。
+- [x] 111. `allow_url_pattern` 加载时拒绝空串和纯空白，保留省略、空列表及显式 `.*`
+  的原语义。起始请求和子请求均已覆盖，独立消费者确认错误包含 `allow_url_pattern[1]`。
+
+### P3
+
+- [x] 112. 只通过 Scheduler 的 `.with_modes(...)?` 配置可领取的抓取模式。默认 HTTP，
+  重复模式去重，空列表立即报错。独立消费者实测 Memory、Redis、MySQL 和 PostgreSQL：
+  同一队列内默认实例只领取 HTTP，显式配置两次 Browser 的实例只领取 Browser，结算后均无待处理请求。
+  真实 Chrome 的混合抓取测试通过。附件下载配置不变。
+- [x] 113. 保留 Rust 1.97.0 的完整检查，增加独立 stable Clippy 任务。
+  本地 Rust 1.101.0 全工作区全特性 Clippy 通过，工作流已解析检查，尚未推送执行。
 
 ## 外部验收测试
 

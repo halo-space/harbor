@@ -42,6 +42,11 @@ mod patterns {
             .iter()
             .enumerate()
             .map(|(index, expr)| {
+                if expr.trim().is_empty() {
+                    return Err(D::Error::custom(format!(
+                        "invalid allow_url_pattern[{index}]: pattern cannot be blank"
+                    )));
+                }
                 Regex::new(expr).map_err(|error| {
                     D::Error::custom(format!("invalid allow_url_pattern[{index}]: {error}"))
                 })

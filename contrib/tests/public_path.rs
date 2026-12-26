@@ -6,6 +6,27 @@ use halo_harbor_contrib::scheduler::postgres::Postgres;
 #[cfg(feature = "redis")]
 use halo_harbor_contrib::store::redis::Redis;
 
+#[cfg(all(feature = "redis", feature = "mysql", feature = "postgres"))]
+#[test]
+fn schedulers_reject_empty_modes_before_open() -> Result<(), harbor::scheduler::Error> {
+    use halo_harbor_contrib::scheduler::{mysql::MySql, redis::Redis};
+    use harbor::Memory;
+
+    assert!(Memory::new().with_modes([]).is_err());
+    assert!(Redis::new("redis://127.0.0.1/")?.with_modes([]).is_err());
+    assert!(
+        MySql::new("mysql://127.0.0.1/harbor")?
+            .with_modes([])
+            .is_err()
+    );
+    assert!(
+        Postgres::new("postgres://127.0.0.1/harbor")?
+            .with_modes([])
+            .is_err()
+    );
+    Ok(())
+}
+
 #[cfg(feature = "redis")]
 #[test]
 fn redis_item_store_uses_the_public_contrib_path() {

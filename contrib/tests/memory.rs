@@ -5,7 +5,9 @@ use harbor::Memory;
 use harbor::scheduler::Lease;
 
 fn new() -> Memory {
-    Memory::new().with_modes([harbor::net::Mode::Http, harbor::net::Mode::Browser])
+    Memory::new()
+        .with_modes([harbor::net::Mode::Http, harbor::net::Mode::Browser])
+        .unwrap()
 }
 
 fn short_lease() -> Memory {

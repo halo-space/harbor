@@ -12,6 +12,16 @@ env:
   CRAWLER_REDIS_URL: redis://127.0.0.1:6379
 
 jobs:
+  stable:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - name: Check workspace on stable Rust
+      run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
   build:
     runs-on: ubuntu-latest
 

@@ -419,6 +419,22 @@ impl DedupSpider {
 #[macros::harbor]
 struct ValidateItemSpider;
 
+struct CheckTitle;
+
+#[async_trait]
+impl Middleware for CheckTitle {
+    async fn before_item(
+        &self,
+        item: Box<dyn Item>,
+        _: &Spec,
+    ) -> Result<middleware::Next<Box<dyn Item>>, middleware::Error> {
+        if item.downcast_ref::<TestItem>().unwrap().title.is_none() {
+            return Ok(middleware::Next::Skip);
+        }
+        Ok(middleware::Next::Continue(item))
+    }
+}
+
 #[macros::harbor]
 impl ValidateItemSpider {
     fn name(&self) -> &str {
@@ -429,11 +445,7 @@ impl ValidateItemSpider {
         let item = TestItem {
             state: halo::harbor::item::State::default(),
             title: None,
-            middlewares: vec![
-                Spec::new("validate")
-                    .hook("before_item")
-                    .args(serde_json::json!({"required": ["title"]})),
-            ],
+            middlewares: Vec::new(),
         };
         self.tx.item(vec![item]).await
     }
@@ -779,7 +791,7 @@ async fn dedup_skips_duplicate_request_and_memory_accumulates_stats() {
 }
 
 #[tokio::test]
-async fn item_validate_skip_does_not_fail_current_request() {
+async fn custom_item_validate_skip_does_not_fail_current_request() {
     let records = Arc::new(Mutex::new(Vec::new()));
     let scheduler = RecordingScheduler::new(records.clone());
     init_run(&scheduler).await;
@@ -791,6 +803,7 @@ async fn item_validate_skip_does_not_fail_current_request() {
         .with_scheduler(scheduler)
         .with_downloader(StatusDownload { status: 200 })
         .with_spider(ValidateItemSpider::new())
+        .with_middleware("validate", CheckTitle)
         .build();
 
     engine.idle().await.unwrap();

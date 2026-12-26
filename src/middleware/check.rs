@@ -1,16 +1,14 @@
 use super::{Error, Spec};
 
-const HOOKS: &[&str] = &[
-    "before_spider",
-    "after_spider",
+pub(crate) const SPIDER_HOOKS: &[&str] = &["before_spider", "after_spider"];
+pub(crate) const ITEM_HOOKS: &[&str] = &["before_item", "error_item"];
+pub(crate) const REQUEST_HOOKS: &[&str] = &[
     "before_scheduler",
     "before_download",
     "after_download",
     "before_parse",
-    "before_item",
     "error_download",
     "error_parse",
-    "error_item",
 ];
 
 /// Validates one middleware specification without executing a crawler task.
@@ -22,7 +20,9 @@ pub fn check(spec: &Spec) -> Result<(), Error> {
         });
     }
     if let Some(hook) = spec.hook.as_deref()
-        && !HOOKS.contains(&hook)
+        && ![SPIDER_HOOKS, ITEM_HOOKS, REQUEST_HOOKS]
+            .iter()
+            .any(|hooks| hooks.contains(&hook))
     {
         return Err(invalid(spec, &format!("unsupported hook: {hook}")));
     }
@@ -53,7 +53,7 @@ pub fn check(spec: &Spec) -> Result<(), Error> {
 pub(crate) fn check_spider(spec: &Spec) -> Result<(), Error> {
     check(spec)?;
     if let Some(hook) = spec.hook.as_deref()
-        && !matches!(hook, "before_spider" | "after_spider")
+        && !SPIDER_HOOKS.contains(&hook)
     {
         return Err(invalid(spec, &format!("Spider cannot use hook: {hook}")));
     }
@@ -63,10 +63,7 @@ pub(crate) fn check_spider(spec: &Spec) -> Result<(), Error> {
 pub(crate) fn check_request(spec: &Spec) -> Result<(), Error> {
     check(spec)?;
     if let Some(hook) = spec.hook.as_deref()
-        && matches!(
-            hook,
-            "before_item" | "error_item" | "before_spider" | "after_spider"
-        )
+        && !REQUEST_HOOKS.contains(&hook)
     {
         return Err(invalid(spec, &format!("Request cannot use hook: {hook}")));
     }

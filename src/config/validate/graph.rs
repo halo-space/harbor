@@ -21,7 +21,7 @@ pub(super) fn check(config: &graph::Config, item_configured: bool) -> Result<(),
                 ))
             })?;
             if let Some(hook) = spec.hook.as_deref()
-                && !matches!(hook, "before_item" | "error_item")
+                && !crate::middleware::ITEM_HOOKS.contains(&hook)
             {
                 return Err(config::Error::Message(format!(
                     "node {name} Item middleware {} must use before_item or error_item",

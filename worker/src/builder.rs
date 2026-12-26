@@ -20,13 +20,11 @@ pub struct Engine<S = harbor::scheduler::Memory, D = Downloader, P = RulesSpider
 
 impl Engine<harbor::scheduler::Memory, Downloader, RulesSpider, Jsonl> {
     pub fn new(config: Config) -> Self {
-        let scheduler = harbor::scheduler::Memory::new().with_modes(config.download_modes.clone());
         #[cfg(feature = "browser")]
         let downloader = downloader(&config);
         #[cfg(not(feature = "browser"))]
         let downloader = Downloader::new();
         let engine = engine::Engine::new()
-            .with_scheduler(scheduler)
             .with_downloader(downloader)
             .with_store(Jsonl::with_dir(&config.store_dir))
             .with_spider(rules);

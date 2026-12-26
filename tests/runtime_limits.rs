@@ -48,7 +48,7 @@ impl ClaimScheduler {
     }
 
     fn with_modes(mut self, modes: impl IntoIterator<Item = net::Mode>) -> Self {
-        self.inner = halo::harbor::Memory::new().with_modes(modes);
+        self.inner = halo::harbor::Memory::new().with_modes(modes).unwrap();
         self
     }
 

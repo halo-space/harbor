@@ -45,7 +45,7 @@ async fn x_profile_rules_fetch_posts_and_items() {
     let downloader = Downloader::new().with_browser(browser);
 
     let mut engine = engine::Engine::new()
-        .with_scheduler(Memory::new().with_modes([Mode::Browser]))
+        .with_scheduler(Memory::new().with_modes([Mode::Browser]).unwrap())
         .with_downloader(downloader)
         .with_rules(config)
         .with_spider(|tx| XProfileSpider { tx })

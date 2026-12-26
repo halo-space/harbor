@@ -14,17 +14,27 @@ where
         r#"
 spider:
   name: conformance-rules
-  start: [{node: index, url: https://example.com/rules/start}]
+  start: [{node: index, url: https://example.com/rules/start, vals: {page: 1}}]
 graph:
   nodes:
-    index: {}
-    detail: {}
+    index:
+      binds:
+        link:
+          kind: template
+          template: "https://example.com/rules/list?page={p}"
+          vars: {p: {from: "$binds.next_page"}}
+        next_page:
+          kind: pipeline
+          from: "$vals.page"
+          transforms: [{kind: add, value: 1}]
+    page: {}
   edges:
     - from: index
       kind: request
       request:
-        node: detail
-        url: https://example.com/rules/detail
+        node: page
+        url: {from: "$binds.link"}
+        vals: {page: {from: "$binds.next_page"}}
 "#,
     )
     .unwrap();
@@ -240,6 +250,10 @@ impl downloader::Download for Download {
     }
 
     async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
+        if request.node_key() == "page" {
+            assert_eq!(request.url, "https://example.com/rules/list?page=2");
+            assert_eq!(request.vals["page"], 2);
+        }
         self.fetched.fetch_add(1, Ordering::SeqCst);
         let mut response = net::Response::new(request, net::StatusCode(200), Vec::new());
         response.reason = Some("OK".to_string());

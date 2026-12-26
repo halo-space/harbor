@@ -49,14 +49,23 @@ impl Memory {
         Ok(self)
     }
 
-    pub fn with_modes(mut self, modes: impl IntoIterator<Item = net::Mode>) -> Self {
+    /// Replaces the HTTP-only default with the capture modes eligible for claims.
+    pub fn with_modes(
+        mut self,
+        modes: impl IntoIterator<Item = net::Mode>,
+    ) -> Result<Self, scheduler::Error> {
         self.modes.clear();
         for mode in modes {
             if !self.modes.contains(&mode) {
                 self.modes.push(mode);
             }
         }
-        self
+        if self.modes.is_empty() {
+            return Err(scheduler::Error::Message(
+                "worker modes must not be empty".to_string(),
+            ));
+        }
+        Ok(self)
     }
 
     pub fn queued_len(&self) -> usize {
@@ -149,7 +158,6 @@ impl scheduler::Scheduler for Memory {
     }
 
     async fn open(&self, _concurrency: usize) -> Result<(), scheduler::Error> {
-        validate_worker(LOCAL_WORKER, &self.modes)?;
         Ok(())
     }
 
@@ -355,20 +363,6 @@ impl scheduler::Scheduler for Memory {
     }
 }
 
-fn validate_worker(worker_id: &str, modes: &[net::Mode]) -> Result<(), scheduler::Error> {
-    if worker_id.trim().is_empty() {
-        return Err(scheduler::Error::Message(
-            "worker_id must not be empty".to_string(),
-        ));
-    }
-    if modes.is_empty() {
-        return Err(scheduler::Error::Message(
-            "worker modes must not be empty".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 impl scheduler::Init for Memory {
     fn initializes_run(&self) -> bool {
         true
@@ -377,7 +371,7 @@ impl scheduler::Init for Memory {
     async fn init(
         &self,
         trace_id: String,
-        snapshot: trace::Snapshot,
+        mut snapshot: trace::Snapshot,
         requests: Vec<net::Request>,
     ) -> Result<(), scheduler::Error> {
         if trace_id.is_empty() {
@@ -386,7 +380,8 @@ impl scheduler::Init for Memory {
             ));
         }
         snapshot
-            .validate()
+            .sort_binds()
+            .and_then(|()| snapshot.validate())
             .map_err(|message| scheduler::Error::InvalidTrace {
                 id: trace_id.clone(),
                 message,
