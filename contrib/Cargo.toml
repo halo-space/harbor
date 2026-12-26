@@ -64,3 +64,4 @@ required-features = ["postgres"]
 
 [dev-dependencies]
 rustls = { workspace = true }
+serde_json = { workspace = true }
