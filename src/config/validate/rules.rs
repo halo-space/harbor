@@ -309,14 +309,13 @@ fn check_value(
     allow_item: bool,
 ) -> Result<(), Error> {
     match (&value.from, &value.value) {
-        (Some(from), None) if allow_item && from.starts_with("$item.") => {
-            if from.trim_start_matches("$item.").is_empty() {
-                Err(Error::Message(format!(
-                    "node {node} contains invalid item value reference: {from}"
-                )))
-            } else {
-                Ok(())
-            }
+        (Some(from), None) if allow_item && from.starts_with("$item") => {
+            crate::selector::json::item_path(from).map_err(|error| {
+                Error::Message(format!(
+                    "node {node} contains invalid item value reference: {from}: {error}"
+                ))
+            })?;
+            Ok(())
         }
         (Some(from), None) => check_reference(
             node,

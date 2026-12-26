@@ -257,6 +257,11 @@ impl AttachmentDownloader for Local {
     }
 }
 
+fn http_error(error: reqwest::Error) -> super::Error {
+    // Signed attachment URLs must stay in the Item, not in retry and failure logs.
+    super::Error::Message(error.without_url().to_string())
+}
+
 async fn read_body(
     client: &reqwest::Client,
     source: &str,
@@ -266,11 +271,7 @@ async fn read_body(
 
     for redirect_count in 0..=MAX_REDIRECTS {
         validate_attachment_url(&url).await?;
-        let response = client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|error| super::Error::Message(error.to_string()))?;
+        let response = client.get(url.clone()).send().await.map_err(http_error)?;
 
         if response.status().is_redirection() {
             if redirect_count == MAX_REDIRECTS {
@@ -294,9 +295,7 @@ async fn read_body(
             continue;
         }
 
-        let response = response
-            .error_for_status()
-            .map_err(|error| super::Error::Message(error.to_string()))?;
+        let response = response.error_for_status().map_err(http_error)?;
         return read_response_body(response, limit).await;
     }
 
@@ -433,7 +432,7 @@ async fn read_response_body(
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| super::Error::Message(error.to_string()))?;
+        let chunk = chunk.map_err(http_error)?;
         let next = body.len() as u64 + chunk.len() as u64;
         if next > limit {
             return Err(super::Error::Message(format!(
@@ -464,6 +463,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn attachment_errors_keep_the_status_without_the_signed_url() {
+        use reqwest::ResponseBuilderExt;
+
+        let response = http::Response::builder()
+            .status(404)
+            .url(Url::parse("https://example.com/private.jpg?sig=test-secret").unwrap())
+            .body("")
+            .unwrap();
+        let error = reqwest::Response::from(response)
+            .error_for_status()
+            .unwrap_err();
+        assert!(error.url().is_some());
+        let message = http_error(error).to_string();
+        assert!(message.contains("404"));
+        for part in ["example.com", "private.jpg", "test-secret"] {
+            assert!(!message.contains(part));
+        }
+    }
 
     #[test]
     fn attachment_results_apply_together_and_preserve_original_fields() {

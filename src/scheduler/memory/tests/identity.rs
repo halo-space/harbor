@@ -11,8 +11,7 @@ async fn execution_operations_reject_identity_mismatch_without_mutation() {
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
 
     for field in ["task_id", "trace_id", "node", "version"] {
-        let mut ack = payload::Payload::for_request(&claimed, WORKER);
-        ack.state = net::State::Processing;
+        let mut ack = payload::Payload::processing(&claimed);
         match field {
             "task_id" => ack.task_id = "other-task".to_string(),
             "trace_id" => ack.trace_id = "other-trace".to_string(),
@@ -24,17 +23,16 @@ async fn execution_operations_reject_identity_mismatch_without_mutation() {
     }
     assert_eq!(scheduler.processing_len(), 1);
 
-    let mut ack = payload::Payload::for_request(&claimed, "reported-worker");
-    ack.state = net::State::Processing;
+    let mut ack = payload::Payload::processing(&claimed);
+    ack.worker_id = "reported-worker".to_string();
     scheduler.ack(&ack).await.unwrap();
 
-    let mut refresh = payload::Payload::for_request(&claimed, "reported-worker");
-    refresh.state = net::State::Processing;
+    let mut refresh = payload::Payload::processing(&claimed);
+    refresh.worker_id = "reported-worker".to_string();
     scheduler.refresh_lease(&refresh).await.unwrap();
 
     for field in ["task_id", "trace_id", "node", "version"] {
-        let mut refresh = payload::Payload::for_request(&claimed, WORKER);
-        refresh.state = net::State::Processing;
+        let mut refresh = payload::Payload::processing(&claimed);
         match field {
             "task_id" => refresh.task_id = "other-task".to_string(),
             "trace_id" => refresh.trace_id = "other-trace".to_string(),
@@ -49,9 +47,7 @@ async fn execution_operations_reject_identity_mismatch_without_mutation() {
     }
 
     for field in ["task_id", "trace_id", "node", "version"] {
-        let mut success = payload::Payload::for_request(&claimed, WORKER);
-        success.start_time = Some(1);
-        success.end_time = Some(2);
+        let mut success = payload::Payload::done(&claimed, 1, 2);
         match field {
             "task_id" => success.task_id = "other-task".to_string(),
             "trace_id" => success.trace_id = "other-trace".to_string(),
@@ -63,9 +59,7 @@ async fn execution_operations_reject_identity_mismatch_without_mutation() {
     }
 
     for field in ["task_id", "trace_id", "node", "version"] {
-        let mut failure = payload::Payload::for_request(&claimed, WORKER).failed("failed");
-        failure.start_time = Some(1);
-        failure.end_time = Some(2);
+        let mut failure = payload::Payload::failed(&claimed, 1, 2, "failed");
         match field {
             "task_id" => failure.task_id = "other-task".to_string(),
             "trace_id" => failure.trace_id = "other-trace".to_string(),
@@ -82,9 +76,8 @@ async fn execution_operations_reject_identity_mismatch_without_mutation() {
         .get_mut(&claimed.id)
         .unwrap()
         .state = net::State::Pending;
-    let mut success = payload::Payload::for_request(&claimed, "reported-worker");
-    success.start_time = Some(1);
-    success.end_time = Some(2);
+    let mut success = payload::Payload::done(&claimed, 1, 2);
+    success.worker_id = "reported-worker".to_string();
     assert!(matches!(
         scheduler.success(&success).await,
         Err(scheduler::Error::StateMismatch(_))
@@ -100,9 +93,7 @@ async fn execution_operations_reject_identity_mismatch_without_mutation() {
     assert_eq!(scheduler.done_len(), 0);
     assert_eq!(scheduler.failed_len(), 0);
 
-    let mut success = payload::Payload::for_request(&claimed, WORKER);
-    success.start_time = Some(1);
-    success.end_time = Some(2);
+    let success = payload::Payload::done(&claimed, 1, 2);
     scheduler.success(&success).await.unwrap();
     assert_eq!(
         scheduler.state().completed[&(claimed.id, claimed.version)].worker_id,

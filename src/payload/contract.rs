@@ -51,22 +51,42 @@ impl Payload {
         }
     }
 
-    pub fn for_request(request: &net::Request, worker_id: impl Into<String>) -> Self {
+    /// Builds the identity of a claimed Request for ack, refresh_lease, or release.
+    pub fn processing(request: &net::Request) -> Self {
         Self {
             id: request.id.clone(),
             task_id: request.task_id.clone(),
             trace_id: request.trace_id.clone(),
             version: request.version,
-            worker_id: worker_id.into(),
+            worker_id: request.leased_by.clone(),
             node: request.node_key().to_string(),
             vals: routing_vals(&request.vals),
+            state: State::Processing,
+            ..Self::new()
+        }
+    }
+
+    /// Builds a successful completion with execution timestamps in milliseconds.
+    pub fn done(request: &net::Request, start_time: i64, end_time: i64) -> Self {
+        Self {
             state: State::Done,
-            error: None,
-            stats: HashMap::new(),
-            start_time: None,
-            end_time: None,
-            requests: Vec::new(),
-            items: Vec::new(),
+            start_time: Some(start_time),
+            end_time: Some(end_time),
+            ..Self::processing(request)
+        }
+    }
+
+    /// Builds a failed completion with execution timestamps in milliseconds.
+    pub fn failed(
+        request: &net::Request,
+        start_time: i64,
+        end_time: i64,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            state: State::Failed,
+            error: Some(error.into()),
+            ..Self::done(request, start_time, end_time)
         }
     }
 
@@ -77,12 +97,6 @@ impl Payload {
 
     pub fn items(mut self, items: Vec<Box<dyn item::Item>>) -> Self {
         self.items = items;
-        self
-    }
-
-    pub fn failed(mut self, error: impl Into<String>) -> Self {
-        self.state = State::Failed;
-        self.error = Some(error.into());
         self
     }
 
@@ -253,14 +267,32 @@ mod tests {
         request
     }
 
-    #[test]
-    fn completion_validation_rejects_contradictory_state_and_error() {
+    fn claimed() -> net::Request {
         let mut request = request("https://example.com");
         request.version = 1;
+        request.leased_by = "worker-1".to_string();
+        request.state = State::Processing;
+        request
+    }
 
-        let mut done = Payload::for_request(&request, "worker-1");
-        done.start_time = Some(1);
-        done.end_time = Some(2);
+    #[test]
+    fn processing_preserves_the_claim_without_completion_fields() {
+        let request = claimed();
+        let payload = Payload::processing(&request);
+        assert_eq!(payload.worker_id, request.leased_by);
+        assert_eq!(payload.version, request.version);
+        assert_eq!(payload.state, State::Processing);
+        assert!(payload.validate_ack().is_ok());
+        assert!(payload.validate_refresh_lease().is_ok());
+        assert!(payload.validate_release().is_ok());
+        assert!(payload.validate_success().is_err());
+        assert!(payload.validate_failure().is_err());
+    }
+
+    #[test]
+    fn completion_validation_rejects_contradictory_state_and_error() {
+        let request = claimed();
+        let mut done = Payload::done(&request, 1, 2);
         done.error = Some("unexpected".to_string());
         assert_eq!(
             done.validate_success(),
@@ -274,10 +306,7 @@ mod tests {
             Err("success payload requires done state without error")
         );
 
-        let mut failed = Payload::for_request(&request, "worker-1");
-        failed.state = State::Failed;
-        failed.start_time = Some(1);
-        failed.end_time = Some(2);
+        let mut failed = Payload::failed(&request, 1, 2, "");
         assert_eq!(
             failed.validate_failure(),
             Err("failure payload requires failed state and error")
@@ -293,59 +322,55 @@ mod tests {
 
     #[test]
     fn completion_validation_accepts_valid_terminal_states() {
-        let mut request = request("https://example.com");
-        request.version = 1;
-        let mut success = Payload::for_request(&request, "worker-1");
-        success.start_time = Some(0);
-        success.end_time = Some(0);
+        let request = claimed();
+        let success = Payload::done(&request, 0, 0);
         assert!(success.validate_success().is_ok());
 
-        let mut failure = Payload::for_request(&request, "worker-1").failed("boom");
-        failure.start_time = Some(1);
-        failure.end_time = Some(2);
+        let failure = Payload::failed(&request, 1, 2, "boom");
         assert!(failure.validate_failure().is_ok());
+        assert_eq!(failure.error.as_deref(), Some("boom"));
+        assert_eq!((failure.start_time, failure.end_time), (Some(1), Some(2)));
+        for payload in [success, failure] {
+            assert_eq!(payload.worker_id, request.leased_by);
+            assert_eq!(payload.version, request.version);
+            assert!(payload.validate_ack().is_err());
+            assert!(payload.validate_release().is_err());
+            assert!(payload.validate_refresh_lease().is_err());
+        }
     }
 
     #[test]
     fn success_validation_rejects_invalid_completion_times() {
-        let mut request = request("https://example.com");
-        request.version = 1;
-        let mut payload = Payload::for_request(&request, "worker-1");
+        let request = claimed();
 
         for (start_time, end_time, expected) in [
             (-1, 1, "completion times must be non-negative"),
             (1, -1, "completion times must be non-negative"),
             (2, 1, "completion end time must not precede start time"),
         ] {
-            payload.start_time = Some(start_time);
-            payload.end_time = Some(end_time);
+            let payload = Payload::done(&request, start_time, end_time);
             assert_eq!(payload.validate_success(), Err(expected));
         }
     }
 
     #[test]
     fn failure_validation_rejects_invalid_completion_times() {
-        let mut request = request("https://example.com");
-        request.version = 1;
-        let mut payload = Payload::for_request(&request, "worker-1").failed("boom");
+        let request = claimed();
 
         for (start_time, end_time, expected) in [
             (-1, 1, "completion times must be non-negative"),
             (1, -1, "completion times must be non-negative"),
             (2, 1, "completion end time must not precede start time"),
         ] {
-            payload.start_time = Some(start_time);
-            payload.end_time = Some(end_time);
+            let payload = Payload::failed(&request, start_time, end_time, "boom");
             assert_eq!(payload.validate_failure(), Err(expected));
         }
     }
 
     #[test]
     fn refresh_lease_validation_accepts_only_processing_identity() {
-        let mut request = request("https://example.com");
-        request.version = 1;
-        let mut refresh = Payload::for_request(&request, "worker-1");
-        refresh.state = State::Processing;
+        let request = claimed();
+        let mut refresh = Payload::processing(&request);
         assert!(refresh.validate_refresh_lease().is_ok());
 
         refresh.start_time = Some(1);
@@ -357,8 +382,9 @@ mod tests {
 
     #[test]
     fn ownership_validation_requires_node_and_claimed_version() {
-        let request = request("https://example.com");
-        let mut payload = Payload::for_request(&request, "worker-1");
+        let mut request = claimed();
+        request.version = 0;
+        let mut payload = Payload::processing(&request);
         assert_eq!(
             payload.validate_ownership(),
             Err("payload requires a positive request version")
@@ -376,38 +402,38 @@ mod tests {
     fn scheduler_operations_require_run_identity() {
         type Validate = fn(&Payload) -> Result<(), &'static str>;
 
-        let mut request = request("https://example.com");
-        request.version = 1;
+        let request = claimed();
 
         let operations: [(&str, Payload, Validate); 5] = [
             (
                 "ack",
-                processing(&request),
+                Payload::processing(&request),
                 Payload::validate_ack as Validate,
             ),
             (
                 "release",
-                processing(&request),
+                Payload::processing(&request),
                 Payload::validate_release as Validate,
             ),
             (
                 "refresh_lease",
-                processing(&request),
+                Payload::processing(&request),
                 Payload::validate_refresh_lease as Validate,
             ),
             (
                 "success",
-                success(&request),
+                Payload::done(&request, 1, 2),
                 Payload::validate_success as Validate,
             ),
             (
                 "failure",
-                failure(&request),
+                Payload::failed(&request, 1, 2, "boom"),
                 Payload::validate_failure as Validate,
             ),
         ];
 
         for (operation, mut payload, validate) in operations {
+            assert!(validate(&payload).is_ok(), "operation: {operation}");
             payload.task_id.clear();
             assert_eq!(
                 validate(&payload),
@@ -423,26 +449,6 @@ mod tests {
                 "operation: {operation}"
             );
         }
-    }
-
-    fn processing(request: &net::Request) -> Payload {
-        let mut payload = Payload::for_request(request, "worker-1");
-        payload.state = State::Processing;
-        payload
-    }
-
-    fn success(request: &net::Request) -> Payload {
-        let mut payload = Payload::for_request(request, "worker-1");
-        payload.start_time = Some(1);
-        payload.end_time = Some(2);
-        payload
-    }
-
-    fn failure(request: &net::Request) -> Payload {
-        let mut payload = Payload::for_request(request, "worker-1").failed("boom");
-        payload.start_time = Some(1);
-        payload.end_time = Some(2);
-        payload
     }
 
     #[test]
@@ -484,7 +490,7 @@ mod tests {
 
     #[test]
     fn request_payload_preserves_only_topic_for_store_routing() {
-        let mut request = request("https://example.com");
+        let mut request = claimed();
         request
             .vals
             .insert("topic".to_string(), Value::from("x-posts"));
@@ -493,7 +499,7 @@ mod tests {
             .vals
             .insert("secret".to_string(), Value::from("must-stay-in-request"));
 
-        let payload = Payload::for_request(&request, "worker-1");
+        let payload = Payload::processing(&request);
 
         assert_eq!(payload.vals["topic"], "x-posts");
         assert_eq!(payload.vals.len(), 1);

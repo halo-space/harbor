@@ -253,10 +253,7 @@ async fn requeue_limit_tampering_cannot_change_an_active_request_budget() {
         .await
         .unwrap();
 
-    let mut failed =
-        payload::Payload::for_request(&claimed, claimed.leased_by.clone()).failed("boom");
-    failed.start_time = Some(1);
-    failed.end_time = Some(2);
+    let failed = payload::Payload::failed(&claimed, 1, 2, "boom");
     let error = scheduler.failure(&failed).await.unwrap_err();
     assert!(error.to_string().contains("CORRUPT_REQUEST_REQUEUE"));
 

@@ -9,12 +9,9 @@ async fn repeated_success_is_idempotent() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&claimed, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed);
     scheduler.ack(&ack).await.unwrap();
-    let mut success = payload::Payload::for_request(&claimed, WORKER);
-    success.start_time = Some(1);
-    success.end_time = Some(2);
+    let mut success = payload::Payload::done(&claimed, 1, 2);
     success.stats.insert(
         "index".to_string(),
         serde_json::to_value(stats::Counter {
@@ -40,12 +37,9 @@ async fn success_rejects_negative_stats_without_settling() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&claimed, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed);
     scheduler.ack(&ack).await.unwrap();
-    let mut success = payload::Payload::for_request(&claimed, WORKER);
-    success.start_time = Some(1);
-    success.end_time = Some(2);
+    let mut success = payload::Payload::done(&claimed, 1, 2);
     success.stats.insert(
         "index".to_string(),
         serde_json::to_value(stats::Counter {
@@ -82,21 +76,15 @@ async fn accepted_failure_remains_idempotent_after_a_later_success() {
         .unwrap();
 
     let first = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&first, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&first);
     scheduler.ack(&ack).await.unwrap();
-    let mut failure = payload::Payload::for_request(&first, WORKER).failed("boom");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&first, 1, 2, "boom");
     scheduler.failure(&failure).await.unwrap();
 
     let second = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&second, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&second);
     scheduler.ack(&ack).await.unwrap();
-    let mut success = payload::Payload::for_request(&second, WORKER);
-    success.start_time = Some(3);
-    success.end_time = Some(4);
+    let success = payload::Payload::done(&second, 3, 4);
     scheduler.success(&success).await.unwrap();
 
     scheduler.failure(&failure).await.unwrap();
@@ -114,15 +102,13 @@ async fn success_rejects_stale_version() {
     let request = request("https://example.com");
 
     scheduler
-        .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 
     let claimed = scheduler.next_requests(1).await.unwrap();
-    let mut payload = payload::Payload::for_request(&claimed[0], WORKER);
+    let mut payload = payload::Payload::done(&claimed[0], 1, 2);
     payload.version += 1;
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
 
     let error = scheduler.success(&payload).await.unwrap_err();
 
@@ -137,17 +123,16 @@ async fn success_records_the_current_lease_owner_instead_of_payload_worker() {
     let request = request("https://example.com");
 
     scheduler
-        .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 
     let claimed = scheduler.next_requests(1).await.unwrap();
-    let mut ack = payload::Payload::for_request(&claimed[0], "reported-worker");
-    ack.state = net::State::Processing;
+    let mut ack = payload::Payload::processing(&claimed[0]);
+    ack.worker_id = "reported-worker".to_string();
     scheduler.ack(&ack).await.unwrap();
-    let mut payload = payload::Payload::for_request(&claimed[0], "worker-2");
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
+    let mut payload = payload::Payload::done(&claimed[0], 1, 2);
+    payload.worker_id = "worker-2".to_string();
 
     scheduler.success(&payload).await.unwrap();
 
@@ -165,13 +150,12 @@ async fn success_rejects_processing_payload_state() {
     let request = request("https://example.com");
 
     scheduler
-        .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 
     let claimed = scheduler.next_requests(1).await.unwrap();
-    let mut payload = payload::Payload::for_request(&claimed[0], WORKER);
-    payload.state = net::State::Processing;
+    let mut payload = payload::Payload::processing(&claimed[0]);
     payload.start_time = Some(1);
     payload.end_time = Some(2);
 

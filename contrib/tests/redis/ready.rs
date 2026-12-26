@@ -239,11 +239,7 @@ async fn claim(scheduler: &Redis) -> net::Request {
 }
 
 fn failed(request: &net::Request, message: &str) -> payload::Payload {
-    let mut payload =
-        payload::Payload::for_request(request, request.leased_by.clone()).failed(message);
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
-    payload
+    payload::Payload::failed(request, 1, 2, message)
 }
 
 async fn assert_ready(server: &server::Handle, namespace: &str, id: &str) {

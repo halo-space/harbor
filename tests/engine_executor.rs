@@ -100,9 +100,13 @@ impl RetryingRequestSpider {
             .follow("/child")
             .map_err(|error| halo::harbor::Error::Message(error.to_string()))?
             .with_node(Self::child);
-        self.tx.request(vec![request]).await?;
-
-        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        let mut requests = vec![request];
+        if attempt > 0 {
+            requests.push(response.follow("/new-child")?.with_node(Self::child));
+        }
+        self.tx.request(requests).await?;
+        if attempt == 0 {
             return Err(halo::harbor::Error::Message("retry parse".to_string()));
         }
         Ok(())
@@ -1571,7 +1575,7 @@ async fn code_parse_retry_does_not_duplicate_an_item() {
 }
 
 #[tokio::test]
-async fn code_parse_retry_reuses_the_emitted_request_id() {
+async fn code_parse_retry_only_pushes_new_children_in_a_mixed_batch() {
     let pushed_requests = Arc::new(Mutex::new(Vec::new()));
     let records = Arc::new(Mutex::new(Vec::new()));
     let scheduler = RecordingScheduler::new(pushed_requests.clone(), records);
@@ -1598,23 +1602,25 @@ async fn code_parse_retry_reuses_the_emitted_request_id() {
 
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     let pushed_requests = pushed_requests.lock().unwrap();
-    let child_ids = pushed_requests
+    let children = pushed_requests
         .iter()
         .flat_map(|(_, requests)| requests)
-        .filter(|request| request.url.ends_with("/child"))
+        .filter(|request| request.node_key() == "child")
         .map(|request| {
             assert_eq!(request.vals["page"], 2);
             assert!(!request.vals.contains_key("obsolete"));
-            request.id.as_str()
+            request.url.as_str()
         })
         .collect::<Vec<_>>();
-    assert_eq!(child_ids.len(), 2);
-    assert_eq!(child_ids[0], child_ids[1]);
-    assert_eq!(engine.scheduler().inner.done_len(), 2);
+    assert_eq!(
+        children,
+        ["https://example.com/child", "https://example.com/new-child"]
+    );
+    assert_eq!(engine.scheduler().inner.done_len(), 3);
 }
 
 #[tokio::test]
-async fn rules_retry_reuses_the_request_edge_id_after_item_failure() {
+async fn rules_parse_retry_does_not_count_a_submitted_child_as_a_duplicate() {
     let config = halo::harbor::config::Config::from_yaml(
         r#"
 spider:
@@ -1647,6 +1653,8 @@ graph:
       request:
         node: child
         url: {from: $response.url}
+        middlewares:
+          - {name: dedup, hook: before_scheduler, args: {key: ["$request.url"], ttl: -1}}
     - from: detail
       kind: item
       fn: publish
@@ -1673,15 +1681,23 @@ item:
 
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     let pushed_requests = pushed_requests.lock().unwrap();
-    let child_ids = pushed_requests
+    let children = pushed_requests
         .iter()
         .flat_map(|(_, requests)| requests)
         .filter(|request| request.node_key() == "child")
-        .map(|request| request.id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(child_ids.len(), 2);
-    assert_eq!(child_ids[0], child_ids[1]);
-    assert_eq!(engine.scheduler().inner.done_len(), 2);
+        .count();
+    assert_eq!(children, 1);
+    let scheduler = &engine.scheduler().inner;
+    assert_eq!(scheduler.done_len(), 2);
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert_eq!(
+        stats["child"],
+        halo::harbor::stats::Counter {
+            total: 1,
+            done: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test]
@@ -4083,7 +4099,7 @@ async fn executor_completes_current_request() {
     let request = bound_request("https://example.com");
 
     scheduler
-        .push(payload::Payload::for_request(&request, "worker-1").requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 
@@ -4363,7 +4379,7 @@ async fn engine_records_failed_request_and_continues_other_requests() {
     let ok = bound_request("https://example.com/ok");
 
     scheduler
-        .push(payload::Payload::for_request(&failed, "worker-1").requests(vec![failed, ok]))
+        .push(payload::Payload::new().requests(vec![failed, ok]))
         .await
         .unwrap();
 

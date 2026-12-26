@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use harbor::{net, payload, scheduler, trace};
@@ -126,6 +127,17 @@ struct Queued {
     snapshot_hash: String,
 }
 
+// claim.lua returns the two scan positions, completion flag, requests and unique trace bytes.
+type ClaimReply = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Vec<String>,
+    HashMap<String, Vec<u8>>,
+);
+
 #[derive(Deserialize)]
 struct Claimed {
     id: String,
@@ -142,7 +154,6 @@ struct Claimed {
     lease_time: String,
     snapshot: String,
     snapshot_hash: String,
-    trace: Option<String>,
     #[serde(default)]
     failed_workers: Vec<String>,
 }
@@ -228,7 +239,7 @@ impl Redis {
         let token = self.worker.token()?;
         let mut cursor = self.claim_cursor.lock().await;
         let mut position = cursor.clone();
-        let encoded = loop {
+        let (encoded, encoded_traces) = loop {
             let (
                 http_revision,
                 http_member,
@@ -236,7 +247,8 @@ impl Redis {
                 browser_member,
                 scan_complete,
                 encoded,
-            ): (String, String, String, String, i64, Vec<String>) = self
+                traces,
+            ): ClaimReply = self
                 .scripts
                 .claim
                 .prepare_invoke()
@@ -267,7 +279,7 @@ impl Redis {
             };
             if scan_complete != 0 || !encoded.is_empty() {
                 position = next;
-                break encoded;
+                break (encoded, traces);
             }
             if next == position {
                 return Err(scheduler::Error::Message(
@@ -284,6 +296,19 @@ impl Redis {
         drop(cursor);
         drop(connection);
 
+        // Cache errors as well: a broken trace must not invalidate unrelated claims.
+        let traces = encoded_traces
+            .into_iter()
+            .map(|(id, bytes)| {
+                let decoded = serde_json::from_slice::<trace::Snapshot>(&bytes)
+                    .map_err(|error| error.to_string())
+                    .and_then(|snapshot| {
+                        snapshot.validate()?;
+                        Ok(Arc::new(snapshot))
+                    });
+                (id, decoded)
+            })
+            .collect();
         let mut requests = Vec::with_capacity(encoded.len());
         let mut restore_failures = Vec::new();
         let mut restore_error = None;
@@ -328,7 +353,7 @@ impl Redis {
             };
             match serde_json::from_value::<Claimed>(value) {
                 Ok(claimed) if key::segment(&claimed.id) == segment => {
-                    match Self::restore(&claimed) {
+                    match Self::restore(&claimed, &traces) {
                         Ok(request) => requests.push(request),
                         Err(error) => restore_failures.push(RestoreFailure::Request {
                             segment,
@@ -596,7 +621,6 @@ impl Redis {
             lease_time: "0".to_string(),
             snapshot,
             snapshot_hash,
-            trace: None,
             failed_workers: Vec::new(),
         };
         self.recover(
@@ -647,8 +671,9 @@ impl Redis {
                 "trace_id must not be empty".to_string(),
             ));
         }
-        snapshot
+        let initial_stats = snapshot
             .validate()
+            .and_then(|()| snapshot.initial_stats())
             .map_err(|message| scheduler::Error::InvalidTrace {
                 id: trace_id.clone(),
                 message,
@@ -676,6 +701,7 @@ impl Redis {
             .collect::<Result<Vec<_>, _>>()?;
         let encoded_trace = Self::encode(&snapshot)?;
         let encoded_requests = Self::encode(&requests)?;
+        let encoded_stats = Self::encode(&initial_stats)?;
         let mut connection = self.connection().await?;
         let result: String = self
             .scripts
@@ -684,18 +710,23 @@ impl Redis {
             .key(self.keys.meta())
             .key(self.keys.traces())
             .key(self.keys.trace_tasks())
+            .key(self.keys.stats(&trace_id))
             .arg(self.keys.prefix())
             .arg(&trace_id)
             .arg(&snapshot.task_id)
             .arg(encoded_trace)
             .arg(encoded_requests)
+            .arg(encoded_stats)
             .invoke_async(&mut connection)
             .await
             .map_err(redis_error)?;
         Self::result(result, &trace_id)
     }
 
-    fn restore(claimed: &Claimed) -> Result<net::Request, scheduler::Error> {
+    fn restore(
+        claimed: &Claimed,
+        traces: &HashMap<String, Result<Arc<trace::Snapshot>, String>>,
+    ) -> Result<net::Request, scheduler::Error> {
         let version = validate::integer(&claimed.version, &claimed.id, "version")?;
         let next_time = validate::integer(&claimed.next_time, &claimed.id, "next_time")?;
         let lease_time = validate::integer(&claimed.lease_time, &claimed.id, "lease_time")?;
@@ -734,36 +765,21 @@ impl Redis {
         snapshot.leased_by.clear();
         snapshot.lease_time = 0;
 
-        let trace = claimed
-            .trace
-            .as_deref()
-            .map(|encoded| {
-                serde_json::from_str::<trace::Snapshot>(encoded)
-                    .map_err(|error| scheduler::Error::InvalidTrace {
-                        id: claimed.trace_id.clone(),
-                        message: error.to_string(),
-                    })
-                    .and_then(|snapshot| {
-                        snapshot
-                            .validate()
-                            .map_err(|message| scheduler::Error::InvalidTrace {
-                                id: claimed.trace_id.clone(),
-                                message,
-                            })?;
-                        Ok(Arc::new(snapshot))
-                    })
-            })
-            .transpose()?;
-        let trace =
-            trace.ok_or_else(|| scheduler::Error::TraceNotFound(claimed.trace_id.clone()))?;
+        let trace = traces
+            .get(&claimed.trace_id)
+            .ok_or_else(|| scheduler::Error::TraceNotFound(claimed.trace_id.clone()))?
+            .as_ref()
+            .map_err(|message| scheduler::Error::InvalidTrace {
+                id: claimed.trace_id.clone(),
+                message: message.clone(),
+            })?;
         validate_trace_binding(&snapshot, trace.as_ref(), &claimed.trace_id)?;
-        let mut request =
-            snapshot
-                .restore(Some(trace))
-                .map_err(|message| scheduler::Error::InvalidRequest {
-                    id: claimed.id.clone(),
-                    message,
-                })?;
+        let mut request = snapshot
+            .restore(Some(Arc::clone(trace)))
+            .map_err(|message| scheduler::Error::InvalidRequest {
+                id: claimed.id.clone(),
+                message,
+            })?;
         request.state = net::State::Processing;
         request.leased_by = claimed.leased_by.clone();
         request.lease_time = lease_time;

@@ -1,9 +1,7 @@
 use super::*;
 
 fn processing(request: &net::Request) -> payload::Payload {
-    let mut payload = payload::Payload::for_request(request, WORKER);
-    payload.state = net::State::Processing;
-    payload
+    payload::Payload::processing(request)
 }
 
 #[tokio::test]
@@ -16,8 +14,7 @@ async fn failure_rejects_stats_overflow_without_partial_settlement() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&claimed, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed);
     scheduler.ack(&ack).await.unwrap();
     scheduler.state().trace_stats.insert(
         TRACE.to_string(),
@@ -29,9 +26,7 @@ async fn failure_rejects_stats_overflow_without_partial_settlement() {
             },
         )]),
     );
-    let mut failure = payload::Payload::for_request(&claimed, WORKER).failed("boom");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let mut failure = payload::Payload::failed(&claimed, 1, 2, "boom");
     for name in ["new", "overflow"] {
         failure.stats.insert(
             name.to_string(),
@@ -73,12 +68,9 @@ async fn repeated_requeued_failure_does_not_duplicate_the_queue() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&claimed, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed);
     scheduler.ack(&ack).await.unwrap();
-    let mut failure = payload::Payload::for_request(&claimed, WORKER).failed("boom");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&claimed, 1, 2, "boom");
 
     scheduler.failure(&failure).await.unwrap();
     scheduler.failure(&failure).await.unwrap();
@@ -93,18 +85,15 @@ async fn local_worker_can_reclaim_its_requeued_request() {
     let request = request("https://example.com").with_requeue_limit(1);
 
     scheduler
-        .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 
     let claimed = scheduler.next_requests(1).await.unwrap();
-    let mut ack = payload::Payload::for_request(&claimed[0], WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed[0]);
     scheduler.ack(&ack).await.unwrap();
-    let mut payload = payload::Payload::for_request(&claimed[0], WORKER).failed("boom");
+    let mut payload = payload::Payload::failed(&claimed[0], 1, 2, "boom");
     payload.worker_id = "reported-worker".to_string();
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
     scheduler.failure(&payload).await.unwrap();
 
     assert_eq!(scheduler.queued_len(), 1);
@@ -129,9 +118,7 @@ async fn requeued_failure_does_not_update_stats_until_terminal() {
 
     let first = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     scheduler.ack(&processing(&first)).await.unwrap();
-    let mut first_failure = payload::Payload::for_request(&first, WORKER).failed("first");
-    first_failure.start_time = Some(1);
-    first_failure.end_time = Some(2);
+    let mut first_failure = payload::Payload::failed(&first, 1, 2, "first");
     first_failure.stats.insert(
         "detail".to_string(),
         serde_json::to_value(stats::Counter {
@@ -147,18 +134,14 @@ async fn requeued_failure_does_not_update_stats_until_terminal() {
     let stats = first_failure.stats.clone();
     let second = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     scheduler.ack(&processing(&second)).await.unwrap();
-    let mut second_failure = payload::Payload::for_request(&second, WORKER).failed("second");
-    second_failure.start_time = Some(3);
-    second_failure.end_time = Some(4);
+    let mut second_failure = payload::Payload::failed(&second, 3, 4, "second");
     second_failure.stats = stats.clone();
     scheduler.failure(&second_failure).await.unwrap();
     assert!(scheduler.trace_stats(TRACE).is_empty());
 
     let third = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     scheduler.ack(&processing(&third)).await.unwrap();
-    let mut final_failure = payload::Payload::for_request(&third, WORKER).failed("final");
-    final_failure.start_time = Some(5);
-    final_failure.end_time = Some(6);
+    let mut final_failure = payload::Payload::failed(&third, 5, 6, "final");
     final_failure.stats = stats;
     scheduler.failure(&final_failure).await.unwrap();
 
@@ -178,12 +161,9 @@ async fn repeated_failures_do_not_duplicate_the_worker_history() {
 
     for _ in 0..2 {
         let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-        let mut ack = payload::Payload::for_request(&claimed, WORKER);
-        ack.state = net::State::Processing;
+        let ack = payload::Payload::processing(&claimed);
         scheduler.ack(&ack).await.unwrap();
-        let mut failure = payload::Payload::for_request(&claimed, WORKER).failed("boom");
-        failure.start_time = Some(1);
-        failure.end_time = Some(2);
+        let failure = payload::Payload::failed(&claimed, 1, 2, "boom");
         scheduler.failure(&failure).await.unwrap();
     }
 
@@ -198,17 +178,14 @@ async fn failure_moves_to_failed_when_requeue_budget_is_exhausted() {
     let request = request("https://example.com");
 
     scheduler
-        .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 
     let claimed = scheduler.next_requests(1).await.unwrap();
-    let mut ack = payload::Payload::for_request(&claimed[0], WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed[0]);
     scheduler.ack(&ack).await.unwrap();
-    let mut payload = payload::Payload::for_request(&claimed[0], WORKER).failed("boom");
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
+    let payload = payload::Payload::failed(&claimed[0], 1, 2, "boom");
     scheduler.failure(&payload).await.unwrap();
 
     assert_eq!(scheduler.queued_len(), 0);
@@ -224,8 +201,7 @@ async fn an_invalid_large_requeue_counter_still_reaches_a_terminal_completion() 
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&claimed, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed);
     scheduler.ack(&ack).await.unwrap();
     scheduler
         .state()
@@ -233,9 +209,7 @@ async fn an_invalid_large_requeue_counter_still_reaches_a_terminal_completion() 
         .get_mut(&claimed.id)
         .unwrap()
         .requeue_count = i32::MAX;
-    let mut failure = payload::Payload::for_request(&claimed, WORKER).failed("overflow");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&claimed, 1, 2, "overflow");
 
     scheduler.failure(&failure).await.unwrap();
 
@@ -257,12 +231,9 @@ async fn failure_retry_preserves_browser_mode_eligibility() {
         .await
         .unwrap();
     let first = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&first, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&first);
     scheduler.ack(&ack).await.unwrap();
-    let mut failure = payload::Payload::for_request(&first, WORKER).failed("boom");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&first, 1, 2, "boom");
     scheduler.failure(&failure).await.unwrap();
 
     let retried = scheduler.next_requests(1).await.unwrap().pop().unwrap();

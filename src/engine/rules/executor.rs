@@ -906,6 +906,113 @@ graph:
     }
 
     #[test]
+    fn each_rejects_invalid_or_multi_value_item_paths_at_load_time() {
+        let yaml = r#"
+spider: {name: versions, start: [{node: index, url: https://example.com/}]}
+graph:
+  nodes: {index: {fields: {rows: {default: []}}}}
+  edges:
+    - from: index
+      kind: item
+      each: $fields.rows
+      vals: {login: {from: "$item.login"}}
+item: {schema: {fields: {login: {type: string}}}}
+"#;
+        crate::config::Config::from_yaml(yaml).unwrap();
+        for invalid in [
+            "$item",
+            "$item.",
+            "$item.user[",
+            "$item.*",
+            "$item..login",
+            "$item.users[*].login",
+            "$item[0:1]",
+            "$item[0,1]",
+            "$item['login','name']",
+            "$item.users[?@.active].login",
+        ] {
+            let error = crate::config::Config::from_yaml(&yaml.replace("$item.login", invalid))
+                .unwrap_err();
+            assert!(error.to_string().contains(invalid), "{error}");
+        }
+        let without_each = yaml.replace("      each: $fields.rows", "");
+        assert!(crate::config::Config::from_yaml(&without_each).is_err());
+        assert!(
+            crate::config::Config::from_yaml(&without_each.replace("$item.login", "$item['a.b']"))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn each_reads_nested_paths_from_its_own_row_after_snapshot_restore() {
+        let config = crate::config::Config::from_yaml(
+            r#"
+spider: {name: versions, start: [{node: index, url: https://example.com/}]}
+graph:
+  nodes: {index: {fields: {rows: {default: []}, login: {default: page}}}}
+  edges:
+    - from: index
+      kind: item
+      each: $fields.rows
+      vals:
+        login: {from: $item.published_by.login}
+        author: {from: "$item.authors[0].name"}
+        literal: {from: "$item['published_by.login']"}
+        count: {from: $item.stats.count}
+item:
+  schema:
+    fields:
+      login: {type: string}
+      author: {type: string}
+      literal: {type: string}
+      count: {type: int}
+"#,
+        )
+        .unwrap();
+        let snapshot = crate::trace::Snapshot::rules("versions", config);
+        let restored: crate::trace::Snapshot =
+            serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
+        restored.validate().unwrap();
+        let config = restored.dsl.unwrap();
+        let fields = IndexMap::from([
+            ("login".to_string(), Value::from("page")),
+            (
+                "rows".to_string(),
+                serde_json::json!([
+                    {"published_by": {"login": "first"}, "published_by.login": "literal", "authors": [{"name":"one"}, {"name":"two"}], "stats":{"count":0}},
+                    {"published_by": {"login": null}, "authors": [], "published_by.login": "second"},
+                    {"published_by": {}, "authors": [{"name":""}]}
+                ]),
+            ),
+        ]);
+        let context = Context {
+            request: &net::Request::new("https://example.com/").unwrap(),
+            response: &response(""),
+            fields: &fields,
+            binds: &IndexMap::new(),
+            item: None,
+        };
+        let (items, invalid) = build::items::<crate::item::Map>(
+            &config.graph.nodes["index"],
+            config.item.as_ref().unwrap(),
+            &config.graph.edges[0],
+            &context,
+            &crate::item::schema::Store::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid, 0);
+        assert_eq!(
+            serde_json::to_value(items).unwrap(),
+            serde_json::json!([
+                {"login":"first", "author":"one", "literal":"literal", "count":0},
+                {"literal":"second"},
+                {"author":""}
+            ])
+        );
+    }
+
+    #[test]
     fn explicit_item_vals_never_fall_back_to_page_values() {
         let config = serde_json::from_value::<crate::item::Config>(serde_json::json!({
             "schema": {

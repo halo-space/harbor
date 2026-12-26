@@ -9,6 +9,7 @@ mod rules;
 mod settlement;
 
 pub use fixture::Timing;
+pub(crate) use rules::filtered_starts;
 
 /// Runs every backend-neutral Scheduler scenario against fresh isolated instances.
 ///

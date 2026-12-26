@@ -3,6 +3,7 @@ local trace_id = ARGV[2]
 local task_id = ARGV[3]
 local trace = ARGV[4]
 local requests = cjson.decode(ARGV[5])
+local initial_stats = cjson.decode(ARGV[6])
 
 local MAX_SEQUENCE = '99999999999999999999999999999999'
 
@@ -47,6 +48,7 @@ end
 if not has_type(KEYS[1], 'hash') then return 'CORRUPT_META' end
 if not has_type(KEYS[2], 'hash') then return 'CORRUPT_TRACES' end
 if not has_type(KEYS[3], 'hash') then return 'CORRUPT_TRACE_TASKS' end
+if #initial_stats > 0 and not has_type(KEYS[4], 'hash') then return 'CORRUPT_STATS' end
 for _, mode in ipairs({'http', 'browser'}) do
     if not has_type(prefix .. 'processing:' .. mode, 'zset') then
         return 'CORRUPT_PROCESSING'
@@ -110,6 +112,11 @@ end
 
 redis.call('HSET', KEYS[2], trace_id, trace)
 redis.call('HSET', KEYS[3], trace_id, task_id)
+for _, stat in ipairs(initial_stats) do
+    for field, value in pairs(stat[2]) do
+        redis.call('HSET', KEYS[4], stat[1] .. '.' .. field, value)
+    end
+end
 if #requests > 0 then
     redis.call('HSET', KEYS[1], 'enqueue_sequence', final_sequence)
 end

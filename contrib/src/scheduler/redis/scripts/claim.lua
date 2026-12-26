@@ -44,7 +44,7 @@ local worker_concurrency_text = redis.call('HGET', KEYS[3], 'concurrency')
 local worker_limit_text = redis.call('HGET', KEYS[3], 'limit')
 local registration_token = redis.call('HGET', KEYS[3], 'token')
 if registration_token and registration_token ~= '' and registration_token ~= ARGV[9] then
-    return {'', '', '', '', 1, {}}
+    return {'', '', '', '', 1, {}, {}}
 end
 local worker_created_text = redis.call('HGET', KEYS[3], 'created_time')
 local worker_concurrency = tonumber(worker_concurrency_text)
@@ -82,10 +82,10 @@ if worker_offline_time ~= '' then
     if not offline_time or offline_time <= 0 or offline_time > now then
         return redis.error_reply('CORRUPT_WORKER_OFFLINE_TIME')
     end
-    return {'', '', '', '', 1, {}}
+    return {'', '', '', '', 1, {}, {}}
 end
 if now - worker_last_heartbeat >= worker_heartbeat_timeout then
-    return {'', '', '', '', 1, {}}
+    return {'', '', '', '', 1, {}, {}}
 end
 
 local function accepts_type(key, expected)
@@ -611,6 +611,8 @@ for _, mode in ipairs(modes) do
 end
 
 local claimed = {}
+local seen_traces = {}
+local traces = {}
 local discarded = 0
 local inspected = {}
 local selection_limit = math.max(1, math.floor(MAX_SELECTION / #modes))
@@ -821,10 +823,14 @@ while scan_complete and #claimed < limit do
                     if #failed_workers == 0 then failed_workers = cjson.empty_array end
 
                     local trace_id = redis.call('HGET', key, 'trace_id') or ''
-                    local trace = cjson.null
-                    if trace_id ~= '' then
+                    -- Keep snapshot bytes out of each Request's JSON and return flat ID/value pairs.
+                    if trace_id ~= '' and not seen_traces[trace_id] then
+                        seen_traces[trace_id] = true
                         local stored = redis.call('HGET', KEYS[2], trace_id)
-                        if stored then trace = stored end
+                        if stored then
+                            table.insert(traces, trace_id)
+                            table.insert(traces, stored)
+                        end
                     end
                     table.insert(claimed, cjson.encode({
                         segment = segment,
@@ -842,7 +848,6 @@ while scan_complete and #claimed < limit do
                         lease_time = now_text,
                         snapshot = redis.call('HGET', key, 'snapshot') or '',
                         snapshot_hash = redis.call('HGET', key, 'snapshot_hash') or '',
-                        trace = trace,
                         failed_workers = failed_workers
                     }))
                 end
@@ -862,5 +867,6 @@ return {
     cursors.browser.revision,
     cursors.browser.member,
     scan_complete and 1 or 0,
-    claimed
+    claimed,
+    traces
 }

@@ -150,7 +150,7 @@ impl Drop for Reservation {
     }
 }
 
-fn fingerprint(request: &net::Request) -> Result<[u8; 32], crate::Error> {
+pub(super) fn fingerprint(request: &net::Request) -> Result<[u8; 32], crate::Error> {
     let value = serde_json::to_value(View {
         task_id: &request.task_id,
         trace_id: &request.trace_id,

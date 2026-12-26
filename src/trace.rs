@@ -65,6 +65,28 @@ impl Snapshot {
         }
     }
 
+    /// 起始链接被 URL 规则过滤后不会生成 Request，仅在创建 Trace 时计数一次。
+    pub fn initial_stats(&self) -> Result<Vec<(String, crate::stats::Counter)>, String> {
+        let Some(dsl) = &self.dsl else {
+            return Ok(Vec::new());
+        };
+        let mut stats = std::collections::BTreeMap::<String, crate::stats::Counter>::new();
+        for spec in &dsl.spider.start {
+            if spec.allow_url_pattern.is_empty() {
+                continue;
+            }
+            if config::allowed_start(spec, &self.params)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                let counter = stats.entry(spec.node.clone()).or_default();
+                counter.total += 1;
+                counter.filter += 1;
+            }
+        }
+        Ok(stats.into_iter().collect())
+    }
+
     // A Rust caller may have constructed or edited the configuration after loading it.
     pub(crate) fn sort_binds(&mut self) -> Result<(), String> {
         if let Some(config) = &mut self.dsl {

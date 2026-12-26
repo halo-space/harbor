@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.8" }
+halo = { package = "halo-harbor", version = "=0.4.9" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.8", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.9", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.8" }
+worker = { package = "halo-harbor-worker", version = "=0.5.9" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -951,6 +951,8 @@ request:
 在去重前逐条匹配补全后的完整 URL，包括查询参数和 fragment。任意一条命中就放行，
 未命中不入队、不重试，原始行号和字段对应关系不变。列表中的空字符串、纯空白和
 无效正则会在加载配置时报错，错误中包含对应的下标。
+起始链接和后续链接每被过滤一条，目标节点的 `total` 和 `filter` 各加 1。
+即使起始链接全部被过滤，也可以在该 Trace 下查到统计。放行的链接不会在入队时提前计数。
 例如 `/detail/42.html?page=1` 不匹配第一条；如需忽略参数和 fragment，可把末尾的
 `\.html$` 改为 `\.html(?:[?#].*)?$`。YAML 单引号会保留正则中的反斜杠。
 
@@ -1180,6 +1182,10 @@ item:
 两种模式都可以用 `.with_attachment_downloader(...)` 指定下载器。每次处理一个 Item 的
 全部附件默认超时 60 秒，每个附件的大小上限为 64 MiB。
 
+`before_item.download` 默认挂载且只有一个实例，不接受 `key`。可在节点的 `middlewares`
+中设置 `{name: download, hook: before_item, order: 125}` 调整顺序。要下载多个字段，
+分别设置字段的 `download: true` 即可。附件重试次数和退避由 `spider.attachment.retry` 控制。
+
 用 `.with_middleware("download", ...)` 控制下载前的处理。`before_item` 返回
 `Next::Continue(item)` 时按附件配置下载，返回 `Next::Skip` 时过滤整个 Item。
 只想跳过下载并保留 Item 时，在该 Item 的 `download` 中间件上设置 `skip: true`。
@@ -1287,7 +1293,8 @@ request:
         ttl: 604800000
 ```
 
-Item Middleware 放在节点下：
+Item Middleware 放在节点的 `middlewares` 下。启用 Item 去重时，写明 `hook: before_item`，
+并用 `$item.字段名` 指定去重字段。`rate_limit` 和按 `$request.url` 去重只能配置在 Request 上。
 
 ```yaml
 graph:
@@ -1344,6 +1351,11 @@ Browser 保留这部分。例如 `/fundranking.html#ddesc` 和 `/fundranking.htm
 对配置了去重的请求，`before_scheduler` 查询已有指纹，同一批中只保留首条通过全部中间件的相同请求。
 Rules 初始请求在 `Scheduler::init` 成功后写入指纹，`Tx::request` 提交的请求在 `Scheduler::push`
 成功后写入。跳过请求或写入队列失败时不记指纹，后续仍可提交相同 URL。
+
+同一父 Request 本次执行中，`error_parse` 重试时，已成功入队的相同子请求不再进入
+`before_scheduler`，也不重复计入 `total` 或 `dedup`。新子请求和未成功入队的请求仍正常提交。
+同一次解析或其他页面产生的重复 URL 仍按去重规则处理。重新领取父请求后不沿用此次提交记录。
+手动指定相同 ID 但修改了请求内容时，仍由 Scheduler 检查冲突。
 
 Item 在 `before_item` 查询指纹，同批只保留首条通过所有中间件的记录。
 `Store::submit` 成功后才写入指纹。校验跳过、提交失败时不记指纹，修正后仍可提交。
@@ -1557,7 +1569,7 @@ let postgres = Postgres::new(postgres_url)?
 | 方法 | 调用时机和约束 |
 | --- | --- |
 | `open(concurrency)` | 启动时初始化资源。参数是执行并发数，不是单次领取条数。 |
-| `Init::init(trace_id, snapshot, requests)` | 原子保存不可变的 Trace 快照和首批请求。请求须属于该任务和 Trace；空批次也要保存快照。 |
+| `Init::init(trace_id, snapshot, requests)` | 校验请求所属任务和 Trace。将不可变快照、首批请求和 `snapshot.initial_stats()` 返回的起始链接过滤统计一起原子保存。空批次也要保存快照和统计。 |
 | `push(payload)` | 只写入 `payload.requests`。相同 ID 和相同初始快照的重放不重复入队；任一快照冲突则整批失败。 |
 | `trace(trace_id)` | 返回 `Some(snapshot)`，记录不存在才返回 `None`。 |
 | `next_requests(limit)` | 按 Worker 身份和抓取模式原子领取并恢复至多 `limit` 条请求，绑定执行者和版本。无可领请求时返回空 `Vec`，Worker 继续等待。 |
@@ -1569,14 +1581,21 @@ let postgres = Postgres::new(postgres_url)?
 | `failure(&payload)` | 失败结算时按剩余额度决定重新入队或最终失败，统计不重复合并。没有符合条件的 Worker 时，已重新入队的请求仍然等待。 |
 | `close()` | 停机时释放资源，保留已结算结果。 |
 
-自行实现后端时，写入前调用 [`Payload` 的校验方法](../src/payload/contract.rs)：
+直接调用 Scheduler 时，按操作构造 [`Payload`](../src/payload/contract.rs)。自定义后端在写入前调用对应的校验方法：
 
-- 入队用 `validate_push()`；确认、归还、续租分别用 `validate_ack()`、`validate_release()`、
-  `validate_refresh_lease()`。后三种操作的状态都为 `Processing`。
-- 结算用 `validate_success()` 或 `validate_failure()`。两者都要求
-  `0 <= start_time <= end_time`，不携带 Request 或 Item 列表；失败时还要求非空 `error`。
-- 校验 Payload 格式后，还要在同一次存储操作中核对请求 ID、Worker 和领取版本，
-  拒绝旧 Worker 改写已经重新领取的请求。
+| 操作 | 构造方式 | 后端校验 |
+| --- | --- | --- |
+| `push` | `Payload::new().requests(requests)` | `validate_push()` |
+| `ack` | `Payload::processing(&request)` | `validate_ack()` |
+| `refresh_lease` | `Payload::processing(&request)` | `validate_refresh_lease()` |
+| `release` | `Payload::processing(&request)` | `validate_release()` |
+| `success` | `Payload::done(&request, start_time, end_time)` | `validate_success()` |
+| `failure` | `Payload::failed(&request, start_time, end_time, error)` | `validate_failure()` |
+
+`request` 使用 `next_requests` 返回的已领取请求。构造方法自动读取 `request.leased_by` 和领取版本，
+无需手填 Worker ID 或修改状态。确认、续租和归还可共用同一份 `Processing` 数据，不携带执行结果。
+结算时间使用毫秒时间戳，要求 `0 <= start_time <= end_time`，不携带 Request 或 Item 列表，失败时还要求非空 `error`。
+后端仍须在同一次存储操作中核对请求 ID、当前 Worker 身份和领取版本，拒绝旧 Worker 改写已重新领取的请求。
 
 **按需覆盖的 4 个方法**
 
@@ -1751,11 +1770,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Request edge 必须配置 `request.node` 和 `request.url`。
 - Item edge 不能配置 `request`。使用 `each: $fields.rows` 时，空结果跳过、单条执行一次、数组逐条执行。
   例如 CSS 提取的元素可用 `$item.text` 读取当前行文本，不必为单条结果指定 `default: []`。
+  在 `each` 的 `vals` 中，用 `$item.published_by.login` 读取嵌套字段，
+  用 `$item.authors[0].name` 读取首个作者，用 `$item['a.b']` 读取键名中包含点号的字段。
+  每条路径最多选中一个值。通配符、切片、多选、过滤和递归搜索只能用于上游 JSON 提取，不能用于 `$item` 映射。
   内置 `item` 将同一页通过校验和去重的结果按原顺序一次提交给 Store；全部过滤时不提交。
   自定义 `Spider::item` 或 `fn: save` 仍逐行调用，提交方式由函数决定。
 - 普通 Item 和 `each` 的取值规则相同。Item edge 的 `vals` 显式配置了
   `title: {from: $item.title}` 时，只取当前行的标题，不会拿页面标题补空。
-  `""`、`0`、`[]` 保留原值，来源为 `null` 或缺失时省略该字段。没有配置映射的字段
+  `""`、`0`、`false`、`[]` 保留原值，来源为 `null`、下标越界或字段缺失时省略该字段。没有配置映射的字段
   先取同名 `binds`，再取同名 `fields`。必填字段在 `item.schema` 中设置 `required`。
 - 节点的 Item 去重键必须在 `item.schema.fields` 中声明。某行缺少去重键时不生成指纹，
   继续按 Schema 校验，不影响同页其他行。

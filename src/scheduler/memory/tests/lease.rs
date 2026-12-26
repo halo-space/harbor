@@ -16,12 +16,10 @@ async fn ack_is_idempotent_for_the_same_execution() {
         .get_mut(&claimed[0].id)
         .unwrap()
         .lease_time = lease_time;
-    let mut first = payload::Payload::for_request(&claimed[0], WORKER);
-    first.state = net::State::Processing;
+    let first = payload::Payload::processing(&claimed[0]);
     scheduler.ack(&first).await.unwrap();
 
-    let mut duplicate = payload::Payload::for_request(&claimed[0], WORKER);
-    duplicate.state = net::State::Processing;
+    let duplicate = payload::Payload::processing(&claimed[0]);
     scheduler.ack(&duplicate).await.unwrap();
     assert_eq!(scheduler.processing_len(), 1);
     assert_eq!(
@@ -39,8 +37,7 @@ async fn refresh_lease_updates_an_acknowledged_lease() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut lease = payload::Payload::for_request(&claimed, WORKER);
-    lease.state = net::State::Processing;
+    let lease = payload::Payload::processing(&claimed);
     scheduler.ack(&lease).await.unwrap();
     let before = crate::utils::time::now_millis().saturating_sub(1);
     scheduler
@@ -71,8 +68,7 @@ async fn lease_expiry_does_not_reclaim_an_online_request() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut lease = payload::Payload::for_request(&claimed, WORKER);
-    lease.state = net::State::Processing;
+    let lease = payload::Payload::processing(&claimed);
     scheduler.ack(&lease).await.unwrap();
 
     for _ in 0..3 {

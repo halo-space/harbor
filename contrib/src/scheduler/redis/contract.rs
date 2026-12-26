@@ -956,7 +956,7 @@ mod tests {
                         wait_if_held(&mut hold, &command[1]);
                         connection
                             .write_all(
-                                b"*6\r\n$0\r\n\r\n$0\r\n\r\n$0\r\n\r\n$0\r\n\r\n:1\r\n*0\r\n",
+                                b"*7\r\n$0\r\n\r\n$0\r\n\r\n$0\r\n\r\n$0\r\n\r\n:1\r\n*0\r\n*0\r\n",
                             )
                             .unwrap();
                     }

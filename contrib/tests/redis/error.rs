@@ -309,6 +309,58 @@ async fn failed_recovery_does_not_withhold_a_valid_claim() {
 }
 
 #[tokio::test]
+async fn a_corrupt_shared_trace_does_not_block_other_traces_in_the_batch() {
+    let Some(server) = server::Handle::connect().await else {
+        return;
+    };
+    let namespace = server::namespace("mixed-trace-batch");
+    let scheduler = server.redis(&namespace);
+    server::open(&scheduler).await;
+    for trace_id in ["broken", "valid"] {
+        let requests = (1..=2)
+            .map(|i| {
+                request::for_trace(
+                    &format!("{trace_id}-{i}"),
+                    &format!("https://example.com/{trace_id}/{i}"),
+                    "task",
+                    trace_id,
+                )
+                .with_requeue_limit(0)
+            })
+            .collect();
+        scheduler
+            .init(trace_id.into(), trace::Snapshot::code("task"), requests)
+            .await
+            .unwrap();
+    }
+    let mut connection = server.connection().await;
+    redis::cmd("HSET")
+        .arg(format!("{namespace}:traces"))
+        .arg("broken")
+        .arg(vec![0xff_u8])
+        .query_async::<usize>(&mut connection)
+        .await
+        .unwrap();
+
+    let claimed = scheduler.next_requests(4).await.unwrap();
+    assert_eq!(claimed.len(), 2);
+    for request in &claimed {
+        assert_eq!(request.trace_id, "valid");
+        settlement::succeed(&scheduler, request).await;
+    }
+    for id in ["broken-1", "broken-2"] {
+        let state: String = redis::cmd("HGET")
+            .arg(key::request(&namespace, id))
+            .arg("state")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(state, "3");
+    }
+    server.clear(&namespace).await;
+}
+
+#[tokio::test]
 async fn push_rejects_a_trace_whose_snapshot_was_removed() {
     let Some(server) = server::Handle::connect().await else {
         return;
@@ -440,10 +492,7 @@ async fn wrong_type_settlement_indices_do_not_partially_settle() {
         .ack(&settlement::processing(&failed))
         .await
         .unwrap();
-    let mut failure =
-        payload::Payload::for_request(&failed, failed.leased_by.clone()).failed("failed");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&failed, 1, 2, "failed");
 
     let ready = format!("{namespace}:queue:http:ready");
     redis::cmd("DEL")

@@ -73,8 +73,7 @@ async fn released_code_request_resolves_its_stable_node_again() {
     let scheduler = halo::harbor::Memory::new();
     traced_request(&scheduler, "detail").await;
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut release = payload::Payload::for_request(&claimed, claimed.leased_by.clone());
-    release.state = net::State::Processing;
+    let release = payload::Payload::processing(&claimed);
     scheduler.release(&release).await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut runtime = engine::Engine::new()

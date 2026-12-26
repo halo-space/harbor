@@ -36,6 +36,9 @@ pub fn check(spec: &Spec) -> Result<(), Error> {
         "retry" => super::retry::check(spec),
         "validate" => super::validate::check(spec),
         "download" => {
+            if spec.key.is_some() {
+                return Err(invalid(spec, "download is a single instance; omit key"));
+            }
             if spec
                 .hook
                 .as_deref()
@@ -58,6 +61,22 @@ pub(crate) fn check_spider(spec: &Spec) -> Result<(), Error> {
         return Err(invalid(spec, &format!("Spider cannot use hook: {hook}")));
     }
     Ok(())
+}
+
+pub(crate) fn check_item(spec: &Spec) -> Result<(), Error> {
+    if let Some(hook) = spec.hook.as_deref()
+        && !ITEM_HOOKS.contains(&hook)
+    {
+        return Err(invalid(spec, &format!("Item cannot use hook: {hook}")));
+    }
+    match spec.name.as_str() {
+        "rate_limit" => Err(invalid(spec, "rate_limit requires a Request")),
+        "dedup" if spec.hook.is_none() && !spec.skip => Err(invalid(
+            spec,
+            "Item dedup requires hook before_item and $item fields",
+        )),
+        _ => check(spec),
+    }
 }
 
 pub(crate) fn check_request(spec: &Spec) -> Result<(), Error> {
@@ -101,6 +120,26 @@ mod tests {
         }
         assert!(check_request(&Spec::new("download")).is_err());
         assert!(check_request(&Spec::new("custom").hook("before_parse")).is_ok());
+    }
+
+    #[test]
+    fn item_hooks_reject_request_only_specs_even_without_an_explicit_hook() {
+        let spec = Spec::new("dedup").args(serde_json::json!({"key": ["$request.url"]}));
+        assert!(check_request(&spec).is_ok());
+        assert!(check_item(&spec).is_err());
+        assert!(check_item(&spec.hook("before_item")).is_err());
+        assert!(check_item(&Spec::new("rate_limit").args(serde_json::json!({"qps": 1}))).is_err());
+        assert!(check_item(&Spec::new("custom").hook("before_download")).is_err());
+        assert!(check_item(&Spec::new("custom")).is_ok());
+        assert!(check_item(&Spec::new("dedup").skip()).is_ok());
+        assert!(
+            check_item(
+                &Spec::new("dedup")
+                    .hook("before_item")
+                    .args(serde_json::json!({"key": ["$item.code"]}))
+            )
+            .is_ok()
+        );
     }
 
     #[test]

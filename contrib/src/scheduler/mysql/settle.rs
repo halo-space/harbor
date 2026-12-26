@@ -384,7 +384,7 @@ fn counters(payload: &payload::Payload) -> Result<Vec<(String, stats::Counter)>,
     Ok(counters)
 }
 
-async fn merge_stats(
+pub(super) async fn merge_stats(
     transaction: &mut Transaction<'_, MySql>,
     trace_id: &str,
     counters: Vec<(String, stats::Counter)>,

@@ -10,8 +10,7 @@ async fn expired_acknowledged_request_is_not_reclaimed_while_worker_is_online() 
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&claimed, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&claimed);
     scheduler.ack(&ack).await.unwrap();
     {
         let mut state = scheduler.state();
@@ -62,8 +61,7 @@ async fn release_requeues_without_consuming_retry_budget() {
         .await
         .unwrap();
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut release = payload::Payload::for_request(&claimed, WORKER);
-    release.state = net::State::Processing;
+    let release = payload::Payload::processing(&claimed);
 
     scheduler.release(&release).await.unwrap();
 
@@ -95,8 +93,7 @@ async fn release_defers_version_advance_until_the_next_claim() {
     }
     let claimed = scheduler.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(claimed.version, i64::MAX);
-    let mut release = payload::Payload::for_request(&claimed, WORKER);
-    release.state = net::State::Processing;
+    let release = payload::Payload::processing(&claimed);
 
     scheduler.release(&release).await.unwrap();
 
@@ -137,8 +134,7 @@ async fn release_conversion_failure_records_a_terminal_error() {
         .unwrap()
         .middlewares
         .push(crate::middleware::Spec::new("retry").args(serde_json::json!({"count": "invalid"})));
-    let mut release = payload::Payload::for_request(&claimed, WORKER);
-    release.state = net::State::Processing;
+    let release = payload::Payload::processing(&claimed);
 
     let error = scheduler.release(&release).await.unwrap_err();
 
@@ -164,8 +160,7 @@ async fn expired_browser_lease_does_not_reclaim_an_online_request() {
         .await
         .unwrap();
     let first = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut ack = payload::Payload::for_request(&first, WORKER);
-    ack.state = net::State::Processing;
+    let ack = payload::Payload::processing(&first);
     scheduler.ack(&ack).await.unwrap();
     scheduler
         .state()
@@ -191,8 +186,7 @@ async fn release_preserves_browser_mode_and_pending_state() {
         .await
         .unwrap();
     let first = scheduler.next_requests(1).await.unwrap().pop().unwrap();
-    let mut release = payload::Payload::for_request(&first, WORKER);
-    release.state = net::State::Processing;
+    let release = payload::Payload::processing(&first);
 
     scheduler.release(&release).await.unwrap();
 

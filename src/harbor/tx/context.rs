@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +8,13 @@ use super::{Trace, identity};
 
 tokio::task_local! {
     static CURRENT: Context;
+}
+
+/// The first parse attempt that successfully submitted each output of this parent.
+#[derive(Default)]
+pub(crate) struct Submitted {
+    requests: HashMap<String, (usize, Option<[u8; 32]>)>,
+    items: HashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -21,8 +28,8 @@ pub(crate) struct Context {
     stats: Option<Arc<stats::Delta>>,
     occurrences: identity::Occurrences,
     item_occurrences: identity::Occurrences,
-    accepted_items: Arc<Mutex<HashSet<String>>>,
-    attempt_items: Arc<Mutex<HashSet<String>>>,
+    submitted: Option<Arc<Mutex<Submitted>>>,
+    attempt: usize,
 }
 
 impl Context {
@@ -30,7 +37,8 @@ impl Context {
         request: &net::Request,
         response: &net::Response,
         stats: Arc<stats::Delta>,
-        accepted_items: Arc<Mutex<HashSet<String>>>,
+        submitted: Option<Arc<Mutex<Submitted>>>,
+        attempt: usize,
     ) -> Self {
         Self {
             trace: Trace {
@@ -52,8 +60,8 @@ impl Context {
             stats: Some(stats),
             occurrences: Default::default(),
             item_occurrences: Default::default(),
-            accepted_items,
-            attempt_items: Default::default(),
+            submitted,
+            attempt,
         }
     }
 
@@ -81,8 +89,8 @@ impl Context {
             stats: None,
             occurrences: Default::default(),
             item_occurrences: Default::default(),
-            accepted_items: Default::default(),
-            attempt_items: Default::default(),
+            submitted: None,
+            attempt: 0,
         }
     }
 
@@ -133,29 +141,93 @@ impl Context {
         identity::assign_items(items, &self.id, &self.item_occurrences)
     }
 
-    pub(crate) fn retain_unaccepted(&self, items: &mut Vec<Box<dyn item::Item>>) {
-        let accepted = self
-            .accepted_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current_attempt = self
-            .attempt_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        items.retain(|item| current_attempt.contains(item.id()) || !accepted.contains(item.id()));
+    fn submitted(&self) -> Option<std::sync::MutexGuard<'_, Submitted>> {
+        self.submitted.as_ref().map(|outputs| {
+            outputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 
-    pub(crate) fn mark_items(&self, item_ids: &[String]) {
-        let mut accepted = self
-            .accepted_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut current_attempt = self
-            .attempt_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        accepted.extend(item_ids.iter().cloned());
-        current_attempt.extend(item_ids.iter().cloned());
+    // Generated IDs already encode the initial request. User-provided IDs do not.
+    pub(crate) fn explicit_ids(
+        &self,
+        requests: &[net::Request],
+    ) -> Result<HashMap<String, [u8; 32]>, crate::Error> {
+        let mut explicit = HashMap::new();
+        for request in requests
+            .iter()
+            .filter(|request| !request.has_unassigned_id())
+        {
+            let fingerprint = identity::fingerprint(request)?;
+            if explicit
+                .insert(request.id.clone(), fingerprint)
+                .is_some_and(|first| first != fingerprint)
+            {
+                return Err(crate::Error::message(format!(
+                    "conflicting Request id in batch: {}",
+                    request.id
+                )));
+            }
+        }
+        Ok(explicit)
+    }
+
+    pub(crate) fn retain_requests(
+        &self,
+        requests: &mut Vec<net::Request>,
+        explicit: &HashMap<String, [u8; 32]>,
+    ) {
+        if self.attempt > 0
+            && let Some(submitted) = self.submitted()
+        {
+            requests.retain(|request| {
+                submitted
+                    .requests
+                    .get(&request.id)
+                    .is_none_or(|(attempt, fingerprint)| {
+                        *attempt >= self.attempt
+                            || fingerprint.as_ref() != explicit.get(&request.id)
+                    })
+            });
+        }
+    }
+
+    pub(crate) fn mark_requests(&self, ids: Vec<String>, mut explicit: HashMap<String, [u8; 32]>) {
+        if let Some(mut submitted) = self.submitted() {
+            for id in ids {
+                let fingerprint = explicit.remove(&id);
+                submitted
+                    .requests
+                    .entry(id)
+                    .or_insert((self.attempt, fingerprint));
+            }
+        }
+    }
+
+    pub(super) fn retain_items(&self, items: &mut Vec<Box<dyn item::Item>>) {
+        if self.attempt > 0
+            && let Some(submitted) = self.submitted()
+        {
+            items.retain(|item| {
+                submitted
+                    .items
+                    .get(item.id())
+                    .is_none_or(|&n| n >= self.attempt)
+            });
+        }
+    }
+
+    pub(super) fn mark_items(&self, ids: Vec<String>) {
+        if let Some(mut submitted) = self.submitted() {
+            for id in ids {
+                submitted.items.entry(id).or_insert(self.attempt);
+            }
+        }
+    }
+
+    pub(crate) fn tracks_outputs(&self) -> bool {
+        self.submitted.is_some()
     }
 }
 
@@ -164,12 +236,13 @@ pub(crate) async fn scope<T>(
     request: &net::Request,
     response: &net::Response,
     stats: Arc<stats::Delta>,
-    accepted_items: Arc<Mutex<HashSet<String>>>,
+    submitted: Option<Arc<Mutex<Submitted>>>,
+    attempt: usize,
     execution: impl Future<Output = T>,
 ) -> T {
     CURRENT
         .scope(
-            Context::new(request, response, stats, accepted_items),
+            Context::new(request, response, stats, submitted, attempt),
             execution,
         )
         .await

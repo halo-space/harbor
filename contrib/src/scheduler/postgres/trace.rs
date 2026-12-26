@@ -54,8 +54,9 @@ impl Postgres {
                 "trace_id must not be empty".to_string(),
             ));
         }
-        snapshot
+        let initial_stats = snapshot
             .validate()
+            .and_then(|()| snapshot.initial_stats())
             .map_err(|message| scheduler::Error::InvalidTrace {
                 id: trace_id.clone(),
                 message,
@@ -100,6 +101,7 @@ impl Postgres {
             return Err(sql_error(error));
         }
 
+        super::settle::merge_stats(&mut transaction, &trace_id, initial_stats).await?;
         for request in &requests {
             self.insert_initial_request(&mut transaction, request)
                 .await?;

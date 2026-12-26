@@ -4,6 +4,64 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use harbor::scheduler::Init;
 use harbor::{Scheduler, Spider, Tx, downloader, engine, net, payload, scheduler, trace};
 
+pub(crate) async fn filtered_starts(scheduler: &impl Init) {
+    let config = harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: books
+  start:
+    - node: index
+      url: {from: "$vals.entry"}
+      allow_url_pattern: ['/books$']
+    - node: index
+      url: https://example.com/other
+      allow_url_pattern: ['/books$']
+graph: {nodes: {index: {}}}
+"#,
+    )
+    .unwrap();
+    scheduler.open(4).await.unwrap();
+    for (id, path) in [("blocked", "news"), ("mixed", "books")] {
+        let mut snapshot = trace::Snapshot::rules("books", config.clone());
+        snapshot
+            .params
+            .insert("entry".into(), format!("https://example.com/{path}").into());
+        let requests = config
+            .initial_requests("books", id, snapshot.params.clone())
+            .unwrap();
+        scheduler
+            .init(id.into(), snapshot.clone(), requests)
+            .await
+            .unwrap();
+        assert!(
+            scheduler
+                .init(id.into(), snapshot, Vec::new())
+                .await
+                .is_err()
+        );
+    }
+    let requests = scheduler.next_requests(4).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.trace_id, "mixed");
+    scheduler
+        .ack(&super::payload::processing(request))
+        .await
+        .unwrap();
+    let mut success = super::payload::success(request);
+    success.stats.insert(
+        "index".into(),
+        serde_json::to_value(harbor::stats::Counter {
+            total: 1,
+            done: 1,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    scheduler.success(&success).await.unwrap();
+    scheduler.close().await.unwrap();
+}
+
 /// A Rules trace is observable only when the Scheduler restores its Trace Snapshot onto a claim.
 /// Without that attachment, Engine treats the Request as code mode and never evaluates the edge.
 pub(super) async fn claimed_requests_preserve_trace<S>(scheduler: S)

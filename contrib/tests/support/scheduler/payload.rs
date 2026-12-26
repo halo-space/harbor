@@ -15,22 +15,13 @@ pub(crate) fn owned_request(id: &str, url: &str, task_id: &str, trace_id: &str) 
 }
 
 pub(crate) fn processing(request: &net::Request) -> payload::Payload {
-    let mut payload = payload::Payload::for_request(request, request.leased_by.clone());
-    payload.state = net::State::Processing;
-    payload
+    payload::Payload::processing(request)
 }
 
 pub(crate) fn success(request: &net::Request) -> payload::Payload {
-    let mut payload = payload::Payload::for_request(request, request.leased_by.clone());
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
-    payload
+    payload::Payload::done(request, 1, 2)
 }
 
 pub(crate) fn failure(request: &net::Request, error: &str) -> payload::Payload {
-    let mut payload =
-        payload::Payload::for_request(request, request.leased_by.clone()).failed(error);
-    payload.start_time = Some(1);
-    payload.end_time = Some(2);
-    payload
+    payload::Payload::failed(request, 1, 2, error)
 }

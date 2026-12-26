@@ -148,6 +148,15 @@ pub(super) async fn items<I: item::Item>(
         .map(|path| value::resolve_path(path, context))
         .transpose()?;
     let rows = source.as_ref().map(value::each);
+    let mut paths = value::ItemPaths::new();
+    for source in edge.vals.values() {
+        if let Some(path) = source.from.as_deref()
+            && path.starts_with("$item")
+            && !paths.contains_key(path)
+        {
+            paths.insert(path, crate::selector::json::item_path(path)?);
+        }
+    }
     let count = rows.map_or(1, <[Value]>::len);
     let mut items = Vec::with_capacity(count);
     let downloads = node
@@ -160,7 +169,7 @@ pub(super) async fn items<I: item::Item>(
         .map_err(crate::Error::Middleware)?;
     for index in 0..count {
         let row = Context {
-            item: rows.map(|rows| &rows[index]),
+            item: rows.map(|rows| (&rows[index], &paths)),
             ..*context
         };
         let values = || item(&node.fields, config, edge, &row);

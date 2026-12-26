@@ -17,6 +17,24 @@ const TIMING: conformance::Timing = conformance::Timing::new(
 );
 
 #[tokio::test]
+async fn counts_filtered_starts() {
+    let Some(server) = server::Server::connect().await else {
+        return;
+    };
+    let database = server.database("filtered-starts").await;
+    let scheduler = super::fixture::scheduler(database.url(), "filtered-starts");
+    conformance::filtered_starts(&scheduler).await;
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        r#"SELECT trace_id, total, done, `filter` FROM trace_stats WHERE name = 'index' ORDER BY trace_id"#,
+    ).fetch_all(database.pool()).await.unwrap();
+    assert_eq!(
+        rows,
+        [("blocked".into(), 2, 0, 2), ("mixed".into(), 2, 1, 1)]
+    );
+    database.remove().await;
+}
+
+#[tokio::test]
 async fn all_operations_conform() {
     let Some(server) = server::Server::connect().await else {
         return;

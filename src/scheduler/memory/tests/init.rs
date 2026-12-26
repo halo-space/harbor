@@ -16,7 +16,7 @@ async fn claim_uses_trace_snapshot_from_memory_domain() {
         .await
         .unwrap();
     scheduler
-        .push(payload::Payload::for_request(&request, WORKER).requests(vec![request]))
+        .push(payload::Payload::new().requests(vec![request]))
         .await
         .unwrap();
 

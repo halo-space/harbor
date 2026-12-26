@@ -321,10 +321,7 @@ async fn failure_stats_overflow_names_the_counter_without_partial_settlement() {
         .await
         .unwrap();
 
-    let mut overflow =
-        payload::Payload::for_request(&claimed, claimed.leased_by.clone()).failed("failed");
-    overflow.start_time = Some(1);
-    overflow.end_time = Some(2);
+    let mut overflow = payload::Payload::failed(&claimed, 1, 2, "failed");
     overflow.stats.insert(
         "parse".to_string(),
         serde_json::to_value(stats::Counter {

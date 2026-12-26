@@ -17,6 +17,16 @@ fn short_lease() -> Memory {
 }
 
 #[tokio::test]
+async fn counts_filtered_starts() {
+    let scheduler = new();
+    conformance::filtered_starts(&scheduler).await;
+    for (id, expected) in [("blocked", (2, 0, 2)), ("mixed", (2, 1, 1))] {
+        let stats = &scheduler.trace_stats(id)["index"];
+        assert_eq!((stats.total, stats.done, stats.filter), expected);
+    }
+}
+
+#[tokio::test]
 async fn conforms_to_the_contract() {
     conformance::run(new, true, conformance::Timing::memory()).await;
     conformance::lease(short_lease(), conformance::Timing::memory()).await;

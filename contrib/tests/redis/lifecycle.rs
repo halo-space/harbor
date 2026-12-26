@@ -128,10 +128,7 @@ async fn terminal_settlement_clears_lease_and_queue_fields() {
         .ack(&settlement::processing(&failed))
         .await
         .unwrap();
-    let mut failure =
-        payload::Payload::for_request(&failed, failed.leased_by.clone()).failed("failed");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&failed, 1, 2, "failed");
     scheduler.failure(&failure).await.unwrap();
 
     let mut connection = server.connection().await;

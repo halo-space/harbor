@@ -156,8 +156,7 @@ impl Redis {
         request: &net::Request,
         worker_id: &str,
     ) -> Result<i64, scheduler::Error> {
-        let mut payload = payload::Payload::for_request(request, worker_id);
-        payload.state = net::State::Processing;
+        let payload = payload::Payload::processing(request);
         self.refresh_execution(&payload, worker_id, false).await
     }
 

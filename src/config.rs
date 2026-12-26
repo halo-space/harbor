@@ -75,14 +75,9 @@ impl Config {
         let trace_id = trace_id.into();
         let mut requests = Vec::with_capacity(self.spider.start.len());
         for spec in &self.spider.start {
-            let url = start_url(spec, &vals)?;
-            if !spec.allow_url_pattern.is_empty() {
-                let parsed =
-                    Request::parse_url(&url).map_err(|error| Error::Message(error.to_string()))?;
-                if !spec.allows(parsed.as_str()) {
-                    continue;
-                }
-            }
+            let Some(url) = allowed_start(spec, &vals)? else {
+                continue;
+            };
             let mut request =
                 Request::new(url.clone()).map_err(|error| Error::Message(error.to_string()))?;
             request.set_node(spec.node.clone());
@@ -148,6 +143,20 @@ fn resolve_start(
         name if !name.contains('.') => vals.get(name).cloned(),
         name => vals.get(name.strip_prefix("vals.")?).cloned(),
     }
+}
+
+pub(crate) fn allowed_start(
+    spec: &graph::request::Spec,
+    params: &HashMap<String, Value>,
+) -> Result<Option<String>, Error> {
+    let url = start_url(spec, params)?;
+    if !spec.allow_url_pattern.is_empty() {
+        let parsed = Request::parse_url(&url).map_err(|error| Error::Message(error.to_string()))?;
+        if !spec.allows(parsed.as_str()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(url))
 }
 
 fn start_url(
@@ -693,6 +702,44 @@ graph:
         let error = Config::from_yaml(&rules).unwrap_err();
 
         assert!(error.to_string().contains("spider.start node"));
+    }
+
+    #[test]
+    fn rejects_request_only_item_middleware_on_load() {
+        for spec in [
+            r#"{name: dedup, args: {key: ["$request.url"]}}"#,
+            "{name: rate_limit, args: {qps: 1}}",
+        ] {
+            let yaml = format!(
+                "spider: {{name: test, start: [{{node: index, url: 'https://example.com'}}]}}\n\
+                 graph: {{nodes: {{index: {{middlewares: [{spec}]}}}}}}"
+            );
+            let error = Config::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains("node index has invalid Item middleware"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_download_rejects_a_key_on_load_even_when_skipped() {
+        for spec in [
+            "{name: download, hook: before_item, key: images}",
+            "{name: download, key: images, skip: true}",
+        ] {
+            let yaml = format!(
+                "spider: {{name: test, start: [{{node: index, url: 'https://example.com'}}]}}\n\
+                 graph: {{nodes: {{index: {{middlewares: [{spec}]}}}}}}"
+            );
+            let error = Config::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains("node index")
+                    && error.contains("download")
+                    && error.contains("omit key"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

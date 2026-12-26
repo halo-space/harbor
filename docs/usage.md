@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.8" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.8", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.8" }
+halo = { package = "halo-harbor", version = "=0.4.9" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.9", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.9" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -575,7 +575,7 @@ Propagate `scheduler::Error` on failure. A storage error is not an empty queue.
 | Method | When to use it and what to return |
 | --- | --- |
 | `open(concurrency)` | Acquire resources at startup. The argument is execution concurrency, not the claim batch size. |
-| `Init::init(trace_id, snapshot, requests)` | Atomically store the immutable Trace snapshot and its initial Requests. Check task and Trace identity. Save the snapshot even when the batch is empty. |
+| `Init::init(trace_id, snapshot, requests)` | Check task and Trace identity. Atomically save the immutable snapshot, initial Requests and filtered start counts from `snapshot.initial_stats()`. Save the snapshot and counters even when the batch is empty. |
 | `push(payload)` | Enqueue only `payload.requests`. Replaying an ID with the same initial snapshot is a no-op. Reject the entire batch on any conflict. |
 | `trace(trace_id)` | Return `Some(snapshot)`, or `None` only if the record is absent. |
 | `next_requests(limit)` | Atomically claim and restore at most `limit` eligible Requests for this Worker and its capture modes. Bind the owner and version. Return an empty `Vec` when none are ready; the Worker keeps waiting. |
@@ -587,15 +587,24 @@ Propagate `scheduler::Error` on failure. A storage error is not an empty queue.
 | `failure(&payload)` | Settle failure and merge statistics once. The remaining requeue budget decides whether to requeue or fail permanently. A requeued Request waits if no Worker is eligible. |
 | `close()` | Release resources on shutdown without changing settled results. |
 
-When implementing a backend, call the [`Payload` validators](../src/payload/contract.rs) before writing:
+When calling the Scheduler directly, build a [`Payload`](../src/payload/contract.rs) for the operation.
+Custom backends call the matching validator before writing:
 
-- Use `validate_push()` for enqueueing. Use `validate_ack()`, `validate_release()` and
-  `validate_refresh_lease()` respectively for confirming, releasing and renewing a claim.
-  All three claim operations require the `Processing` state.
-- Use `validate_success()` or `validate_failure()` for settlement. Both require
-  `0 <= start_time <= end_time` and empty Request and Item lists. Failure also requires a nonempty `error`.
-- Payload validation alone cannot prove ownership. Check Request ID, Worker and claim version
-  atomically with each claim update to reject writes by a previous owner.
+| Operation | Constructor | Backend validation |
+| --- | --- | --- |
+| `push` | `Payload::new().requests(requests)` | `validate_push()` |
+| `ack` | `Payload::processing(&request)` | `validate_ack()` |
+| `refresh_lease` | `Payload::processing(&request)` | `validate_refresh_lease()` |
+| `release` | `Payload::processing(&request)` | `validate_release()` |
+| `success` | `Payload::done(&request, start_time, end_time)` | `validate_success()` |
+| `failure` | `Payload::failed(&request, start_time, end_time, error)` | `validate_failure()` |
+
+Use the claimed `request` returned by `next_requests`. The constructors read `request.leased_by` and
+the claim version and set the state. A single `Processing` payload without completion fields works for
+acknowledgement, renewal and release. Settlement requires millisecond timestamps satisfying
+`0 <= start_time <= end_time` and empty Request and Item lists. Failure also requires a nonempty `error`.
+The backend must still check the Request ID, current Worker identity and claim version atomically with
+each update to reject writes by a previous owner.
 
 **4 methods with defaults**
 
@@ -907,6 +916,13 @@ Use `each: $fields.rows` on an Item edge to skip empty results, process a single
 or iterate an array. For CSS elements, read the current row text with `$item.text`. A single
 match does not require `default: []`.
 
+In an Item edge's `vals` with `each`, use `$item.published_by.login` for a nested field,
+`$item.authors[0].name` for the first author's name, or `$item['a.b']` for a literal key
+containing a dot. Each path can select at most one value. Use wildcards, slices, unions,
+filters and descendant searches in the upstream JSON extractor, not in `$item` mappings.
+Missing fields, out-of-range indices and `null` omit the mapped field. Values such as `0`,
+`false` and `""` are preserved.
+
 Rules loads task seeds, a request graph, extraction, bindings, and Item Schema from YAML, while the
 runtime still loads a Rust Spider. Multiple Rules configurations can share the same Spider business
 code and concrete Item type; a Rules `spider.name` becomes the local `task_id` and does not have to
@@ -984,6 +1000,9 @@ edge. Before deduplication, Harbor checks the resolved URL including its query a
 Any match allows the link. Unmatched links are neither queued nor retried, and the remaining
 rows keep their original indices and values. Empty, whitespace-only or invalid patterns fail
 when loading the configuration. The error identifies the list index.
+Each rejected start or child URL adds one to both `total` and `filter` on its target node.
+The Trace retains those counters even if every start URL is filtered. Enqueuing an allowed URL
+does not increment `total` in advance.
 For example, `/detail/42.html?page=1` does not match the first pattern. To allow any query or
 fragment, change `\.html$` to `\.html(?:[?#].*)?$`. Single-quoted YAML preserves backslashes.
 
@@ -995,6 +1014,10 @@ Rules constructs the Spider's Rust Item via the derived `Item::from_values`, ass
 and calls the built-in `item` function or the edge's `fn`.
 
 Define required fields, lengths, and formats in `item.schema.fields.<field>.rules`.
+Configure Item middleware on the node's `middlewares`. To enable Item deduplication, specify
+`hook: before_item` and use `$item.field` paths. Configure `rate_limit` and `$request.url`
+deduplication on Requests only.
+
 The built-in `before_item.validate` runs the schema by default and takes no rule arguments.
 To skip it, add `{name: validate, hook: before_item, skip: true}` to the node's `middlewares`.
 Rust Items without a schema pass through. Use custom `before_item` middleware for business
@@ -1142,6 +1165,14 @@ occurrence within the current parse attempt. Replaying the same output after a p
 therefore reuses its ID, while intentional identical children in one attempt remain distinct. An ID set
 with `Request::with_id` remains authoritative. This is Request-output replay protection, not business
 Dedup; Items and detached Tx output retain their at-least-once semantics.
+
+Within one execution of a parent Request, `error_parse` retries skip identical children already
+queued successfully. These children do not enter `before_scheduler` again or add to `total` or
+`dedup`. New children and unsuccessful submissions still go through admission. Duplicate URLs in
+one attempt or on different pages follow the configured dedup rules. Claiming the parent again starts
+with an empty submission record. Reusing an explicit ID with changed content still goes through
+the Scheduler's conflict check.
+
 The current Request is acknowledged before execution, has its lease refreshed through
 `Scheduler::refresh_lease` while it is running and while completion is being submitted, and then
 completed through `Scheduler::success` or `Scheduler::failure`. Each Scheduler owns its lease timeout
@@ -1291,8 +1322,8 @@ The executable depends directly on `fastrace` to install a Reporter. For a Worke
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.8" }
-worker = { package = "halo-harbor-worker", version = "=0.5.8", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.9" }
+worker = { package = "halo-harbor-worker", version = "=0.5.9", features = ["runtime-tracing"] }
 ```
 
 The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`
@@ -1585,6 +1616,11 @@ Media normalization does not download files by itself. Choose one source of atta
 
 Both modes support custom downloaders. By default, each attempt has 60 seconds to process
 all attachments of one Item. The size limit is 64 MiB per file.
+
+Harbor attaches one `before_item.download` instance by default. It does not accept `key`.
+To change its order, add `{name: download, hook: before_item, order: 125}` to the node's
+`middlewares`. Set `download: true` on each field you want to download. Configure attachment
+retries and backoff in `spider.attachment.retry`.
 
 Use `.with_middleware("download", ...)` to control the step before downloading.
 Return `Next::Continue(item)` from `before_item` to apply the attachment configuration.

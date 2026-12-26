@@ -15,6 +15,28 @@ const TIMING: conformance::Timing = conformance::Timing::new(
 );
 
 #[tokio::test]
+async fn counts_filtered_starts() {
+    let Some(server) = Handle::connect().await else {
+        return;
+    };
+    let namespace = super::server::namespace("filtered-starts");
+    conformance::filtered_starts(&server.redis(&namespace)).await;
+    let mut connection = server.connection().await;
+    for (id, expected) in [("blocked", (2, 0, 2)), ("mixed", (2, 1, 1))] {
+        let stats: (i64, i64, i64) = redis::cmd("HMGET")
+            .arg(super::key::stats(&namespace, id))
+            .arg("index.total")
+            .arg("index.done")
+            .arg("index.filter")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(stats, expected);
+    }
+    server.clear(&namespace).await;
+}
+
+#[tokio::test]
 async fn unsupported_mode_releases_for_corrected_worker() {
     let Some(server) = Handle::connect().await else {
         return;

@@ -4,12 +4,14 @@ use serde_json::Value;
 use crate::graph::rules::ValueRef;
 use crate::net;
 
+pub(super) type ItemPaths<'a> = IndexMap<&'a str, serde_json_path::JsonPath>;
+
 pub(super) struct Context<'a> {
     pub(super) request: &'a net::Request,
     pub(super) response: &'a net::Response,
     pub(super) fields: &'a IndexMap<String, Value>,
     pub(super) binds: &'a IndexMap<String, Value>,
-    pub(super) item: Option<&'a Value>,
+    pub(super) item: Option<(&'a Value, &'a ItemPaths<'a>)>,
 }
 
 pub(super) fn resolve(value_ref: &ValueRef, context: &Context<'_>) -> Result<Value, crate::Error> {
@@ -42,6 +44,11 @@ pub(super) fn resolve_optional_path(
     path: &str,
     context: &Context<'_>,
 ) -> Result<Option<Value>, crate::Error> {
+    if let Some((row, paths)) = context.item
+        && let Some(query) = paths.get(path)
+    {
+        return Ok(query.query(row).first().cloned());
+    }
     let (root, name) = path
         .strip_prefix('$')
         .and_then(|path| path.split_once('.'))
@@ -60,10 +67,6 @@ pub(super) fn resolve_optional_path(
             "node" => Some(Value::String(context.request.node_key().to_string())),
             _ => None,
         },
-        "item" => context
-            .item
-            .and_then(Value::as_object)
-            .and_then(|item| item.get(name).cloned()),
         _ => None,
     };
     Ok(value)

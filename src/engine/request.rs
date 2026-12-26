@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::engine::contract::Execute;
 use crate::error::spider::Error as SpiderError;
@@ -160,7 +159,7 @@ where
     let parse_retry = registry
         .retry_policy(&response.middlewares, "error_parse")
         .map_err(crate::Error::Middleware)?;
-    let accepted_items = Arc::new(Mutex::new(HashSet::new()));
+    let submitted = parse_retry.delay(0).map(|_| Arc::default());
     let mut parse_attempt = 0;
     loop {
         let parsing = crate::trace::operation(
@@ -170,7 +169,8 @@ where
                 claimed,
                 &response,
                 stats.clone(),
-                accepted_items.clone(),
+                submitted.clone(),
+                parse_attempt,
                 async { executor.parse(request.clone(), response.clone()).await },
             ),
             crate::trace::error_class,

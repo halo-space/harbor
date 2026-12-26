@@ -32,8 +32,7 @@ where
         return settle(execution.await).await;
     };
 
-    let mut payload = payload::Payload::for_request(request, request.leased_by.clone());
-    payload.state = net::State::Processing;
+    let payload = payload::Payload::processing(request);
     let deadline = expires_at(Some(policy), claim_started, request.id.as_str())?
         .expect("a Scheduler lease must produce a deadline");
     let refresh = refresh(scheduler, payload, policy, deadline);

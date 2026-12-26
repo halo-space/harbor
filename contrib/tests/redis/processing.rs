@@ -30,9 +30,8 @@ async fn settlement_uses_the_current_lease_worker_instead_of_payload_worker() {
     let mut active = settlement::processing(&claimed);
     active.worker_id = "reported-worker".to_string();
     scheduler.ack(&active).await.unwrap();
-    let mut failed = payload::Payload::for_request(&claimed, "reported-worker").failed("boom");
-    failed.start_time = Some(1);
-    failed.end_time = Some(2);
+    let mut failed = payload::Payload::failed(&claimed, 1, 2, "boom");
+    failed.worker_id = "reported-worker".to_string();
     scheduler.failure(&failed).await.unwrap();
 
     let mut connection = server.connection().await;
@@ -163,10 +162,7 @@ async fn indices_are_mode_scoped_and_removed_on_settlement() {
         .ack(&settlement::processing(&browser))
         .await
         .unwrap();
-    let mut failure =
-        payload::Payload::for_request(&browser, browser.leased_by.clone()).failed("failed");
-    failure.start_time = Some(1);
-    failure.end_time = Some(2);
+    let failure = payload::Payload::failed(&browser, 1, 2, "failed");
     browser_worker.failure(&failure).await.unwrap();
     assert!(
         score(&mut connection, &browser_index, &browser.id)

@@ -8,6 +8,9 @@ pub(super) async fn prepare(
     registry: &middleware::Registry,
 ) -> Result<(Vec<net::Request>, middleware::dedup::Batch), crate::Error> {
     let mut dedup = middleware::dedup::Batch::default();
+    if requests.is_empty() {
+        return Ok((requests, dedup));
+    }
     let requests = crate::trace::operation(
         "middleware.before_scheduler",
         None,

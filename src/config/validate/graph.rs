@@ -14,20 +14,12 @@ pub(super) fn check(config: &graph::Config, item_configured: bool) -> Result<(),
             super::harbor::check_allowed_domains(domains, &format!("node {name} allowed_domains"))?;
         }
         for spec in &node.middlewares {
-            crate::middleware::check(spec).map_err(|error| {
+            crate::middleware::check_item(spec).map_err(|error| {
                 config::Error::Message(format!(
                     "node {name} has invalid Item middleware {}: {error}",
                     spec.name
                 ))
             })?;
-            if let Some(hook) = spec.hook.as_deref()
-                && !crate::middleware::ITEM_HOOKS.contains(&hook)
-            {
-                return Err(config::Error::Message(format!(
-                    "node {name} Item middleware {} must use before_item or error_item",
-                    spec.name
-                )));
-            }
         }
     }
     let mut item_sources = HashSet::new();

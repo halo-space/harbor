@@ -29,8 +29,7 @@ where
     D: downloader::Download + 'static,
     E: engine::contract::Execute + 'static,
 {
-    let mut payload = payload::Payload::for_request(&request, request.leased_by.clone());
-    payload.state = crate::net::State::Processing;
+    let payload = payload::Payload::processing(&request);
     if claims.rejected() {
         claims.drain().await;
         return release_unstarted(scheduler.as_ref(), &payload).await;
@@ -98,16 +97,20 @@ where
             return Err(error);
         }
 
-        let mut payload = payload::Payload::for_request(&request, request.leased_by.clone());
-        payload.start_time = Some(start_time);
-        payload.end_time = Some(crate::utils::time::now_millis());
-        if let Err(error) = result {
-            payload = payload.failed(format!(
-                "request {} at node {} failed: {error}",
-                request.id,
-                request.node_key()
-            ));
-        }
+        let end_time = crate::utils::time::now_millis();
+        let mut payload = match result {
+            Ok(()) => payload::Payload::done(&request, start_time, end_time),
+            Err(error) => payload::Payload::failed(
+                &request,
+                start_time,
+                end_time,
+                format!(
+                    "request {} at node {} failed: {error}",
+                    request.id,
+                    request.node_key()
+                ),
+            ),
+        };
         payload.stats = stats.snapshot();
         Ok(payload)
     };

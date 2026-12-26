@@ -19,10 +19,34 @@ pub(crate) fn compile(expr: &str) -> Result<JsonPath, selector::Error> {
     JsonPath::parse(expr).map_err(|error| selector::Error::Json(error.to_string()))
 }
 
+/// An Item mapping reads at most one value from its current row, regardless of the input data.
+pub(crate) fn item_path(reference: &str) -> Result<JsonPath, selector::Error> {
+    let suffix = reference
+        .strip_prefix("$item")
+        .filter(|path| path.starts_with(['.', '[']))
+        .ok_or_else(|| selector::Error::Json(format!("invalid Item path: {reference}")))?;
+    let path = compile(&format!("${suffix}"))?;
+    let (list, descendant) = selections(suffix);
+    if list.is_some() || descendant {
+        return Err(selector::Error::Json(format!(
+            "Item path must select a single value: {reference}"
+        )));
+    }
+    Ok(path)
+}
+
 /// Split a Rules path at its last list selection. An empty suffix selects the rows themselves.
-/// JSONPath still evaluates both parts. Ignore punctuation in quoted keys and nested filters.
 pub(crate) fn rows(expr: &str) -> Option<(&str, &str)> {
+    let (end, _) = selections(expr);
+    let (rows, field) = expr.split_at(end?);
+    let field = field.trim_start();
+    (field.is_empty() || field.starts_with(['.', '['])).then_some((rows, field))
+}
+
+// JSONPath handles syntax and evaluation. Ignore punctuation in quoted keys and nested filters.
+fn selections(expr: &str) -> (Option<usize>, bool) {
     let mut end = None;
+    let mut descendant = false;
     let mut depth = 0usize;
     let mut multiple = false;
     let mut bytes = expr.bytes().enumerate();
@@ -46,20 +70,24 @@ pub(crate) fn rows(expr: &str) -> Option<(&str, &str)> {
             }
             b'*' | b':' | b',' | b'?' if depth == 1 => multiple = true,
             b']' => {
-                depth = depth.checked_sub(1)?;
+                let Some(parent) = depth.checked_sub(1) else {
+                    return (None, false);
+                };
+                depth = parent;
                 if depth == 0 && multiple {
                     end = Some(i + 1);
                 }
             }
             b'*' if depth == 0 => end = Some(i + 1),
             // A descendant search is not a single field per row.
-            b'.' if depth == 0 && expr[i..].starts_with("..") => end = None,
+            b'.' if depth == 0 && expr[i..].starts_with("..") => {
+                end = None;
+                descendant = true;
+            }
             _ => {}
         }
     }
-    let (rows, field) = expr.split_at(end?);
-    let field = field.trim_start();
-    (field.is_empty() || field.starts_with(['.', '['])).then_some((rows, field))
+    (end, descendant)
 }
 
 #[cfg(test)]
@@ -80,6 +108,17 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn item_paths_distinguish_selectors_from_quoted_keys() {
+        let row = serde_json::json!({"a..b[*]": {"x,y": [false]}, "a": {"b": 0}});
+        let flag = item_path(r#"$item['a..b[*]']["x,y"][0]"#).unwrap();
+        assert_eq!(flag.query(&row).first(), Some(&Value::Bool(false)));
+        assert_eq!(
+            item_path("$item.a.b").unwrap().query(&row).first(),
+            Some(&Value::from(0))
+        );
     }
 
     #[test]

@@ -223,6 +223,9 @@ impl Registry {
         attachment: Option<&crate::item::attachment::Config>,
     ) -> Result<Output<Box<dyn Item>>, Error> {
         let specs = crate::item::middleware_specs(item.as_ref());
+        for spec in &specs {
+            super::check_item(spec)?;
+        }
         for bind in self.resolve(&specs, "before_item", true)? {
             item = match bind.middleware.before_item(item, &bind.spec).await? {
                 Next::Continue(item) => item,
@@ -909,6 +912,48 @@ mod tests {
         };
 
         assert!(matches!(error, Error::InvalidConfig { name, .. } if name == "validate"));
+    }
+
+    #[tokio::test]
+    async fn item_download_has_one_effective_instance() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = Registry::new().with_attachment_downloader(AttachmentProbe(calls.clone()));
+        let config = crate::item::attachment::Config {
+            enabled: true,
+            ..Default::default()
+        };
+        let download = Spec::new("download").hook("before_item");
+        for spec in [
+            download.clone().key("images"),
+            download.clone().key("").skip(),
+        ] {
+            let mut item = attachment_item();
+            item.state_mut().middlewares_mut().push(spec);
+            assert!(matches!(
+                registry.before_item(Box::new(item), Some(&config)).await,
+                Err(Error::InvalidConfig { name, .. }) if name == "download"
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mut item = attachment_item();
+        item.state_mut()
+            .middlewares_mut()
+            .extend([download.clone().order(110), download.order(125)]);
+        let chain = registry
+            .resolve(item.state().middlewares(), "before_item", true)
+            .unwrap();
+        let orders: Vec<_> = chain
+            .iter()
+            .filter(|bind| bind.spec.name == "download")
+            .map(|bind| bind.order)
+            .collect();
+        assert_eq!(orders, [125]);
+        assert!(matches!(
+            registry.before_item(Box::new(item), Some(&config)).await,
+            Ok(Output::Continue(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

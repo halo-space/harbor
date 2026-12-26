@@ -69,6 +69,15 @@ graph: {nodes: {index: {}}}
     let starts = runtime.scheduler.next_requests(10).await.unwrap();
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0].vals["marked"], true);
+    let filtered = crate::stats::Counter {
+        total: 1,
+        filter: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        runtime.scheduler.trace_stats(&starts[0].trace_id)["index"],
+        filtered
+    );
 
     let snapshot = crate::trace::Snapshot::rules("books", config);
     let messages = ["conflict", "accepted", "duplicate"]
@@ -88,6 +97,9 @@ graph: {nodes: {index: {}}}
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0].trace_id, "accepted");
     assert_eq!(starts[0].vals["marked"], true);
+    for id in ["conflict", "accepted", "duplicate"] {
+        assert_eq!(scheduler.trace_stats(id)["index"], filtered);
+    }
 }
 
 #[tokio::test]

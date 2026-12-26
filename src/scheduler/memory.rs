@@ -379,9 +379,10 @@ impl scheduler::Init for Memory {
                 "trace_id must not be empty".to_string(),
             ));
         }
-        snapshot
+        let initial_stats = snapshot
             .sort_binds()
             .and_then(|()| snapshot.validate())
+            .and_then(|()| snapshot.initial_stats())
             .map_err(|message| scheduler::Error::InvalidTrace {
                 id: trace_id.clone(),
                 message,
@@ -430,6 +431,11 @@ impl scheduler::Init for Memory {
 
         let now = crate::utils::time::now_millis();
         state.trace_activity.insert(trace_id.clone(), now);
+        if !initial_stats.is_empty() {
+            state
+                .trace_stats
+                .insert(trace_id.clone(), initial_stats.into_iter().collect());
+        }
         state.trace_snapshots.insert(trace_id, Arc::new(snapshot));
         for (snapshot, snapshot_hash) in queue {
             state

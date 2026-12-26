@@ -313,7 +313,7 @@ Memory 提供显式 `Memory::cleanup(before)`，清理超过截止时间的终�
 
 实现结果：
 
-- `before_item` 的 `download` Middleware 支持按实例 `skip: true` 跳过附件下载。
+- `before_item.download` 默认挂载且只有一个实例，不接受 `key`；可用 `skip: true` 跳过附件下载并保留 Item。
 - 自定义 `AttachmentDownloader` 通过 `with_attachment_downloader(...)` 注入。
 - `rules_node_can_skip_item_download_middleware` 已覆盖跳过下载路径。
 
@@ -1147,6 +1147,42 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   真实 Chrome 的混合抓取测试通过。附件下载配置不变。
 - [x] 113. 保留 Rust 1.97.0 的完整检查，增加独立 stable Clippy 任务。
   本地 Rust 1.101.0 全工作区全特性 Clippy 通过，工作流已解析检查，尚未推送执行。
+
+## 独立消费者复查（114 至 121）
+
+### P1
+
+- [x] 114. 内置附件下载器在发送、检查响应状态、读取响应体失败时从错误中移除 URL。
+  独立消费者请求带签名参数的真实 404 地址，只返回 HTTP 状态和原因，媒体 URL 不变。
+- [x] 115. DSL 加载和 Rust Item 执行前均检查挂载对象。Item 节点拒绝 `rate_limit`
+  和 Request 去重参数；启用去重须指定 `before_item` 和 `$item.*`。已覆盖省略 hook、
+  错误 hook、正常 Item 去重、自定义中间件和跳过实例。
+- [x] 116. `each` 的 `$item` 映射支持嵌套字段、数组下标和带点键名，加载时拒绝多值路径。
+  每行独立取值，缺失或 `null` 省略字段，不回退到页面值。独立消费者从 crates.io 抓取
+  `halo-harbor` 0.4.8、0.4.7，Redis Store 中两条记录的 `login` 均为 `halo-space`。
+
+### P2
+
+- [x] 117. Redis 同批按 `trace_id` 只传输、解析一次 Trace 快照，不跨批缓存。
+  快照增大 64 KiB，实测一次领取 5 条同 Trace 请求的额外传输从 327,745 字节降至
+  65,539 字节，与领取 1 条相同。混合批次中损坏的快照不影响其他 Trace 结算。
+- [x] 118. `before_item.download` 只保留一个实例。DSL 和 Rust 均拒绝带 `key` 的配置，
+  包括 `skip: true`。独立消费者请求真实 404 附件，重试设为 0 时，默认和调整 `order`
+  均调用下载器 1 次，跳过时 0 次。三种有效配置各写入 1 条 JSONL，均保留原始媒体地址。
+- [x] 119. 同一父 Request 本次执行中，解析重试跳过已成功入队的相同子请求，不重复统计。
+  真实请求 crates.io，使用 Redis Scheduler 和 Redis Store，分别开关去重，各跑两轮。
+  每轮父请求解析 2 次，详情请求只进入 `before_scheduler` 1 次，
+  `detail.total=1, detail.done=1, detail.dedup=0`，写入 2 条 Item。
+- [x] 120. 起始链接被 `allow_url_pattern` 过滤时，在创建 Trace 的同一事务中按目标节点
+  记录 `total` 和 `filter`。Memory、Redis、MySQL、PostgreSQL 实测两条均被过滤为
+  `total=2, filter=2`，一条放行并执行成功为 `total=2, done=1, filter=1`。重复初始化不重计。
+
+### P3
+
+- [x] 121. 已领取的 Request 用 `Payload::processing` 确认、续租或归还，用 `Payload::done`
+  和 `Payload::failed` 结算。构造时读取 `leased_by` 和领取版本，Scheduler 仍独立校验执行权。
+  独立消费者直连 Redis 验证：归还后重新领取，版本从 1 变为 2，旧版本结算被拒绝，
+  新版本成功结算；另一条请求失败结算。两条记录的执行者均为实际领取的 Worker。
 
 ## 外部验收测试
 

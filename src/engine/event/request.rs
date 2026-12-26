@@ -12,9 +12,17 @@ pub(super) async fn handle<S>(
 where
     S: scheduler::Scheduler + Send,
 {
+    let tracking = context.filter(|context| context.tracks_outputs());
+    let explicit = tracking
+        .map(|context| context.explicit_ids(&requests))
+        .transpose()?
+        .unwrap_or_default();
     let ids = context
         .map(|context| context.assign_ids(&mut requests))
         .transpose()?;
+    if let Some(context) = tracking {
+        context.retain_requests(&mut requests, &explicit);
+    }
     let (requests, dedup) = crate::engine::admission::prepare(requests, context, &registry).await?;
     if requests.is_empty() {
         if let Some(ids) = ids {
@@ -23,6 +31,10 @@ where
         return Ok(());
     }
 
+    let submitted = tracking.map(|context| {
+        let ids = requests.iter().map(|request| request.id.clone()).collect();
+        (context, ids)
+    });
     let payload = context
         .map(Context::payload)
         .unwrap_or_default()
@@ -36,6 +48,9 @@ where
     )
     .await
     .map_err(crate::Error::Scheduler)?;
+    if let Some((context, ids)) = submitted {
+        context.mark_requests(ids, explicit);
+    }
     if let Some(ids) = ids {
         ids.commit();
     }
@@ -69,6 +84,123 @@ mod tests {
         request.task_id = "task".into();
         request.trace_id = "trace".into();
         request
+    }
+
+    #[tokio::test]
+    async fn parse_retry_only_skips_successful_pushes_of_the_same_parent() {
+        use crate::harbor::tx;
+        use crate::stats;
+
+        let scheduler = queue().await;
+        let registry = Arc::new(middleware::Registry::new());
+        let (sender, _events) = tx::channel(1);
+        let parent = article("parent");
+        let response = net::Response::new(parent.clone(), net::StatusCode(200), "");
+        let submitted = Some(Arc::default());
+        let stats = Arc::new(stats::Delta::default());
+        for attempt in 0..3 {
+            tx::scope(
+                &parent,
+                &response,
+                stats.clone(),
+                submitted.clone(),
+                attempt,
+                async {
+                    let context = sender.context().unwrap();
+                    let mut child = article("child");
+                    if attempt == 0 {
+                        child.version = 1;
+                    }
+                    let outcome = handle(
+                        vec![child],
+                        Some(&context),
+                        scheduler.clone(),
+                        registry.clone(),
+                    )
+                    .await;
+                    if attempt == 0 {
+                        assert!(matches!(outcome, Err(crate::Error::Scheduler(_))));
+                        assert_eq!(scheduler.queued_len(), 0);
+                    } else {
+                        outcome.unwrap();
+                        assert_eq!(scheduler.queued_len(), 1);
+                    }
+                },
+            )
+            .await;
+        }
+        assert!(stats.snapshot().is_empty());
+
+        // A different parent emitting the same URL is a real business duplicate.
+        let other = article("other-parent");
+        let response = net::Response::new(other.clone(), net::StatusCode(200), "");
+        tx::scope(
+            &other,
+            &response,
+            stats.clone(),
+            Some(Arc::default()),
+            0,
+            async {
+                let context = sender.context().unwrap();
+                handle(
+                    vec![article("other-child")],
+                    Some(&context),
+                    scheduler.clone(),
+                    registry,
+                )
+                .await
+                .unwrap();
+            },
+        )
+        .await;
+        assert_eq!(scheduler.queued_len(), 1);
+        assert_eq!(stats.snapshot()["index"]["dedup"], 1);
+        assert_eq!(stats.snapshot()["index"]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn parse_retry_does_not_hide_a_changed_request_with_an_explicit_id() {
+        use crate::harbor::tx;
+        let scheduler = queue().await;
+        let registry = Arc::new(middleware::Registry::new());
+        let (sender, _events) = tx::channel(1);
+        let parent = article("parent");
+        let response = net::Response::new(parent.clone(), net::StatusCode(200), "");
+        let submitted = Some(Arc::default());
+        for attempt in 0..2 {
+            let mut child = article("child");
+            child.middlewares.clear();
+            child.url = format!("https://example.com/{attempt}");
+            let result = tx::scope(
+                &parent,
+                &response,
+                Arc::default(),
+                submitted.clone(),
+                attempt,
+                async {
+                    let context = sender.context().unwrap();
+                    handle(
+                        vec![child],
+                        Some(&context),
+                        scheduler.clone(),
+                        registry.clone(),
+                    )
+                    .await
+                },
+            )
+            .await;
+            if attempt == 0 {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("conflicts with existing snapshot")
+                );
+            }
+        }
+        assert_eq!(scheduler.queued_len(), 1);
     }
 
     #[tokio::test]

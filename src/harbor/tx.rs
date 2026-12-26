@@ -164,7 +164,7 @@ impl Tx {
             }
         }
         if let Some(context) = &context {
-            context.retain_unaccepted(&mut items);
+            context.retain_items(&mut items);
         }
         if items.is_empty() {
             if let Some(ids) = ids {
@@ -172,10 +172,10 @@ impl Tx {
             }
             return Ok(());
         }
-        let item_ids = items
-            .iter()
-            .map(|item| item.id().to_string())
-            .collect::<Vec<_>>();
+        let item_ids = context
+            .as_ref()
+            .filter(|context| context.tracks_outputs())
+            .map(|_| items.iter().map(|item| item.id().to_string()).collect());
 
         let permit = self.capacity.acquire().await;
         match self
@@ -190,8 +190,8 @@ impl Tx {
             .await
         {
             Ok(()) => {
-                if let Some(context) = &context {
-                    context.mark_items(&item_ids);
+                if let (Some(context), Some(ids)) = (&context, item_ids) {
+                    context.mark_items(ids);
                 }
                 if let Some(ids) = ids {
                     ids.commit();
