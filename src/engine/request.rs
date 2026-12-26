@@ -8,6 +8,43 @@ use crate::{downloader, middleware, net, scheduler, stats};
 
 pub(super) mod task;
 
+async fn download(
+    request: &net::Request,
+    downloader: &impl downloader::Download,
+    registry: &middleware::Registry,
+    attempt: usize,
+) -> Result<middleware::registry::Output<net::Response>, crate::Error> {
+    let fetch = async {
+        crate::trace::record_http_method(&request.method);
+        let response = downloader.fetch(request.clone()).await?;
+        crate::trace::record_http_status(response.status);
+        if response.vals.get("topic") != request.vals.get("topic") {
+            return Err(downloader::Error::InvalidConfig(
+                "downloader must preserve vals.topic".to_string(),
+            ));
+        }
+        Ok(response)
+    };
+    let response =
+        crate::trace::operation("downloader.fetch", Some(attempt), fetch, |_| "download").await?;
+    let after_download = async {
+        registry
+            .after_download(response)
+            .await
+            .map_err(|error| match error {
+                middleware::Error::Download(error) => crate::Error::Download(error),
+                other => crate::Error::Middleware(other),
+            })
+    };
+    crate::trace::operation(
+        "middleware.after_download",
+        Some(attempt),
+        after_download,
+        crate::trace::error_class,
+    )
+    .await
+}
+
 /// 执行一条已领取 Request 的完整下载与解析生命周期。
 pub(crate) async fn execute<E, D>(
     claimed: &net::Request,
@@ -52,81 +89,50 @@ where
         return Ok(());
     }
 
-    let download_retry = registry
-        .retry_policy(&request.middlewares, "error_download")
-        .map_err(crate::Error::Middleware)?;
+    let download_retry = registry.download_retry(&request)?;
     let mut download_attempt = 0;
     let response = loop {
-        let fetch = async {
-            crate::trace::record_http_method(&request.method);
-            let response = downloader.fetch(request.clone()).await?;
-            crate::trace::record_http_status(response.status);
-            if response.vals.get("topic") != claimed.vals.get("topic") {
-                return Err(downloader::Error::InvalidConfig(
-                    "downloader must preserve vals.topic".to_string(),
-                ));
-            }
-            Ok(response)
-        };
-        match crate::trace::operation(
-            "downloader.fetch",
-            Some(download_attempt + 1),
-            fetch,
-            |_| "download",
+        let error = match download(
+            &request,
+            downloader.as_ref(),
+            &registry,
+            download_attempt + 1,
         )
         .await
         {
-            Ok(response) => break response,
-            Err(error @ downloader::Error::UnsupportedMode(_)) => {
-                return Err(crate::Error::Download(error));
-            }
-            Err(downloader::Error::DisallowedRedirect(_)) => {
+            Ok(middleware::registry::Output::Continue(response)) => break response,
+            Ok(middleware::registry::Output::Skip { .. })
+            | Err(crate::Error::Download(downloader::Error::DisallowedRedirect(_))) => {
                 stats.filter(claimed.node_key(), 1);
                 return Ok(());
             }
-            Err(error) => {
-                if let Some(delay) = download_retry.delay(download_attempt) {
-                    download_attempt += 1;
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                let message = error.to_string();
-                stats.download(claimed.node_key(), 1);
-                if let Err(callback_error) = crate::trace::operation(
-                    "middleware.error_download",
-                    None,
-                    registry.error_download(&request, &message),
-                    |_| "middleware",
-                )
-                .await
-                {
-                    tracing::error!(request_id = %claimed.id, %callback_error,
-                        "failed to run download error middleware");
-                }
-                return Err(crate::Error::Download(error));
+            Err(error @ crate::Error::Download(downloader::Error::UnsupportedMode(_))) => {
+                return Err(error);
             }
+            Err(crate::Error::Download(error)) => error,
+            Err(error) => return Err(error),
+        };
+        if let Some(delay) = download_retry.download_delay(download_attempt, &error) {
+            download_attempt += 1;
+            tracing::warn!(request_id = %claimed.id, attempt = download_attempt,
+                delay_ms = delay.as_millis(), %error, "retrying download");
+            tokio::time::sleep(delay).await;
+            continue;
         }
-    };
-
-    let after_download = async {
-        registry
-            .after_download(response)
-            .await
-            .map_err(crate::Error::Middleware)
-    };
-    let response = match crate::trace::operation(
-        "middleware.after_download",
-        None,
-        after_download,
-        crate::trace::error_class,
-    )
-    .await?
-    {
-        middleware::registry::Output::Continue(response) => response,
-        middleware::registry::Output::Skip { .. } => {
-            stats.filter(claimed.node_key(), 1);
-            return Ok(());
+        stats.download(claimed.node_key(), 1);
+        let message = error.to_string();
+        if let Err(callback_error) = crate::trace::operation(
+            "middleware.error_download",
+            None,
+            registry.error_download(&request, &message),
+            |_| "middleware",
+        )
+        .await
+        {
+            tracing::error!(request_id = %claimed.id, %callback_error,
+                "failed to run download error middleware");
         }
+        return Err(crate::Error::Download(error));
     };
 
     let before_parse = async {
@@ -413,6 +419,107 @@ mod tests {
         request.trace_id = "trace-1".to_string();
         request.set_snapshot(Arc::new(crate::trace::Snapshot::code("task-1")));
         request
+    }
+
+    #[tokio::test]
+    async fn http_retries_only_parse_success_and_only_report_terminal_failure() {
+        struct Responses {
+            calls: AtomicUsize,
+            codes: &'static [u16],
+        }
+
+        impl downloader::Download for Responses {
+            async fn open(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn fetch(
+                &self,
+                request: net::Request,
+            ) -> Result<net::Response, downloader::Error> {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                let code = self.codes[attempt];
+                Ok(net::Response::new(request, net::StatusCode(code), "body"))
+            }
+        }
+
+        struct Report(Arc<AtomicUsize>);
+        #[async_trait]
+        impl middleware::Middleware for Report {
+            async fn error_download(
+                &self,
+                _: &net::Request,
+                message: &str,
+                _: &middleware::Spec,
+            ) -> Result<(), middleware::Error> {
+                assert!(message.contains("HTTP response status"));
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let request = claimed("https://example.com")
+            .with_middleware(middleware::Spec::new("report").hook("error_download"));
+        let custom = middleware::Spec::new("retry")
+            .hook("error_download")
+            .args(serde_json::json!({"count":1,"backoff":[],"statuses":[404]}));
+        for (request, codes, success) in [
+            (request.clone(), &[514_u16, 200] as &[u16], true),
+            (request.clone(), &[404], false),
+            (request.clone().with_retry(2, [0]), &[503, 514, 429], false),
+            (request.clone().with_retry(0, []), &[503], false),
+            (
+                request.clone().with_middleware(custom.clone()),
+                &[404, 200],
+                true,
+            ),
+            (request.clone().with_middleware(custom), &[503], false),
+            (
+                request.with_middleware(
+                    middleware::Spec::new("validate")
+                        .hook("after_download")
+                        .skip(),
+                ),
+                &[404],
+                true,
+            ),
+        ] {
+            let reports = Arc::new(AtomicUsize::new(0));
+            let registry = Arc::new(middleware::Registry::new());
+            registry.register("report", Report(reports.clone()));
+            let downloader = Arc::new(Responses {
+                calls: AtomicUsize::new(0),
+                codes,
+            });
+            let executor = Arc::new(Executor {
+                parses: AtomicUsize::new(0),
+            });
+            let stats = Arc::new(stats::Delta::default());
+            let result = execute(
+                &request,
+                downloader.clone(),
+                executor.clone(),
+                registry,
+                stats.clone(),
+            )
+            .await;
+            if success {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result,Err(crate::Error::Download(downloader::Error::HttpStatus{status,..})) if status == *codes.last().unwrap())
+                );
+            }
+            assert_eq!(downloader.calls.load(Ordering::SeqCst), codes.len());
+            assert_eq!(reports.load(Ordering::SeqCst), usize::from(!success));
+            assert_eq!(executor.parses.load(Ordering::SeqCst), usize::from(success));
+            let counters = stats.snapshot();
+            assert_eq!(counters["index"]["download"], usize::from(!success));
+            assert_eq!(counters["index"]["filter"], 0);
+            assert_eq!(counters["index"]["done"], usize::from(success));
+        }
     }
 
     #[tokio::test]

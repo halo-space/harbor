@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.5" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.5", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.5" }
+halo = { package = "halo-harbor", version = "=0.4.6" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.6", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.6" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -231,6 +231,32 @@ the last value repeats. Only the Scheduler maintains `requeue_count`. In the DSL
 `requeue_limit` on `spider.start[*]` or `graph.edges[*].request` (default 0, maximum 128).
 The initial execution does not count as a requeue.
 
+Without an explicit download retry policy, GET, HEAD, PUT, DELETE and OPTIONS retry transient
+network errors and HTTP 408, 429, 500, 502, 503, 504, 509 and 512 through 599 (including 514).
+The Worker makes up to three additional attempts after 1, 3 and 5 seconds. A valid `Retry-After`
+(seconds or an HTTP date) can extend the wait. POST and PATCH require explicit opt-in; only
+enable retries when it is safe to replay the request. Parsing and Item submission do not inherit
+these defaults.
+
+Set `error_download` on a start or child request to override the policy. This example retries
+only HTTP 429 and 503 and waits at least two seconds before the first retry:
+
+```yaml
+middlewares:
+  - hook: error_download
+    name: retry
+    args:
+      count: 2
+      backoff: [2000, 5000]
+      statuses: [429, 503]
+```
+
+`statuses` replaces the built-in list. Omit it to keep that list or use `[]` to disable only
+HTTP status retries. Set `count: 0` or `skip: true` on the retry instance to disable download
+retries. An unlisted error status such as 404 or an exhausted retry budget fails the Request
+at `after_download.validate` without parsing. Only the final failure increments the node's
+`download` counter. Use `before_parse` for content checks; return `Next::Skip` to record a filter.
+
 With `requeue_limit: 1`, the first settled failure requeues the Request with `requeue_count=1`:
 
 - Memory allows its only Worker, `local`, to claim it again.
@@ -258,11 +284,10 @@ In the real Redis run, one Request was recovered after Worker 01 crashed and Wor
 ready and processing queues. The restart scenario produced 420 successful Request completions. The failure
 scenario performed one requeue and then reached the expected terminal failure.
 
-The latest Redis data-integrity run used the same Rules configuration with 8 Traces. After Worker 01 was
-terminated and one Request was recovered, Worker 02 completed all 64 Requests. Redis contained 8 Traces,
-64 successful completions, 18 Items, and zero Requests in the ready, processing, or ready-events queues.
-Trace statistics reported `items.total=18`, `items.done=18`, and `items.download=0`; every stored Item was
-valid JSON and contained a fund code.
+Check output, not just successful settlements. The EastMoney example reads two pages of three funds
+per Trace and emits one Item per detail page. Check `ranking.done=2`, `detail.done=6` and `items.done=6`
+per `trace_id`, then match each Item to a detail by `request_id` and fund code. Eight Traces should
+produce 64 Requests and 48 Items. The same funds can appear in different Traces.
 
 Use `Request.vals` before downloading. `Response::new` inherits these values. The
 `after_download` and `before_parse` hooks can update or remove business fields in
@@ -1192,7 +1217,7 @@ install a Reporter:
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.5", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.6", features = ["runtime-tracing"] }
 ```
 
 The Cargo feature alone does not sample Requests. The executable must also install one process-wide

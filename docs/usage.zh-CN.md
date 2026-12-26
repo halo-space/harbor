@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.5" }
+halo = { package = "halo-harbor", version = "=0.4.6" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.5", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.6", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.5" }
+worker = { package = "halo-harbor-worker", version = "=0.5.6" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -195,6 +195,29 @@ Redis、MySQL、PostgreSQL 使用相同的 Worker ID 重启时，先确认旧进
 - `with_requeue_limit(2)`：当前 Request 失败结算后，最多重新入队 2 次。
   取值为 `0..=128`，默认 0。首次领取不算重新入队。
 
+未配置抓取重试时，GET、HEAD、PUT、DELETE、OPTIONS 遇到临时网络错误或 HTTP 408、429、
+500、502、503、504、509、512 至 599（包括 514）时，当前 Worker 最多再试 3 次，依次等待
+1、3、5 秒。有效的 `Retry-After`（秒数或 HTTP 日期）指定更长等待时间时，按它等待。
+POST、PATCH 不自动重发，确认请求可以安全重复后再显式配置。解析和 Item 不继承这组默认值。
+
+在起始请求或后续请求的 `middlewares` 中配置 `error_download` 可覆盖默认值。例如只对
+429 和 503 重试，并在第一次失败后等待至少 2 秒：
+
+```yaml
+middlewares:
+  - hook: error_download
+    name: retry
+    args:
+      count: 2
+      backoff: [2000, 5000]
+      statuses: [429, 503]
+```
+
+`statuses` 是替换名单，省略时使用内置名单，`[]` 仅关闭 HTTP 状态码重试。`count: 0`
+或在该实例上写 `skip: true` 可关闭抓取重试。未列入名单的异常状态（如 404）或重试耗尽的响应
+在 `after_download.validate` 处失败，不进入解析。最终失败只记一次节点 `download`。
+`before_parse` 留给业务内容判断；主动返回 `Next::Skip` 才按内容过滤记入 `filter`。
+
 DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`。
 `requeue_count` 是调度器维护的实际次数，不是 DSL 配置项。
 
@@ -205,7 +228,7 @@ DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`
   A 失败后请求保持 `pending`，等待同一队列中支持该抓取模式的 B。A 用同一 ID 重启也不能重领。
   等待不会消耗次数。B 再失败则额度耗尽，这条请求变为 `failed`。
 
-如果持久化队列长期只运行一个 Worker，需要在本机重试时使用 `with_retry(...)`，保持 `requeue_limit` 为 0。
+如果持久化队列长期只运行一个 Worker，保持 `requeue_limit` 为 0，按需用 `with_retry(...)` 调整本机重试。
 
 ### 持久化 Worker 验收
 
@@ -220,10 +243,10 @@ Request。外部健康检查确认旧 Worker 离线后，另一个已打开的 S
 本次真实 Redis 验收结果：Worker 01 崩溃后回收 1 条 Request，Worker 02 接管后 ready/processing 队列均归零；
 重启场景的 420 条 Request completion 全部成功。失败场景按 `requeue_limit: 1` 完成一次重新入队后进入最终失败。
 
-最新 Redis 数据完整性验收仍使用同一份 Rules 配置，共运行 8 个 Trace。Worker 01 终止并回收 1 条 Request
-后，Worker 02 完成全部 64 条 Request。Redis 中保留 8 个 Trace、64 条成功 completion 和 18 条 Item，
-ready、processing、ready-events 队列均为 0。Trace 统计为 `items.total=18`、`items.done=18`、
-`items.download=0`，所有 Item 都是有效 JSON 且包含基金代码。
+核对业务完整性时，不要只看成功结算数。东财示例每个 Trace 取 2 页、每页 3 条，每条详情应写入
+1 条 Item。按 `trace_id` 检查 `ranking.done=2`、`detail.done=6`、`items.done=6`，
+再用 `request_id` 和基金代码核对详情与 Item 是否一一对应。8 个 Trace 应有 64 条 Request 和
+48 条 Item；不同 Trace 可以重复采集同一基金。
 
 ## 部署注意事项
 

@@ -28,7 +28,7 @@ resolver = "3"
 edition = "2024"
 license = "MIT"
 rust-version = "1.97.0"
-version = "0.4.5"
+version = "0.4.6"
 
 [workspace.dependencies]
 async-openai = { version = "0.41.1", default-features = false, features = ["chat-completion", "middleware", "rustls"] }
@@ -44,6 +44,7 @@ flate2 = "1"
 futures-util = "0.3"
 futures-executor = "0.3"
 http = "1"
+httpdate = "1"
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 redis = { version = "1.4.1", default-features = false, features = ["connection-manager", "script", "streams", "tokio-rustls-comp"] }
@@ -96,6 +97,7 @@ fastrand = { workspace = true }
 futures-util = { workspace = true }
 futures-executor = { workspace = true }
 http = { workspace = true }
+httpdate = { workspace = true }
 indexmap = { workspace = true }
 kameo = { workspace = true }
 mime = { workspace = true }

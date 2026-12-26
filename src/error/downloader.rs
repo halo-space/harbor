@@ -10,6 +10,12 @@ pub enum Error {
     #[error("http request failed: {0}")]
     Http(#[source] reqwest::Error),
 
+    #[error("HTTP response status {status}")]
+    HttpStatus {
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+    },
+
     #[error("invalid downloader configuration: {0}")]
     InvalidConfig(String),
 

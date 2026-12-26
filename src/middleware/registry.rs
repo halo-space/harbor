@@ -282,6 +282,22 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn download_retry(
+        &self,
+        request: &Request,
+    ) -> Result<crate::middleware::retry::Policy, Error> {
+        let hook = "error_download";
+        // An explicit zero budget or skip must also suppress automatic retries.
+        if http::Method::from(&request.method).is_idempotent()
+            && !request.middlewares.iter().any(|spec| {
+                spec.name == "retry" && spec.hook.as_deref().is_none_or(|value| value == hook)
+            })
+        {
+            return crate::middleware::retry::Policy::from_spec(&Spec::new("retry"), hook);
+        }
+        self.retry_policy(&request.middlewares, hook)
+    }
+
     pub(crate) fn retry_policy(
         &self,
         specs: &[Spec],
@@ -304,7 +320,7 @@ impl Registry {
 
         let mut policy = crate::middleware::retry::Policy::default();
         for (_, spec) in effective {
-            policy.extend(crate::middleware::retry::Policy::from_spec(&spec)?);
+            policy.extend(crate::middleware::retry::Policy::from_spec(&spec, hook)?);
         }
         Ok(policy)
     }

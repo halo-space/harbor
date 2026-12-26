@@ -4755,8 +4755,10 @@ async fn engine_retries_the_same_failure_payload_after_a_lost_response() {
         delay_second_claim: false,
     };
     init_run(&scheduler).await;
-    let mut request = bound_request("https://example.com/retry");
-    request.requeue_limit = 2;
+    // Exercise settlement retries independently of the download retry budget.
+    let request = bound_request("https://example.com/retry")
+        .with_retry(0, [])
+        .with_requeue_limit(2);
     scheduler
         .push(payload::Payload::new().requests(vec![request]))
         .await

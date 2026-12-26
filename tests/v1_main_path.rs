@@ -669,7 +669,7 @@ async fn payload_contains_request_and_item_stats() {
 }
 
 #[tokio::test]
-async fn default_validate_filters_response_before_parse_and_records_stats() {
+async fn not_found_fails_the_request_without_filtering_or_parsing() {
     let records = Arc::new(Mutex::new(Vec::new()));
     let scheduler = RecordingScheduler::new(records.clone());
     init_run(&scheduler).await;
@@ -690,10 +690,12 @@ async fn default_validate_filters_response_before_parse_and_records_stats() {
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let records = records.lock().unwrap();
+    assert_eq!(records[0].state, payload::State::Failed);
     let stats = counter(&records[0], "index");
     assert_eq!(stats.total, 1);
     assert_eq!(stats.done, 0);
-    assert_eq!(stats.filter, 1);
+    assert_eq!(stats.filter, 0);
+    assert_eq!(stats.download, 1);
 }
 
 #[tokio::test]
@@ -726,8 +728,9 @@ async fn download_retry_recovers_without_recording_final_download_failure() {
 }
 
 #[tokio::test]
-async fn final_download_failure_records_download_stats() {
+async fn default_download_retries_settle_one_failure_after_four_attempts() {
     let records = Arc::new(Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
     let scheduler = RecordingScheduler::new(records.clone());
     init_run(&scheduler).await;
     scheduler
@@ -737,7 +740,7 @@ async fn final_download_failure_records_download_stats() {
     let mut engine = engine::Engine::new()
         .with_scheduler(scheduler)
         .with_downloader(FlakyDownload {
-            attempts: Arc::new(AtomicUsize::new(0)),
+            attempts: attempts.clone(),
             failures: usize::MAX,
         })
         .with_spider(NoopSpider::new(Arc::new(AtomicUsize::new(0))))
@@ -745,7 +748,9 @@ async fn final_download_failure_records_download_stats() {
 
     engine.idle().await.unwrap();
 
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
     let records = records.lock().unwrap();
+    assert_eq!(records.len(), 1);
     assert_eq!(records[0].state, payload::State::Failed);
     let stats = counter(&records[0], "index");
     assert_eq!(stats.total, 1);

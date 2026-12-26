@@ -74,19 +74,19 @@ impl Middleware for Validate {
             ));
         }
 
-        Ok(Next::Continue(response))
-    }
-
-    async fn before_parse(
-        &self,
-        response: Response,
-        _spec: &Spec,
-    ) -> Result<Next<Response>, Error> {
-        if (200..400).contains(&response.status.0) {
-            Ok(Next::Continue(response))
-        } else {
-            Ok(Next::Skip)
+        if !(200..400).contains(&response.status.0) {
+            let retry_after = response
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(super::retry::retry_after);
+            return Err(crate::downloader::Error::HttpStatus {
+                status: response.status.0,
+                retry_after,
+            }
+            .into());
         }
+        Ok(Next::Continue(response))
     }
 
     async fn before_item(
@@ -320,21 +320,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_download_accepts_structurally_valid_error_responses() {
+    async fn http_status_is_checked_after_download_not_before_parse() {
         let validate = Validate::default();
         let spec = Spec::new("validate");
-        let response = match validate
-            .after_download(response("https://example.com/missing", 404), &spec)
-            .await
-            .unwrap()
-        {
-            Next::Continue(response) => response,
-            Next::Skip => panic!("valid response must continue after download"),
-        };
-
+        let mut response = response("https://example.com/missing", 429);
+        response.headers.try_set("Retry-After", "12").unwrap();
+        assert!(matches!(
+            validate.after_download(response.clone(), &spec).await,
+            Err(Error::Download(crate::downloader::Error::HttpStatus {status: 429, retry_after: Some(delay)}))
+                if delay == std::time::Duration::from_secs(12)
+        ));
         assert!(matches!(
             validate.before_parse(response, &spec).await.unwrap(),
-            Next::Skip
+            Next::Continue(_)
         ));
     }
 

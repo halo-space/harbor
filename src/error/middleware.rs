@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error(transparent)]
+    Download(#[from] super::downloader::Error),
+
     #[error("middleware is not registered: {0}")]
     NotRegistered(String),
 
