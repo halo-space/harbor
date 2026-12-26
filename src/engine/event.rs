@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::harbor::tx::Kind;
-use crate::{middleware, scheduler, stats, trace};
+use crate::{middleware, scheduler, trace};
 
 mod item;
 mod request;
@@ -36,12 +36,4 @@ where
         trace::error_class,
     )
     .await
-}
-
-fn record_skip(stats: &stats::Delta, node: &str, middleware: &str) {
-    match middleware {
-        "dedup" => stats.dedup(node, 1),
-        "validate" => stats.validate(node, 1),
-        _ => stats.filter(node, 1),
-    }
 }

@@ -9,7 +9,7 @@ pub(crate) mod tx;
 #[cfg(feature = "ai")]
 pub use crate::ai;
 pub use crate::{Error, scheduler, selector, stats, trace};
-pub use crate::{Item, Memory, Request, Response, Scheduler, State};
+pub use crate::{Item, Memory, Payload, Request, Response, Scheduler, State};
 pub use crate::{config, downloader, engine, error, graph, item, load, middleware, net, payload};
 pub use async_trait::async_trait;
 pub use runtime_config::Config as SpiderConfig;

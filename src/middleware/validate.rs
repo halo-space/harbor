@@ -99,12 +99,11 @@ impl Middleware for Validate {
         };
         let value = serde_json::to_value(item.as_ref())
             .map_err(|error| Error::Message(format!("item cannot be serialized: {error}")))?;
-        match self
-            .schemas
-            .validate(key, &value)
-            .await
-            .map_err(|error| Error::Message(error.to_string()))?
-        {
+        let result = match &item.state().prepared {
+            Some(schema) => schema.validate(&value).await,
+            None => self.schemas.validate(key, &value).await,
+        };
+        match result.map_err(|error| Error::Message(error.to_string()))? {
             crate::item::schema::Output::Valid => Ok(Next::Continue(item)),
             crate::item::schema::Output::Invalid(_) => Ok(Next::Skip),
         }

@@ -194,6 +194,9 @@ impl Context {
     }
 
     pub(crate) fn mark_requests(&self, ids: Vec<String>, mut explicit: HashMap<String, [u8; 32]>) {
+        if let Some(stats) = self.stats() {
+            stats.submitted(ids.iter().map(|id| (id.clone(), explicit.get(id).copied())));
+        }
         if let Some(mut submitted) = self.submitted() {
             for id in ids {
                 let fingerprint = explicit.remove(&id);
@@ -218,7 +221,7 @@ impl Context {
         }
     }
 
-    pub(super) fn mark_items(&self, ids: Vec<String>) {
+    pub(crate) fn mark_items(&self, ids: Vec<String>) {
         if let Some(mut submitted) = self.submitted() {
             for id in ids {
                 submitted.items.entry(id).or_insert(self.attempt);

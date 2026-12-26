@@ -16,6 +16,8 @@ where
         stats.total("items", items.len());
     }
 
+    let tracking = context.filter(|context| context.tracks_outputs());
+    let mut accepted_ids = Vec::new();
     let mut dedup = middleware::dedup::Batch::default();
     let ready = crate::trace::operation(
         "middleware.before_item",
@@ -23,6 +25,8 @@ where
         async {
             let mut ready = Vec::with_capacity(items.len());
             for item in items {
+                // A middleware may replace the Item. Replay uses the original output ID.
+                let id = tracking.map(|_| item.id().to_owned());
                 let mut item = item;
                 if let Some(context) = context {
                     crate::item::Item::state_mut(item.as_mut()).set_scope(
@@ -44,12 +48,15 @@ where
                         if let Some(context) = context
                             && let Some(stats) = context.stats()
                         {
-                            super::record_skip(stats, "items", &middleware);
+                            stats.skip("items", &middleware);
                         }
                         continue;
                     }
                 };
 
+                if let Some(id) = id {
+                    accepted_ids.push(id);
+                }
                 ready.push(item);
             }
             Ok(ready)
@@ -109,6 +116,9 @@ where
         }
     }
 
+    if let Some(context) = tracking {
+        context.mark_items(accepted_ids);
+    }
     dedup.commit().await;
     if let Some(stats) = context.and_then(Context::stats) {
         stats.done("items", payload.items.len());

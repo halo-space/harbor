@@ -28,6 +28,9 @@ pub struct Snapshot {
     pub priority: i32,
     #[serde(default)]
     pub dsl: Option<config::Config>,
+    // Only for Init::init; middleware outcomes are not part of the persisted DSL.
+    #[serde(skip)]
+    pub(crate) skipped: HashMap<String, crate::stats::Counter>,
 }
 
 impl fmt::Debug for Snapshot {
@@ -52,6 +55,7 @@ impl Snapshot {
             attachment: None,
             priority,
             dsl: Some(dsl),
+            skipped: HashMap::new(),
         }
     }
 
@@ -62,15 +66,16 @@ impl Snapshot {
             attachment: None,
             priority: 0,
             dsl: None,
+            skipped: HashMap::new(),
         }
     }
 
-    /// 起始链接被 URL 规则过滤后不会生成 Request，仅在创建 Trace 时计数一次。
+    /// 汇总 URL 规则和 before_scheduler 跳过的起始请求，仅在创建 Trace 时计数一次。
     pub fn initial_stats(&self) -> Result<Vec<(String, crate::stats::Counter)>, String> {
         let Some(dsl) = &self.dsl else {
             return Ok(Vec::new());
         };
-        let mut stats = std::collections::BTreeMap::<String, crate::stats::Counter>::new();
+        let mut stats = std::collections::BTreeMap::from_iter(self.skipped.clone());
         for spec in &dsl.spider.start {
             if spec.allow_url_pattern.is_empty() {
                 continue;

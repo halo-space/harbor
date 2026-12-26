@@ -140,7 +140,7 @@ fn resolve_start(
     match name {
         "request.url" => Some(Value::from(url)),
         "request.node" => Some(Value::from(node)),
-        name if !name.contains('.') => vals.get(name).cloned(),
+        "idx" | "topic" => vals.get(name).cloned(),
         name => vals.get(name.strip_prefix("vals.")?).cloned(),
     }
 }
@@ -899,9 +899,9 @@ graph:
     fn initial_request_templates_render_from_start_vals() {
         let rules = RULES
             .replace("  name: books", "  name: books\n  topic: x-posts")
-            .replace("Accept: text/html", "Accept: \"{content_type}\"")
-            .replace("region: cn", "region: \"{region}\"")
-            .replace("page: 1", "page: \"{page}\"");
+            .replace("Accept: text/html", "Accept: \"{vals.content_type}\"")
+            .replace("region: cn", "region: \"{vals.region}\"")
+            .replace("page: 1", "page: \"{vals.page}\"");
         let config = Config::from_yaml(&rules).unwrap();
         let vals = HashMap::from([
             ("content_type".to_string(), Value::from("application/json")),

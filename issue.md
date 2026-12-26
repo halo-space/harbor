@@ -1046,8 +1046,8 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   本地 HTTP 实测 POST 后跟随 GET 不携带原 `Content-Length`、`Content-Type`，保留 `Accept` 和适用 Cookie。
   已覆盖重定向后跟随、原请求不变及跨源限制。
 - [x] 92. 模板短名 `{idx}`、`{topic}` 固定读取当前 Request 的 `vals`，不再被同名 `fields`、
-  `binds` 遮蔽。业务字段使用显式的 `{fields.idx}`、`{binds.idx}`。普通短名仍保持
-  `binds → fields → vals` 的优先级，已补冲突回归测试和中英文用法说明。
+  `binds` 遮蔽。业务字段使用显式的 `{fields.idx}`、`{binds.idx}`。普通业务变量的
+  来源规则见第 124 项。
 - [x] 93. Redis、MySQL、PostgreSQL 的 `next_requests(limit)` 统一受当前 Worker 的 `limit` 约束，
   实际领取数量为调用参数与 Worker limit 的较小值。已补三个后端的直接调用回归测试，`limit=1`
   时调用 `next_requests(4)` 只返回 1 条；Engine 和直接使用 Scheduler 的行为一致。
@@ -1183,6 +1183,43 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   和 `Payload::failed` 结算。构造时读取 `leased_by` 和领取版本，Scheduler 仍独立校验执行权。
   独立消费者直连 Redis 验证：归还后重新领取，版本从 1 变为 2，旧版本结算被拒绝，
   新版本成功结算；另一条请求失败结算。两条记录的执行者均为实际领取的 Worker。
+
+## 消费者验收：重试、请求继承与统计
+
+### P1
+
+- [x] 122. 同一父请求内，解析重试只跳过 Store 成功接收的 Item ID。回归覆盖混合批次、
+  整批跳过和重试修正。独立消费者请求 crates.io，`code-42` 首次被过滤，补齐标题后
+  JSONL 写入 1 条，已成功的记录没有重复写入。
+- [x] 123. 同源 `response.follow()` 移除 Range 和条件头，保留普通同源请求头且不改变
+  父请求。实测 crates.io 分段请求返回 206、32 字节，跟随和直接请求另一资源均返回
+  200、362556 字节，内容逐字节一致。
+
+### P2
+
+- [x] 124. 起始和后续 Request 的请求头、Cookie 和请求体模板必须明确业务变量来源：
+  `{vals.code}` 取当前行，`{fields.code}` 和 `{binds.code}` 分别取完整字段和绑定结果。
+  配置校验拒绝 `{code}`，保留系统短名 `{idx}`、`{topic}`；`binds.template` 的局部变量不变。
+  独立消费者用 crates.io 真实版本列表验证：`0.4.10`、`0.4.9` 生成的两条请求在入队前
+  URL、请求头和 JSON 请求体逐行对应。
+- [x] 125. 同一父 Request 本次执行内，解析重试允许未入队的子请求再次尝试；
+  同一输出只计最后一次跳过的原因，成功入队后不再统计先前的跳过。独立消费者请求
+  crates.io 并使用 Redis Scheduler 和 Store，父请求分别解析 1 次和 2 次，两条相同详情
+  链接均为 `total=2、done=1、dedup=1`，每组列表和详情各写入 1 条 Item。
+- [x] 126. 静态 DSL 和 Load 在初始化 Trace 时合并 URL 规则与 `before_scheduler` 的
+  起始过滤、去重、校验统计，空批次也记录，重复初始化不重计。Memory 覆盖全跳过和冲突；
+  Redis、MySQL、PostgreSQL 各实测两轮，每轮 `total=4, done=1, filter=2, dedup=1`。
+- [x] 127. 同一 Engine 的静态 DSL、动态 Load、Trace 恢复和 Item 校验按 `SchemaKey`
+  复用 Validator。LRU 最多保留 256 份，淘汰不影响在途 Item，未命中时按原 Schema 重新准备。
+  实测 Redis Load、Scheduler 和 Store：暂停 crates.io 真实 Item 的校验，加载另外 256 份
+  不同 Schema 后恢复，原 Item 仍写入 `0.4.10`，`items.done=1、items.validate=0`。
+
+### P3
+
+- [x] 128. `halo::harbor::Payload` 可以直接导入。公共接口测试和两份手册的自定义
+  Scheduler 示例均已通过编译。
+- [x] 129. 两份使用手册均补齐 SQL Scheduler 的 Worker ID、host、version 和依赖配置。
+  从中文手册提取构造代码，分别连接 MySQL 9.7.1 和 PostgreSQL 17，完成真实请求和统计写入。
 
 ## 外部验收测试
 

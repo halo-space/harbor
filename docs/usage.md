@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.10" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.10", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.10" }
+halo = { package = "halo-harbor", version = "=0.4.11" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.11", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.11" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -317,8 +317,9 @@ from `response.kwargs`. `response.follow()` does not propagate `kwargs`. Use `.w
 to pass business values to the next node.
 
 `response.follow()` creates a bodyless GET. Same-origin links inherit ordinary headers such as
-`Accept`, but not body headers such as `Content-Length` or `Content-Type`. Cross-origin links
-inherit no request headers. Cookies are matched against the target URL.
+`Accept`, but not body headers, `Range`, `If-Range` or other conditional request headers.
+Set `.with_header("Range", "bytes=0-31")?` on the new Request to request a partial response.
+Cross-origin links inherit no request headers. Cookies are matched against the target URL.
 
 Use the final response URL as the base for page links:
 
@@ -517,8 +518,22 @@ across the database. Release, retry and offline recovery preserve the original q
 Failed completions (`state = 3`) exclude previous Workers. Recovery records a failure only for
 acknowledged work, not for unacknowledged claims.
 
-Use `halo_harbor_contrib::scheduler::postgres::Postgres::new(postgres_url)?` for PostgreSQL 17
-or the following constructor for MySQL 9:
+Enable the `postgres` or `mysql` feature on `halo_harbor_contrib`. Apply the corresponding
+[PostgreSQL](../contrib/sql/postgres/schema.sql) or [MySQL](../contrib/sql/mysql/schema.sql)
+schema. Set a unique Worker ID, host and version before starting either scheduler.
+For PostgreSQL 17, pass this scheduler to `.with_scheduler(scheduler)`:
+
+```rust
+use halo_harbor_contrib::scheduler::postgres::Postgres;
+
+let scheduler = Postgres::new(postgres_url)?
+    .with_namespace("rules")?
+    .with_worker_id("rules-02")?
+    .with_worker_host("crawler-02")?
+    .with_worker_version(env!("CARGO_PKG_VERSION"))?;
+```
+
+For MySQL 9:
 
 ```rust
 use halo_harbor_contrib::scheduler::mysql::MySql;
@@ -575,7 +590,7 @@ Propagate `scheduler::Error` on failure. A storage error is not an empty queue.
 | Method | When to use it and what to return |
 | --- | --- |
 | `open(concurrency)` | Acquire resources at startup. The argument is execution concurrency, not the claim batch size. |
-| `Init::init(trace_id, snapshot, requests)` | Check task and Trace identity. Atomically save the immutable snapshot, initial Requests and filtered start counts from `snapshot.initial_stats()`. Save the snapshot and counters even when the batch is empty. |
+| `Init::init(trace_id, snapshot, requests)` | Check task and Trace identity. Read `snapshot.initial_stats()` before serialization for URL filters and `before_scheduler` filter, dedup and validation skips. Save these counters, the snapshot and initial Requests atomically, once per Trace, even for an empty batch. |
 | `push(payload)` | Enqueue only `payload.requests`. Replaying an ID with the same initial snapshot is a no-op. Reject the entire batch on any conflict. |
 | `trace(trace_id)` | Return `Some(snapshot)`, or `None` only if the record is absent. |
 | `next_requests(limit)` | Atomically claim and restore at most `limit` eligible Requests for this Worker and its capture modes. Bind the owner and version. Return an empty `Vec` when none are ready; the Worker keeps waiting. |
@@ -634,8 +649,7 @@ This example uses an in-memory queue and a public book listing. No database is r
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use halo::harbor::{
-    Memory, Request, Response, Scheduler, item,
-    payload::Payload,
+    Memory, Payload, Request, Response, Scheduler, item,
     scheduler::{Error, Init, Lease},
     selector::css,
     trace::Snapshot,
@@ -968,9 +982,28 @@ link such as `$.next_url` does not automatically add `idx`. For dynamic CSS or r
 use `{idx}` or `{vals.idx}` in the request template (e.g. `headers: {X-Row: "{idx}"}`)
 to number even a single match.
 
-`{idx}` and `{topic}` are reserved short names and always read the current Request's `vals`, even
-when `fields` or `binds` contains the same name. Use `{fields.idx}` or `{binds.idx}` to read a
-business field explicitly.
+Qualify business variables in request headers, cookies and bodies. Use `{vals.code}` on a start
+request. Child requests may also read the source node's full field or binding with `{fields.code}`
+or `{binds.code}`. Only `{idx}` and `{topic}` can omit the prefix; both read the current Request's
+`vals`. A `binds.template` uses its own local variables declared in `vars`.
+
+```yaml
+# Submit one detail request per list row.
+request:
+  node: detail
+  url: {from: "$fields.urls"}
+  method: POST
+  vals:
+    code: {from: "$fields.code"}
+  headers: {X-Code: "{vals.code}"}
+  body:
+    kind: json
+    data: {code: "{vals.code}"}
+```
+
+For `fields.code` equal to `["001", "002"]` the two JSON bodies are `{"code":"001"}` and
+`{"code":"002"}`. Using `{fields.code}` in the body sends the whole column. A bare `{code}`
+fails configuration validation.
 
 Use the same CSS row selector for links and their values. For example, pair
 `a.detail::attr(href)` with `a.detail::attr(data-code)`. If only the second of two links has
@@ -1022,6 +1055,10 @@ The built-in `before_item.validate` runs the schema by default and takes no rule
 To skip it, add `{name: validate, hook: before_item, skip: true}` to the node's `middlewares`.
 Rust Items without a schema pass through. Use custom `before_item` middleware for business
 checks. An extractor field's `required: true` only applies during extraction.
+
+Tasks and traces in one Engine automatically share validators for identical `item.schema` values.
+The Engine caches the 256 most recently used schemas. Items already built keep their validator
+even after eviction. The Engine prepares an evicted schema again the next time it is needed.
 
 With `each`, a missing required title filters just that row and increments `items.validate`.
 Other rows can still be submitted, whether you use `item::Map` or a typed Rust Item.
@@ -1167,11 +1204,18 @@ with `Request::with_id` remains authoritative. This is Request-output replay pro
 Dedup; Items and detached Tx output retain their at-least-once semantics.
 
 Within one execution of a parent Request, `error_parse` retries skip identical children already
-queued successfully. These children do not enter `before_scheduler` again or add to `total` or
-`dedup`. New children and unsuccessful submissions still go through admission. Duplicate URLs in
+queued successfully. These children do not enter `before_scheduler` again. Children that were not
+queued may be retried. Repeated skips count once toward `total` and only the final reason
+(`filter`, `validate`, or `dedup`) counts. A successful push supersedes any previous skips.
+For example, if two identical links yield one successful detail request and one duplicate,
+replaying the same pair still gives `total=2, done=1, dedup=1`. Duplicate URLs in
 one attempt or on different pages follow the configured dedup rules. Claiming the parent again starts
 with an empty submission record. Reusing an explicit ID with changed content still goes through
 the Scheduler's conflict check.
+
+During a parse retry within the same parent execution, only Item IDs successfully written by
+`Store::submit` are skipped. An Item filtered out of a mixed batch can be corrected and submitted
+again under the same ID, even when other Items in that batch were stored.
 
 The current Request is acknowledged before execution, has its lease refreshed through
 `Scheduler::refresh_lease` while it is running and while completion is being submitted, and then
@@ -1322,8 +1366,8 @@ The executable depends directly on `fastrace` to install a Reporter. For a Worke
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.10" }
-worker = { package = "halo-harbor-worker", version = "=0.5.10", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.11" }
+worker = { package = "halo-harbor-worker", version = "=0.5.11", features = ["runtime-tracing"] }
 ```
 
 The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`

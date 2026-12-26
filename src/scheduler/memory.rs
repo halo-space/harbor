@@ -436,6 +436,7 @@ impl scheduler::Init for Memory {
                 .trace_stats
                 .insert(trace_id.clone(), initial_stats.into_iter().collect());
         }
+        snapshot.skipped = Default::default();
         state.trace_snapshots.insert(trace_id, Arc::new(snapshot));
         for (snapshot, snapshot_hash) in queue {
             state

@@ -107,12 +107,6 @@ pub(super) fn requests(
                 "response.url" => Some(Value::String(context.response.url.clone())),
                 "response.status" => Some(Value::from(context.response.status.0)),
                 name @ ("idx" | "topic") => request_vals.get(name).cloned(),
-                name if !name.contains('.') => context
-                    .binds
-                    .get(name)
-                    .or_else(|| context.fields.get(name))
-                    .cloned()
-                    .or_else(|| request_vals.get(name).cloned()),
                 name => name
                     .strip_prefix("binds.")
                     .and_then(|name| context.binds.get(name).cloned())
@@ -139,9 +133,7 @@ pub(super) async fn items<I: item::Item>(
     context: &Context<'_>,
     schemas: &item::schema::Store,
 ) -> Result<(Vec<I>, usize), crate::Error> {
-    let schema = schemas
-        .register(&config.schema)
-        .map_err(crate::Error::Item)?;
+    let schema = schemas.get(&config.schema).map_err(crate::Error::Item)?;
     let source = edge
         .each
         .as_deref()
@@ -178,11 +170,7 @@ pub(super) async fn items<I: item::Item>(
             Err(error) if validate => {
                 // from_values takes ownership. Rebuild only rejected rows, never clone a full page.
                 let raw = Value::Object(values()?.into_iter().collect());
-                match schemas
-                    .validate(schema, &raw)
-                    .await
-                    .map_err(crate::Error::Item)?
-                {
+                match schema.validate(&raw).await.map_err(crate::Error::Item)? {
                     item::schema::Output::Invalid(_) => continue,
                     item::schema::Output::Valid => return Err(crate::Error::Item(error)),
                 }
@@ -192,7 +180,8 @@ pub(super) async fn items<I: item::Item>(
         let state = candidate.state_mut();
         state.middlewares_mut().extend_from_slice(&node.middlewares);
         state.set_download_fields(downloads.iter().copied());
-        state.set_schema(Some(schema));
+        state.set_schema(Some(schema.key));
+        state.prepared = Some(schema.clone());
         items.push(candidate);
     }
     let invalid = count - items.len();

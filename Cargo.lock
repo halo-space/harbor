@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "async-openai",
  "async-trait",
@@ -1183,6 +1183,7 @@ dependencies = [
  "indexmap",
  "jiff",
  "kameo",
+ "lru",
  "mime",
  "psl",
  "regex",
@@ -1207,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-contrib"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1242,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "halo-harbor-worker"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "fastrace",
  "halo-harbor",
@@ -1811,6 +1812,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 
 [[package]]
 name = "lru-slab"

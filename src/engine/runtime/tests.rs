@@ -69,14 +69,15 @@ graph: {nodes: {index: {}}}
     let starts = runtime.scheduler.next_requests(10).await.unwrap();
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0].vals["marked"], true);
-    let filtered = crate::stats::Counter {
-        total: 1,
+    let skipped = |dedup| crate::stats::Counter {
+        total: 1 + dedup,
         filter: 1,
+        dedup,
         ..Default::default()
     };
     assert_eq!(
         runtime.scheduler.trace_stats(&starts[0].trace_id)["index"],
-        filtered
+        skipped(1)
     );
 
     let snapshot = crate::trace::Snapshot::rules("books", config);
@@ -97,9 +98,60 @@ graph: {nodes: {index: {}}}
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0].trace_id, "accepted");
     assert_eq!(starts[0].vals["marked"], true);
-    for id in ["conflict", "accepted", "duplicate"] {
-        assert_eq!(scheduler.trace_stats(id)["index"], filtered);
+    assert_eq!(scheduler.trace_stats("conflict")["index"], skipped(0));
+    assert_eq!(scheduler.trace_stats("accepted")["index"], skipped(1));
+    assert_eq!(scheduler.trace_stats("duplicate")["index"], skipped(2));
+}
+
+#[tokio::test]
+async fn skipped_starts_are_counted_even_without_a_queued_request() {
+    use crate::engine::init::Init;
+    use crate::scheduler::Scheduler;
+
+    struct Skip;
+    #[async_trait]
+    impl middleware::Middleware for Skip {
+        async fn before_scheduler(
+            &self,
+            request: crate::Request,
+            spec: &middleware::Spec,
+        ) -> Result<middleware::Next<crate::Request>, middleware::Error> {
+            if spec.name == "validate" && request.node_key() == "index" {
+                return Ok(middleware::Next::Continue(request));
+            }
+            Ok(middleware::Next::Skip)
+        }
     }
+
+    let config = crate::config::Config::from_yaml(
+        r#"
+spider:
+  name: books
+  start:
+    - node: index
+      url: https://example.com/books
+      middlewares: [{name: hide, hook: before_scheduler}]
+    - node: detail
+      url: https://example.com/book
+      middlewares: [{name: validate, hook: before_scheduler}]
+graph: {nodes: {index: {}, detail: {}}}
+"#,
+    )
+    .unwrap();
+    let runtime = engine::Engine::new()
+        .with_spider(Books)
+        .with_middleware("hide", Skip)
+        .with_middleware("validate", Skip)
+        .with_rules(config)
+        .build();
+    runtime.init.init(runtime.scheduler.clone()).await.unwrap();
+    let id = runtime.scheduler.trace_ids().pop().unwrap();
+    let stats = runtime.scheduler.trace_stats(&id);
+    assert_eq!(runtime.scheduler.queued_len(), 0);
+    assert_eq!((stats["index"].total, stats["index"].filter), (1, 1));
+    assert_eq!((stats["detail"].total, stats["detail"].validate), (1, 1));
+    let stored = runtime.scheduler.trace(&id).await.unwrap().unwrap();
+    assert!(stored.initial_stats().unwrap().is_empty());
 }
 
 #[tokio::test]

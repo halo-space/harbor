@@ -324,9 +324,12 @@ where
             return Err(crate::Error::message("engine already started"));
         };
         events.set_limit(self.event_limit);
-        let (init, shutdown_requested) =
-            complete_while_listening(protect(self.init.init(self.scheduler.clone())), shutdown)
-                .await?;
+        let init = self
+            .registry
+            .schemas
+            .clone()
+            .scope(self.init.init(self.scheduler.clone()));
+        let (init, shutdown_requested) = complete_while_listening(protect(init), shutdown).await?;
         if shutdown_requested {
             return Ok(());
         }

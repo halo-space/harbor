@@ -129,7 +129,7 @@ impl Response {
     }
 
     /// Creates a bodyless GET, inheriting the task, trace, and response vals.
-    /// Same-origin links inherit request headers except those tied to the original body.
+    /// Same-origin links omit the original body, range and conditional request headers.
     /// Cross-origin links keep only cookies applicable to the target and no source headers.
     pub fn follow(&self, url: &str) -> Result<Request, Error> {
         let target = self.url_join(url)?;
@@ -141,7 +141,7 @@ impl Response {
         request.vals = self.vals.clone();
         if same_origin {
             request.headers = self.request.headers.clone();
-            request.headers.strip_body_headers();
+            request.headers.strip_resource_headers();
             request.cookies = self.cookies.clone();
         } else {
             request.cookies = self.cookies.for_url(&target_url);

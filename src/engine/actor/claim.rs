@@ -75,12 +75,14 @@ pub(super) fn spawn<S, D, E, O>(
 {
     engine.claim_stale = false;
     let scheduler = engine.scheduler.clone();
+    let schemas = engine.registry.schemas.clone();
     let claims = engine.claims.clone();
     let check_pending = engine.finishes_when_idle();
     let id = task::Id::new();
     let done_id = id.clone();
     let handle = tokio::spawn(async move {
-        let result = task::protect(next(scheduler, limit, check_pending, &claims)).await;
+        let result =
+            task::protect(schemas.scope(next(scheduler, limit, check_pending, &claims))).await;
         let _ = actor_ref
             .tell(Done {
                 id: done_id,

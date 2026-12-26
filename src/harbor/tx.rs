@@ -172,27 +172,13 @@ impl Tx {
             }
             return Ok(());
         }
-        let item_ids = context
-            .as_ref()
-            .filter(|context| context.tracks_outputs())
-            .map(|_| items.iter().map(|item| item.id().to_string()).collect());
-
         let permit = self.capacity.acquire().await;
         match self
             .events
-            .send(Event::new(
-                Kind::Items {
-                    items,
-                    context: context.clone(),
-                },
-                permit,
-            ))
+            .send(Event::new(Kind::Items { items, context }, permit))
             .await
         {
             Ok(()) => {
-                if let (Some(context), Some(ids)) = (&context, item_ids) {
-                    context.mark_items(ids);
-                }
                 if let Some(ids) = ids {
                     ids.commit();
                 }

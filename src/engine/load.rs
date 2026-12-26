@@ -20,7 +20,6 @@ pub(super) fn bind<S, P>(
     source: Option<Arc<dyn Load>>,
     topic: Option<String>,
     spider: &Arc<P>,
-    schemas: &Arc<crate::item::schema::Store>,
     has_ai: bool,
     registry: &Arc<middleware::Registry>,
 ) -> Option<Loader<S>>
@@ -30,17 +29,12 @@ where
 {
     let source = source?;
     let spider = Arc::clone(spider);
-    let schemas = Arc::clone(schemas);
+    let schemas = registry.schemas.clone();
     let registry = Arc::clone(registry);
     let prepare = move |message: &mut Message, registry: &middleware::Registry| {
         message.snapshot.sort_binds().map_err(Error::message)?;
-        let config = super::rules::validate_loaded_message(
-            message,
-            spider.as_ref(),
-            has_ai,
-            &schemas,
-            registry,
-        )?;
+        let config =
+            super::rules::validate_loaded_message(message, spider.as_ref(), has_ai, registry)?;
         config
             .initial_requests_with_topic(
                 &message.task_id,
@@ -51,7 +45,7 @@ where
             .map_err(Error::Config)
     };
     Some(Box::new(move |scheduler, stop| {
-        tokio::spawn(consume(source, stop, move |mut message| {
+        tokio::spawn(schemas.scope(consume(source, stop, move |mut message| {
             let requests = prepare(&mut message, &registry);
             initialize(
                 Arc::clone(&scheduler),
@@ -59,13 +53,13 @@ where
                 requests,
                 Arc::clone(&registry),
             )
-        }))
+        })))
     }))
 }
 
 async fn initialize<S: scheduler::Init>(
     scheduler: Arc<S>,
-    message: Message,
+    mut message: Message,
     requests: Result<Vec<crate::Request>, Error>,
     registry: Arc<middleware::Registry>,
 ) {
@@ -80,14 +74,15 @@ async fn initialize<S: scheduler::Init>(
         }
     };
     // Retry only the scheduler write, keeping request IDs and admission decisions stable.
-    let (requests, dedup) = match super::admission::prepare(requests, None, &registry).await {
-        Ok(batch) => batch,
-        Err(error) => {
-            tracing::error!(%task_id, %trace_id, phase = "before_scheduler", %error,
+    let (requests, dedup) =
+        match super::admission::initial(requests, &mut message.snapshot, &registry).await {
+            Ok(batch) => batch,
+            Err(error) => {
+                tracing::error!(%task_id, %trace_id, phase = "before_scheduler", %error,
                 "failed to prepare initial requests");
-            return;
-        }
-    };
+                return;
+            }
+        };
     if let Err((attempts, error)) = retry(&message, || {
         scheduler.init(trace_id.clone(), message.snapshot.clone(), requests.clone())
     })

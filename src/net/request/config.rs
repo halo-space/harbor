@@ -168,6 +168,11 @@ impl Config {
                 ))
             })? {
                 if !valid(reference) {
+                    if !reference.contains('.') {
+                        return Err(Error::Message(format!(
+                            "node {node} request template variable {{{reference}}} requires an explicit source, e.g. {{vals.{reference}}}"
+                        )));
+                    }
                     return Err(Error::Message(format!(
                         "node {node} request template contains undefined reference: {reference}"
                     )));
@@ -402,8 +407,8 @@ mod tests {
     #[test]
     fn validates_header_templates_with_safe_placeholders() {
         let config = serde_json::from_value::<Config>(serde_json::json!({
-            "headers": {"X-Trace": "prefix-{trace_id}"},
-            "cookies": {"session": "{session_id}"}
+            "headers": {"X-Trace": "prefix-{vals.trace_id}"},
+            "cookies": {"session": "{vals.session_id}"}
         }))
         .unwrap();
 

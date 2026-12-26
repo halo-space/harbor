@@ -1,6 +1,6 @@
 use halo::harbor::item::{Item as _, Values};
 use halo::harbor::net::StatusCode;
-use halo::harbor::{Request, Response};
+use halo::harbor::{Payload, Request, Response};
 
 #[test]
 fn page_links_resolve_against_the_final_url_and_follow_inherits_context() {
@@ -26,6 +26,36 @@ fn page_links_resolve_against_the_final_url_and_follow_inherits_context() {
     assert_eq!(next.task_id, "books");
     assert_eq!(next.trace_id, "trace-1");
     assert_eq!(next.vals["source"], "list");
+    let payload = Payload::new().requests(vec![next]);
+    assert_eq!(payload.requests[0].url, url);
+}
+
+#[test]
+fn follow_omits_range_and_conditions_but_keeps_same_origin_headers() {
+    let headers = [
+        ("Range", "bytes=0-31"),
+        ("If-Range", "etag"),
+        ("If-Match", "*"),
+        ("If-None-Match", "etag"),
+        ("If-Modified-Since", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ("If-Unmodified-Since", "Wed, 21 Oct 2015 07:28:00 GMT"),
+    ];
+    let mut request = Request::new("https://example.com/list")
+        .unwrap()
+        .with_header("Accept-Language", "zh-CN")
+        .unwrap();
+    for (name, value) in headers {
+        request = request.with_header(name, value).unwrap();
+    }
+    let response = Response::new(request, StatusCode(206), "");
+    let detail = response.follow("/detail").unwrap();
+    for (name, value) in headers {
+        assert_eq!(response.request.headers.get(name).unwrap(), value);
+        assert!(detail.headers.get(name).is_none());
+    }
+    assert_eq!(detail.headers.get("accept-language").unwrap(), "zh-CN");
+    let partial = detail.with_header("range", "bytes=32-63").unwrap();
+    assert_eq!(partial.headers.get("range").unwrap(), "bytes=32-63");
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, macros::Item)]

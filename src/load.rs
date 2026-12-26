@@ -133,8 +133,8 @@ spider:
     - node: index
       url: {from: "$vals.entry"}
       vals: {region: {from: "$vals.area"}}
-      headers: {Accept: "{content}", X-Node: "{request.node}", X-Topic: "{topic}"}
-      cookies: {locale: "{vals.region}", session: "{session}"}
+      headers: {Accept: "{vals.content}", X-Node: "{request.node}", X-Topic: "{topic}"}
+      cookies: {locale: "{vals.region}", session: "{vals.session}"}
       method: POST
       body: {kind: json, data: {page: "{vals.page}", url: "{request.url}"}}
 graph: {nodes: {index: {}}}

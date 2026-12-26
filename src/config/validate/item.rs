@@ -7,8 +7,7 @@ pub(super) fn check(
     let Some(config) = config else {
         return Ok(());
     };
-    item::schema::Store::new()
-        .register(&config.schema)
+    item::schema::check(&config.schema)
         .map_err(|error| config::Error::Message(format!("invalid item schema: {error}")))?;
     let schema_fields = config
         .schema_fields()

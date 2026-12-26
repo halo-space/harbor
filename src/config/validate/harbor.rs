@@ -132,11 +132,10 @@ fn is_domain_name(value: &str) -> bool {
 }
 
 fn valid_start_template(reference: &str) -> bool {
-    matches!(reference, "request.url" | "request.node")
+    matches!(reference, "request.url" | "request.node" | "idx" | "topic")
         || reference
             .strip_prefix("vals.")
             .is_some_and(|name| !name.is_empty())
-        || !reference.contains('.') && !reference.is_empty()
 }
 
 fn check_start_url(reference: &graph::rules::ValueRef) -> Result<(), config::Error> {

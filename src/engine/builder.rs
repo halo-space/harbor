@@ -12,7 +12,6 @@ pub struct Engine<S = scheduler::Memory, D = downloader::Downloader, P = (), O =
     pub(super) spider: Box<dyn FnOnce(tx::Tx) -> P + Send>,
     pub(super) store: O,
     pub(super) registry: middleware::Registry,
-    pub(super) schemas: Arc<crate::item::schema::Store>,
     #[cfg(feature = "ai")]
     pub(super) ai: Option<Arc<crate::ai::OpenAI>>,
     pub(super) middlewares: Vec<middleware::Spec>,
@@ -23,14 +22,12 @@ pub struct Engine<S = scheduler::Memory, D = downloader::Downloader, P = (), O =
 
 impl Engine<scheduler::Memory, downloader::Downloader, (), crate::item::Jsonl> {
     pub fn new() -> Self {
-        let schemas = Arc::new(crate::item::schema::Store::new());
         Self {
             scheduler: scheduler::Memory::new(),
             downloader: downloader::Downloader::new(),
             spider: Box::new(|_| ()),
             store: crate::item::Jsonl::new(),
-            registry: middleware::Registry::with_schemas(schemas.clone()),
-            schemas,
+            registry: middleware::Registry::new(),
             #[cfg(feature = "ai")]
             ai: None,
             middlewares: Vec::new(),
@@ -55,7 +52,6 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             spider: self.spider,
             store: self.store,
             registry: self.registry,
-            schemas: self.schemas,
             #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
@@ -72,7 +68,6 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             spider: self.spider,
             store: self.store,
             registry: self.registry,
-            schemas: self.schemas,
             #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
@@ -92,7 +87,6 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             spider: Box::new(spider),
             store: self.store,
             registry: self.registry,
-            schemas: self.schemas,
             #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
@@ -125,7 +119,6 @@ impl<S, D, P, O> Engine<S, D, P, O> {
             spider: self.spider,
             store,
             registry: self.registry,
-            schemas: self.schemas,
             #[cfg(feature = "ai")]
             ai: self.ai,
             middlewares: self.middlewares,
@@ -232,17 +225,10 @@ where
         let spider = Arc::new((self.spider)(tx));
         let registry = Arc::new(self.registry);
         let init = init(&spider, &registry);
-        let load = super::load::bind(
-            self.load,
-            self.topic,
-            &spider,
-            &self.schemas,
-            has_ai,
-            &registry,
-        );
+        let load = super::load::bind(self.load, self.topic, &spider, has_ai, &registry);
         let executor = engine::executor::Executor::new(
             spider,
-            self.schemas,
+            registry.schemas.clone(),
             #[cfg(feature = "ai")]
             self.ai,
         );

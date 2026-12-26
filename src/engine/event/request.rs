@@ -23,7 +23,13 @@ where
     if let Some(context) = tracking {
         context.retain_requests(&mut requests, &explicit);
     }
-    let (requests, dedup) = crate::engine::admission::prepare(requests, context, &registry).await?;
+    let (requests, dedup) = crate::engine::admission::prepare(
+        requests,
+        context,
+        tracking.map(|_| &explicit),
+        &registry,
+    )
+    .await?;
     if requests.is_empty() {
         if let Some(ids) = ids {
             ids.commit();
@@ -248,6 +254,82 @@ mod tests {
             _: &Spec,
         ) -> Result<Next<net::Request>, middleware::Error> {
             Ok(Next::Skip)
+        }
+    }
+
+    #[derive(Default)]
+    struct SkipOnce(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Middleware for SkipOnce {
+        async fn before_scheduler(
+            &self,
+            request: net::Request,
+            _: &Spec,
+        ) -> Result<Next<net::Request>, middleware::Error> {
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Ok(Next::Continue(request))
+            } else {
+                Ok(Next::Skip)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_retry_keeps_only_the_last_skip_or_successful_push() {
+        use crate::harbor::tx;
+        for (validate, changed) in [(false, false), (true, false), (false, true)] {
+            let scheduler = queue().await;
+            let registry = Arc::new(middleware::Registry::new());
+            registry.register("filter", SkipOnce::default());
+            if validate {
+                registry.register("validate", Skip);
+            }
+            let (sender, _events) = tx::channel(1);
+            let parent = article("parent");
+            let response = net::Response::new(parent.clone(), net::StatusCode(200), "");
+            let submitted = Some(Arc::default());
+            let stats = Arc::new(crate::stats::Delta::default());
+            for attempt in 0..3 {
+                let mut child = article("child");
+                child.middlewares = vec![Spec::new("filter").hook("before_scheduler").order(-1)];
+                if changed && attempt > 0 {
+                    child.url = "https://example.com/other".into();
+                }
+                tx::scope(
+                    &parent,
+                    &response,
+                    stats.clone(),
+                    submitted.clone(),
+                    attempt,
+                    async {
+                        let context = sender.context().unwrap();
+                        handle(
+                            vec![child],
+                            Some(&context),
+                            scheduler.clone(),
+                            registry.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    },
+                )
+                .await;
+                if attempt == 0 {
+                    assert_eq!(stats.snapshot()["index"]["filter"], 1);
+                    assert_eq!(scheduler.queued_len(), 0);
+                }
+            }
+            assert_eq!(scheduler.queued_len(), usize::from(!validate));
+            let result = stats.snapshot();
+            if validate || changed {
+                assert_eq!(result["index"]["total"], 1);
+                assert_eq!(result["index"]["validate"], i64::from(validate));
+                assert_eq!(result["index"]["filter"], i64::from(changed));
+            } else {
+                // The child itself will count its execution, not the parent.
+                assert!(result.is_empty());
+            }
         }
     }
 

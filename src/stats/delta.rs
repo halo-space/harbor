@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -7,7 +8,36 @@ use crate::stats::Counter;
 
 #[derive(Default)]
 pub(crate) struct Delta {
-    counters: Mutex<HashMap<String, Counter>>,
+    counts: Mutex<Counts>,
+}
+
+type Output = (String, Option<[u8; 32]>);
+
+#[derive(Default)]
+struct Counts {
+    counters: HashMap<String, Counter>,
+    // Only retryable parses defer skipped children. A later push may supersede a skip.
+    skipped: HashMap<Output, (String, String)>,
+}
+
+impl Counts {
+    fn totals(&self) -> Cow<'_, HashMap<String, Counter>> {
+        let mut totals = Cow::Borrowed(&self.counters);
+        for (node, middleware) in self.skipped.values() {
+            let counter = totals.to_mut().entry(node.clone()).or_default();
+            counter.total += 1;
+            skip(counter, middleware);
+        }
+        totals
+    }
+}
+
+fn skip(counter: &mut Counter, middleware: &str) {
+    match middleware {
+        "dedup" => counter.dedup += 1,
+        "validate" => counter.validate += 1,
+        _ => counter.filter += 1,
+    }
 }
 
 impl Delta {
@@ -23,8 +53,41 @@ impl Delta {
         self.update(name, |counter| counter.filter += count as i64);
     }
 
-    pub(crate) fn dedup(&self, name: &str, count: usize) {
-        self.update(name, |counter| counter.dedup += count as i64);
+    pub(crate) fn skip(&self, name: &str, middleware: &str) {
+        self.update(name, |counter| skip(counter, middleware));
+    }
+
+    pub(crate) fn skip_request(&self, node: String, middleware: String, output: Option<Output>) {
+        let mut counts = self.lock();
+        if let Some(output) = output {
+            counts.skipped.insert(output, (node, middleware));
+        } else {
+            let counter = counts.counters.entry(node).or_default();
+            counter.total += 1;
+            skip(counter, &middleware);
+        }
+    }
+
+    pub(crate) fn submitted(&self, outputs: impl Iterator<Item = Output>) {
+        let mut counts = self.lock();
+        for output in outputs {
+            if counts.skipped.is_empty() {
+                break;
+            }
+            counts.skipped.remove(&output);
+        }
+    }
+
+    pub(crate) fn into_counters(self) -> HashMap<String, Counter> {
+        let counts = self
+            .counts
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counts.skipped.is_empty() {
+            counts.counters
+        } else {
+            counts.totals().into_owned()
+        }
     }
 
     pub(crate) fn validate(&self, name: &str, count: usize) {
@@ -37,6 +100,7 @@ impl Delta {
 
     pub(crate) fn snapshot(&self) -> HashMap<String, Value> {
         self.lock()
+            .totals()
             .iter()
             .filter(|(_, counter)| !counter.is_empty())
             .filter_map(|(name, counter)| {
@@ -48,12 +112,12 @@ impl Delta {
     }
 
     fn update(&self, name: &str, update: impl FnOnce(&mut Counter)) {
-        let mut counters = self.lock();
-        update(counters.entry(name.to_string()).or_default());
+        let mut counts = self.lock();
+        update(counts.counters.entry(name.to_string()).or_default());
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Counter>> {
-        self.counters
+    fn lock(&self) -> MutexGuard<'_, Counts> {
+        self.counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

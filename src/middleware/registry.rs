@@ -7,6 +7,7 @@ use crate::net::{Request, Response};
 
 pub struct Registry {
     middlewares: RwLock<HashMap<String, Arc<dyn Middleware>>>,
+    pub(crate) schemas: Arc<crate::item::schema::Store>,
     attachment: Box<dyn crate::item::attachment::AttachmentDownloader>,
     defaults: Vec<Spec>,
 }
@@ -459,6 +460,7 @@ impl Registry {
         defaults.push(Spec::new("download").hook("before_item").order(150));
         let registry = Self {
             middlewares: RwLock::new(HashMap::new()),
+            schemas: schemas.clone(),
             attachment: Box::new(crate::item::attachment::Local),
             defaults,
         };

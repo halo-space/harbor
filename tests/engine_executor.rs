@@ -139,6 +139,40 @@ impl RetryingItemSpider {
 }
 
 #[macros::harbor]
+struct CorrectedItems {
+    attempts: Arc<AtomicUsize>,
+}
+
+#[macros::harbor]
+impl CorrectedItems {
+    fn name(&self) -> &str {
+        "corrected-items"
+    }
+
+    async fn index(&self, _response: net::Response) -> Result<(), halo::harbor::Error> {
+        let first = self.attempts.fetch_add(1, Ordering::SeqCst) == 0;
+        let article = |id: &str, title: &str| {
+            let mut item = halo::harbor::item::Map::new(
+                [("title".into(), Value::from(title))].into_iter().collect(),
+            );
+            *item.id_mut() = id.to_string();
+            item.middlewares_mut()
+                .push(Spec::new("title").hook("before_item"));
+            item
+        };
+        let title = if first { "" } else { "corrected" };
+        self.tx
+            .item(vec![article("one", "ready"), article("two", title)])
+            .await?;
+        self.tx.item(vec![article("three", title)]).await?;
+        if first {
+            return Err(halo::harbor::Error::Message("retry parse".into()));
+        }
+        Ok(())
+    }
+}
+
+#[macros::harbor]
 struct RetryingRulesSpider {
     attempts: Arc<AtomicUsize>,
 }
@@ -754,6 +788,8 @@ graph:
     assert_eq!(engine.scheduler().failed_len(), 0);
     let trace_id = engine.scheduler().trace_ids().pop().unwrap();
     let stats = engine.scheduler().trace_stats(&trace_id);
+    assert_eq!(stats["index"].total, 3);
+    assert_eq!(stats["index"].dedup, 1);
     assert_eq!(stats["index"].done, 2);
     assert_eq!(stats["detail"].total, 4);
     assert_eq!(stats["detail"].filter, 2);
@@ -1575,6 +1611,45 @@ async fn code_parse_retry_does_not_duplicate_an_item() {
 }
 
 #[tokio::test]
+async fn parse_retry_resubmits_only_items_not_accepted_by_the_store() {
+    struct Title;
+    #[async_trait]
+    impl Middleware for Title {
+        async fn before_item(
+            &self,
+            item: Box<dyn Item>,
+            _: &Spec,
+        ) -> Result<Next<Box<dyn Item>>, middleware::Error> {
+            if item.values().unwrap()["title"] == "" {
+                return Ok(Next::Skip);
+            }
+            Ok(Next::Continue(item))
+        }
+    }
+
+    let scheduler = halo::harbor::Memory::new();
+    init_run(&scheduler).await;
+    let request = bound_request("https://example.com/items").with_retry(1, [0]);
+    scheduler
+        .push(payload::Payload::new().requests(vec![request]))
+        .await
+        .unwrap();
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut engine = engine::Engine::new()
+        .with_scheduler(scheduler.clone())
+        .with_downloader(TestDownload)
+        .with_store(ItemIdsStore { ids: ids.clone() })
+        .with_middleware("title", Title)
+        .with_spider(CorrectedItems::new(attempts.clone()))
+        .build();
+    engine.idle().await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(*ids.lock().unwrap(), ["one", "two", "three"]);
+    assert_eq!(scheduler.trace_stats(FIXTURE_TRACE)["items"].done, 3);
+}
+
+#[tokio::test]
 async fn code_parse_retry_only_pushes_new_children_in_a_mixed_batch() {
     let pushed_requests = Arc::new(Mutex::new(Vec::new()));
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -1620,8 +1695,8 @@ async fn code_parse_retry_only_pushes_new_children_in_a_mixed_batch() {
 }
 
 #[tokio::test]
-async fn rules_parse_retry_does_not_count_a_submitted_child_as_a_duplicate() {
-    let config = halo::harbor::config::Config::from_yaml(
+async fn rules_parse_retry_counts_submitted_and_deduplicated_children_once() {
+    let mut config = halo::harbor::config::Config::from_yaml(
         r#"
 spider:
   name: retrying-rules
@@ -1666,6 +1741,8 @@ item:
 "#,
     )
     .unwrap();
+    // Two intentional outputs of the same URL, replayed by the second parse.
+    config.graph.edges.insert(1, config.graph.edges[0].clone());
     let pushed_requests = Arc::new(Mutex::new(Vec::new()));
     let records = Arc::new(Mutex::new(Vec::new()));
     let scheduler = RecordingScheduler::new(pushed_requests.clone(), records);
@@ -1693,8 +1770,9 @@ item:
     assert_eq!(
         stats["child"],
         halo::harbor::stats::Counter {
-            total: 1,
+            total: 2,
             done: 1,
+            dedup: 1,
             ..Default::default()
         }
     );

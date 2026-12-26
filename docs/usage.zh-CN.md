@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.10" }
+halo = { package = "halo-harbor", version = "=0.4.11" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.10", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.11", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.10" }
+worker = { package = "halo-harbor-worker", version = "=0.5.11" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -483,6 +483,8 @@ self.tx.request(vec![request]).await?;
 `response.url_join` 只返回完整地址。需要继续抓取时，直接用 `response.follow`，
 它会基于最终页面地址补全链接，创建不带请求体的 GET，并继承 `task_id`、`trace_id` 和 `vals`。
 同源跟随保留 `Accept` 等普通请求头，不继承 `Content-Length`、`Content-Type` 等请求体相关头。
+`Range`、`If-Range` 及 `If-Match`、`If-None-Match`、`If-Modified-Since`、`If-Unmodified-Since`
+也不会传给新链接。需要分段读取时，在新请求上显式设置 `.with_header("Range", "bytes=0-31")?`。
 跨源跟随不继承原请求头。Cookie 按目标地址匹配。
 
 下载前用 `Request.vals` 传递业务字段。`Response::new` 会继承这些值，`after_download`
@@ -923,8 +925,27 @@ graph:
 CSS 或正则提取的动态链接如果需要行号，可以在请求模板中使用 `{idx}` 或 `{vals.idx}`，
 例如 `headers: {X-Row: "{idx}"}`，只命中一条时也会写入行号 1。
 
-`{idx}` 和 `{topic}` 是框架保留短名，始终读取当前 Request 的 `vals`；即使存在同名的
-`fields` 或 `binds`，也不会被遮蔽。需要读取业务字段时，使用 `{fields.idx}` 或 `{binds.idx}`。
+请求头、Cookie 和请求体中的业务变量必须写明来源。起始请求用 `{vals.code}`；
+后续请求还可以用 `{fields.code}` 或 `{binds.code}` 读取来源节点的完整字段或绑定结果。
+只有 `{idx}` 和 `{topic}` 可以省略前缀，始终读取当前 Request 的 `vals`。
+`binds.template` 使用自己在 `vars` 中声明的局部变量。
+
+```yaml
+# 列表页每行生成一条详情请求。
+request:
+  node: detail
+  url: {from: "$fields.urls"}
+  method: POST
+  vals:
+    code: {from: "$fields.code"}
+  headers: {X-Code: "{vals.code}"}
+  body:
+    kind: json
+    data: {code: "{vals.code}"}
+```
+
+当 `fields.code` 为 `["001", "002"]` 时，两条请求的 JSON 请求体分别是
+`{"code":"001"}`、`{"code":"002"}`。写成 `{fields.code}` 会传整列，`{code}` 则无法通过配置校验。
 
 列表链接和逐行字段要选中同一组节点。例如用 `a.detail::attr(href)` 提取链接，
 用 `a.detail::attr(data-code)` 提取编号。两行中只有第二行有编号 B 时，
@@ -1123,6 +1144,10 @@ item:
 在节点的 `middlewares` 中配置 `{name: validate, hook: before_item, skip: true}`。
 Rust 代码直接产生的 Item 如果没有 Schema，内置校验直接放行；业务校验可用自定义
 `before_item` 中间件实现。提取字段的 `required: true` 只控制提取阶段。
+
+同一 Engine 内，不同任务和 Trace 使用相同的 `item.schema` 时会自动复用校验器，无需配置。
+缓存最多保留最近使用的 256 份规则。已生成的 Item 仍按原规则校验；规则被淘汰后，
+下次用到时会自动重新准备。
 
 使用 `each` 时，默认按行校验。例如 `title` 声明了 `required`，三行中有一行缺少标题，
 这行计入 `items.validate`，另外两行仍可提交。`item::Map` 和自定义 Rust Item 都适用。
@@ -1353,12 +1378,17 @@ Rules 初始请求在 `Scheduler::init` 成功后写入指纹，`Tx::request` �
 成功后写入。跳过请求或写入队列失败时不记指纹，后续仍可提交相同 URL。
 
 同一父 Request 本次执行中，`error_parse` 重试时，已成功入队的相同子请求不再进入
-`before_scheduler`，也不重复计入 `total` 或 `dedup`。新子请求和未成功入队的请求仍正常提交。
+`before_scheduler`。未入队的子请求可以重试，同一条输出只统计最终结果：
+多次被跳过只计一次 `total` 和最后一次的 `filter`、`validate` 或 `dedup`；
+若随后成功入队，先前的跳过不计数。比如两条相同链接中一条入队、一条被去重，
+父请求重试后结果不变，详情抓取成功时仍是 `total=2、done=1、dedup=1`。
 同一次解析或其他页面产生的重复 URL 仍按去重规则处理。重新领取父请求后不沿用此次提交记录。
 手动指定相同 ID 但修改了请求内容时，仍由 Scheduler 检查冲突。
 
 Item 在 `before_item` 查询指纹，同批只保留首条通过所有中间件的记录。
 `Store::submit` 成功后才写入指纹。校验跳过、提交失败时不记指纹，修正后仍可提交。
+同一父请求内解析重试时，只有 Store 已成功写入的 Item ID 会被跳过。
+即使同批其他记录已写入，被过滤的记录仍可在重试时修正并用原 ID 提交。
 
 并发批次可能同时通过去重。入队或存储成功后写指纹失败只记录警告，不重复提交。
 RedisBloom 仍有误判概率。
@@ -1530,18 +1560,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-MySQL 和 PostgreSQL 可以在同一数据库内按解析能力分队列。以下两种调度器二选一：
+MySQL 和 PostgreSQL 可以在同一数据库内按解析能力分队列。给 `halo_harbor_contrib`
+启用对应的 `mysql` 或 `postgres` feature，执行对应的建表脚本，然后选择一种调度器传给
+`.with_scheduler(scheduler)`。每个进程使用独立的 Worker ID，并设置主机名和版本。
+
+MySQL：[建表脚本](../contrib/sql/mysql/schema.sql)，`mysql_url` 为数据库连接地址。
 
 ```rust
-use halo_harbor_contrib::scheduler::{mysql::MySql, postgres::Postgres};
+use halo_harbor_contrib::scheduler::mysql::MySql;
 
-// 同一组任务的生产和消费使用相同的 namespace，每个进程使用独立的 Worker ID。
-let mysql = MySql::new(mysql_url)?
+let scheduler = MySql::new(mysql_url)?
     .with_namespace("rules")?
-    .with_worker_id("rules-01")?;
-let postgres = Postgres::new(postgres_url)?
+    .with_worker_id("rules-01")?
+    .with_worker_host("crawler-01")?
+    .with_worker_version(env!("CARGO_PKG_VERSION"))?;
+```
+
+PostgreSQL：[建表脚本](../contrib/sql/postgres/schema.sql)，`postgres_url` 为数据库连接地址。
+
+```rust
+use halo_harbor_contrib::scheduler::postgres::Postgres;
+
+let scheduler = Postgres::new(postgres_url)?
     .with_namespace("rules")?
-    .with_worker_id("rules-02")?;
+    .with_worker_id("rules-02")?
+    .with_worker_host("crawler-02")?
+    .with_worker_version(env!("CARGO_PKG_VERSION"))?;
 ```
 
 - `namespace` 默认值为 `crawler`，不能全为空白、包含控制字符或超过 128 字节。
@@ -1569,7 +1613,7 @@ let postgres = Postgres::new(postgres_url)?
 | 方法 | 调用时机和约束 |
 | --- | --- |
 | `open(concurrency)` | 启动时初始化资源。参数是执行并发数，不是单次领取条数。 |
-| `Init::init(trace_id, snapshot, requests)` | 校验请求所属任务和 Trace。将不可变快照、首批请求和 `snapshot.initial_stats()` 返回的起始链接过滤统计一起原子保存。空批次也要保存快照和统计。 |
+| `Init::init(trace_id, snapshot, requests)` | 校验请求所属任务和 Trace。将快照、首批请求和 `snapshot.initial_stats()` 返回的起始统计原子保存。统计含 URL 规则过滤和 `before_scheduler` 跳过的过滤、去重及校验。序列化前读取，空批次也要保存，每个 Trace 只计一次。 |
 | `push(payload)` | 只写入 `payload.requests`。相同 ID 和相同初始快照的重放不重复入队；任一快照冲突则整批失败。 |
 | `trace(trace_id)` | 返回 `Some(snapshot)`，记录不存在才返回 `None`。 |
 | `next_requests(limit)` | 按 Worker 身份和抓取模式原子领取并恢复至多 `limit` 条请求，绑定执行者和版本。无可领请求时返回空 `Vec`，Worker 继续等待。 |
@@ -1622,8 +1666,7 @@ let postgres = Postgres::new(postgres_url)?
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use halo::harbor::{
-    Memory, Request, Response, Scheduler, item,
-    payload::Payload,
+    Memory, Payload, Request, Response, Scheduler, item,
     scheduler::{Error, Init, Lease},
     selector::css,
     trace::Snapshot,

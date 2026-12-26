@@ -578,7 +578,7 @@ graph:
           code: {from: $fields.codes}
           source: {from: $response.url}
         headers:
-          X-Row: "{idx}:{code}"
+          X-Row: "{idx}:{vals.code}"
 "#,
         )
         .unwrap();
@@ -759,7 +759,9 @@ graph:
     index:
       fields:
           links: {}
-          titles: {}
+          title: {}
+      binds:
+        title: {kind: pipeline, from: $fields.title}
     detail: {}
   edges:
     - from: index
@@ -768,14 +770,18 @@ graph:
         node: detail
         url: {from: $fields.links}
         headers:
-          X-Row: "{idx}:{title}"
+          X-Row: "{idx}:{vals.title}"
+        cookies: {title: "{vals.title}"}
+        method: POST
         body:
           kind: json
           data:
             position: "{idx}"
-            title: "{title}"
+            title: "{vals.title}"
+            all: "{fields.title}"
+            bound: "{binds.title}"
         vals:
-          title: {from: $fields.titles}
+          title: {from: $fields.title}
 "#,
             )
             .unwrap(),
@@ -787,9 +793,9 @@ graph:
                 "links".to_string(),
                 serde_json::json!(["https://example.com/one", "https://example.com/two"]),
             ),
-            ("titles".to_string(), serde_json::json!(["One", "Two"])),
+            ("title".to_string(), serde_json::json!(["One", "Two"])),
         ]);
-        let bind = IndexMap::new();
+        let bind = IndexMap::from([("title".to_string(), serde_json::json!(["A", "B"]))]);
         let context = Context {
             request: &request,
             response: &response,
@@ -802,11 +808,19 @@ graph:
 
         assert_eq!(requests[0].headers.get("X-Row").unwrap(), "1:One");
         assert_eq!(requests[1].headers.get("X-Row").unwrap(), "2:Two");
-        let net::Body::Json(first_body) = &requests[0].body else {
-            panic!("expected a JSON body");
-        };
-        assert_eq!(first_body["position"], Value::from(1));
-        assert_eq!(first_body["title"], Value::from("One"));
+        assert_eq!(requests.len(), 2);
+        for (index, request) in requests.iter().enumerate() {
+            let title = ["One", "Two"][index];
+            let url = url::Url::parse(&request.url).unwrap();
+            assert_eq!(request.cookies.get(&url, "title"), Some(title));
+            let net::Body::Json(body) = &request.body else {
+                panic!("expected a JSON body");
+            };
+            assert_eq!(body["position"], index + 1);
+            assert_eq!(body["title"], title);
+            assert_eq!(body["all"], serde_json::json!(["One", "Two"]));
+            assert_eq!(body["bound"], serde_json::json!(["A", "B"]));
+        }
     }
 
     #[test]
@@ -941,6 +955,75 @@ item: {schema: {fields: {login: {type: string}}}}
             crate::config::Config::from_yaml(&without_each.replace("$item.login", "$item['a.b']"))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn pending_items_keep_their_validator_after_schema_eviction() {
+        use crate::item::Item;
+        use crate::middleware::{Middleware, Next, Spec, validate::Validate};
+
+        let config = crate::config::Config::from_yaml(
+            r#"
+spider: {name: books, start: [{node: index, url: https://example.com/}]}
+graph:
+  nodes: {index: {fields: {rows: {default: []}}}}
+  edges:
+    - from: index
+      kind: item
+      each: $fields.rows
+      vals: {title: {from: $item.title}}
+item: {schema: {fields: {title: {type: string, rules: [required]}}}}
+"#,
+        )
+        .unwrap();
+        let fields = IndexMap::from([(
+            "rows".into(),
+            serde_json::json!([
+                {"title":"Harbor"}, {"title":""}
+            ]),
+        )]);
+        let context = Context {
+            request: &net::Request::new("https://example.com/").unwrap(),
+            response: &response(""),
+            fields: &fields,
+            binds: &IndexMap::new(),
+            item: None,
+        };
+        let store = Arc::new(crate::item::schema::Store::new());
+        let (mut items, invalid) = build::items::<crate::item::Map>(
+            &config.graph.nodes["index"],
+            config.item.as_ref().unwrap(),
+            &config.graph.edges[0],
+            &context,
+            &store,
+        )
+        .await
+        .unwrap();
+        assert_eq!((items.len(), invalid), (2, 0));
+        let key = items[0].schema().unwrap();
+        let pending = Arc::downgrade(items[0].state().prepared.as_ref().unwrap());
+        for n in 0..256 {
+            store
+                .register(&serde_json::json!({"fields": {
+                    format!("field_{n}"): {"type":"string"}
+                }}))
+                .unwrap();
+        }
+        assert!(store.validate(key, &serde_json::json!({})).await.is_err());
+        let validate = Validate::new(store);
+        let spec = Spec::new("validate");
+        let invalid = validate
+            .before_item(Box::new(items.pop().unwrap()), &spec)
+            .await
+            .unwrap();
+        assert!(matches!(invalid, Next::Skip));
+        let valid = validate
+            .before_item(Box::new(items.pop().unwrap()), &spec)
+            .await
+            .unwrap();
+        assert!(matches!(valid, Next::Continue(_)));
+        drop(valid);
+        assert!(pending.upgrade().is_none());
     }
 
     #[tokio::test]

@@ -1,10 +1,42 @@
+use std::collections::HashMap;
+
 use crate::harbor::tx::Context;
 use crate::{middleware, net, stats};
+
+pub(super) async fn initial(
+    requests: Vec<net::Request>,
+    snapshot: &mut crate::trace::Snapshot,
+    registry: &middleware::Registry,
+) -> Result<(Vec<net::Request>, middleware::dedup::Batch), crate::Error> {
+    let skipped = stats::Delta::default();
+    let batch = batch(requests, Some(&skipped), None, registry).await?;
+    snapshot.skipped = skipped.into_counters();
+    Ok(batch)
+}
 
 /// Commit the returned fingerprints only after the Scheduler accepts the batch.
 pub(super) async fn prepare(
     requests: Vec<net::Request>,
     context: Option<&Context>,
+    explicit: Option<&HashMap<String, [u8; 32]>>,
+    registry: &middleware::Registry,
+) -> Result<(Vec<net::Request>, middleware::dedup::Batch), crate::Error> {
+    for request in &requests {
+        validate_identity(request, context)?;
+    }
+    batch(
+        requests,
+        context.and_then(Context::stats),
+        explicit,
+        registry,
+    )
+    .await
+}
+
+async fn batch(
+    requests: Vec<net::Request>,
+    stats: Option<&stats::Delta>,
+    explicit: Option<&HashMap<String, [u8; 32]>>,
     registry: &middleware::Registry,
 ) -> Result<(Vec<net::Request>, middleware::dedup::Batch), crate::Error> {
     let mut dedup = middleware::dedup::Batch::default();
@@ -14,7 +46,7 @@ pub(super) async fn prepare(
     let requests = crate::trace::operation(
         "middleware.before_scheduler",
         None,
-        apply(requests, context, registry, &mut dedup),
+        apply(requests, stats, explicit, registry, &mut dedup),
         crate::trace::error_class,
     )
     .await?;
@@ -23,17 +55,15 @@ pub(super) async fn prepare(
 
 async fn apply(
     requests: Vec<net::Request>,
-    context: Option<&Context>,
+    stats: Option<&stats::Delta>,
+    explicit: Option<&HashMap<String, [u8; 32]>>,
     registry: &middleware::Registry,
     dedup: &mut middleware::dedup::Batch,
 ) -> Result<Vec<net::Request>, crate::Error> {
-    for request in &requests {
-        validate_identity(request, context)?;
-    }
-
     let mut accepted = Vec::with_capacity(requests.len());
     for request in requests {
         let node = request.node_key().to_string();
+        let output = explicit.map(|ids| (request.id.clone(), ids.get(&request.id).copied()));
         match dedup
             .check(registry.before_scheduler(request))
             .await
@@ -41,11 +71,8 @@ async fn apply(
         {
             middleware::registry::Output::Continue(request) => accepted.push(request),
             middleware::registry::Output::Skip { middleware } => {
-                if let Some(context) = context
-                    && let Some(stats) = context.stats()
-                {
-                    stats.total(&node, 1);
-                    record_skip(stats, &node, &middleware);
+                if let Some(stats) = stats {
+                    stats.skip_request(node, middleware, output);
                 }
             }
         }
@@ -73,14 +100,6 @@ fn validate_identity(
     Ok(())
 }
 
-fn record_skip(stats: &stats::Delta, node: &str, middleware: &str) {
-    match middleware {
-        "dedup" => stats.dedup(node, 1),
-        "validate" => stats.validate(node, 1),
-        _ => stats.filter(node, 1),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
@@ -93,13 +112,9 @@ mod tests {
         context: Option<&Context>,
         registry: &middleware::Registry,
     ) -> Result<Vec<net::Request>, crate::Error> {
-        super::apply(
-            requests,
-            context,
-            registry,
-            &mut middleware::dedup::Batch::default(),
-        )
-        .await
+        super::prepare(requests, context, None, registry)
+            .await
+            .map(|(requests, _)| requests)
     }
 
     struct ChangeIdentity {

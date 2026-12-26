@@ -81,6 +81,20 @@ impl Headers {
         self.values.clear();
     }
 
+    pub(crate) fn strip_resource_headers(&mut self) {
+        self.strip_body_headers();
+        for name in [
+            "range",
+            "if-range",
+            "if-match",
+            "if-none-match",
+            "if-modified-since",
+            "if-unmodified-since",
+        ] {
+            self.values.remove(name);
+        }
+    }
+
     pub(crate) fn strip_body_headers(&mut self) {
         for name in [
             "content-length",

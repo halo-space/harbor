@@ -105,7 +105,6 @@ where
             config.spider.topic = engine.topic.take();
         }
         let has_ai = engine.has_ai();
-        let schemas = engine.schemas.clone();
         engine.assemble(|spider, registry| {
             let validation_error = conflict
                 .map(str::to_owned)
@@ -114,7 +113,6 @@ where
                 trace_id: config.next_trace_id(),
                 config: Arc::new(config),
                 registry: Arc::clone(registry),
-                schemas,
                 validation_error,
             }
         })
@@ -189,7 +187,6 @@ pub(super) fn validate_loaded_message<'a, P>(
     message: &'a crate::load::Message,
     spider: &P,
     has_ai: bool,
-    schemas: &crate::item::schema::Store,
     registry: &middleware::Registry,
 ) -> Result<&'a config::Config, crate::Error>
 where
@@ -199,9 +196,6 @@ where
         .config()
         .map_err(|error| crate::Error::message(error.to_string()))?;
     validate_rules(spider, config, has_ai, registry).map_err(crate::Error::message)?;
-    if let Some(item) = &config.item {
-        schemas.register(&item.schema).map_err(crate::Error::Item)?;
-    }
     Ok(config)
 }
 
@@ -210,7 +204,6 @@ pub struct Init {
     config: Arc<config::Config>,
     registry: Arc<middleware::Registry>,
     trace_id: String,
-    schemas: Arc<crate::item::schema::Store>,
     validation_error: Option<String>,
 }
 
@@ -226,11 +219,6 @@ where
     }
 
     async fn init(&self, scheduler: Arc<S>) -> Result<super::init::Output, crate::Error> {
-        if let Some(item) = &self.config.item {
-            self.schemas
-                .register(&item.schema)
-                .map_err(crate::Error::Item)?;
-        }
         let mut snapshot = crate::trace::Snapshot::rules(
             self.config.spider.name.clone(),
             self.config.as_ref().clone(),
@@ -244,7 +232,8 @@ where
                 Default::default(),
             )
             .map_err(crate::Error::Config)?;
-        let (requests, dedup) = super::admission::prepare(requests, None, &self.registry).await?;
+        let (requests, dedup) =
+            super::admission::initial(requests, &mut snapshot, &self.registry).await?;
         scheduler
             .init(self.trace_id.clone(), snapshot, requests)
             .await
@@ -412,7 +401,6 @@ graph:
             &message,
             &validation_spider(),
             false,
-            &crate::item::schema::Store::new(),
             &middleware::Registry::new(),
         )
         .unwrap_err();
@@ -450,7 +438,6 @@ item:
             &message,
             &validation_spider(),
             false,
-            &crate::item::schema::Store::new(),
             &middleware::Registry::new(),
         )
         .unwrap_err();

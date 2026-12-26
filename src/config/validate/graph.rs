@@ -141,7 +141,7 @@ fn check_literal_url(source: &str, value: &serde_json::Value) -> Result<(), conf
 
 fn valid_template(reference: &str, source: &graph::node::Config) -> bool {
     match reference.split_once('.') {
-        None => !reference.is_empty(),
+        None => matches!(reference, "idx" | "topic"),
         Some(("fields", name)) => source.fields.contains_key(name),
         Some(("binds", name)) => source.binds.contains_key(name),
         Some(("vals", name)) => !name.is_empty(),
@@ -171,6 +171,50 @@ graph:
         .unwrap_err();
 
         assert!(error.to_string().contains("reserved name: items"));
+    }
+
+    #[test]
+    fn request_templates_reject_unqualified_business_names_before_execution() {
+        let rules = r#"
+spider:
+  name: funds
+  start:
+    - node: list
+      url: https://example.com/list
+      vals: {code: "000"}
+      START
+graph:
+  nodes:
+    list:
+      fields: {code: {}}
+      binds:
+        code: {kind: pipeline, from: $fields.code}
+    detail: {}
+  edges:
+    - from: list
+      kind: request
+      request:
+        node: detail
+        url: https://example.com/detail
+        vals: {code: {from: $binds.code}}
+        CHILD
+"#;
+        for template in [
+            r#"headers: {X-Code: "fund-{code}"}"#,
+            r#"cookies: {code: "{code}"}"#,
+            r#"body: {kind: json, data: {rows: [{code: "{code}"}]}}"#,
+            r#"body: {kind: text, data: "code={code}"}"#,
+        ] {
+            for (start, child) in [(template, ""), ("", template)] {
+                let yaml = rules.replace("START", start).replace("CHILD", child);
+                let error = Config::from_yaml(&yaml).unwrap_err().to_string();
+                assert!(
+                    error.contains("{code}") && error.contains("{vals.code}"),
+                    "{error}"
+                );
+                Config::from_yaml(&yaml.replace("{code}", "{vals.code}")).unwrap();
+            }
+        }
     }
 
     #[test]

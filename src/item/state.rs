@@ -8,6 +8,7 @@ use crate::middleware::Spec;
 pub struct State {
     id: String,
     schema: Option<crate::item::SchemaKey>,
+    pub(crate) prepared: Option<std::sync::Arc<super::schema::Prepared>>,
     vals: HashMap<String, Value>,
     download_fields: HashSet<String>,
     middlewares: Vec<Spec>,
@@ -29,6 +30,9 @@ impl State {
     }
 
     pub fn set_schema(&mut self, schema: Option<crate::item::SchemaKey>) {
+        if self.schema != schema {
+            self.prepared = None;
+        }
         self.schema = schema;
     }
 
