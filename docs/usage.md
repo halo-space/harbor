@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.9" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.9", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.9" }
+halo = { package = "halo-harbor", version = "=0.4.10" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.10", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.10" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -1322,8 +1322,8 @@ The executable depends directly on `fastrace` to install a Reporter. For a Worke
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.9" }
-worker = { package = "halo-harbor-worker", version = "=0.5.9", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.10" }
+worker = { package = "halo-harbor-worker", version = "=0.5.10", features = ["runtime-tracing"] }
 ```
 
 The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`

@@ -1,6 +1,6 @@
 [package]
 name = "halo-harbor-worker"
-version = "0.5.9"
+version = "0.5.10"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,7 +21,7 @@ browser = ["harbor/browser"]
 runtime-tracing = ["harbor/runtime-tracing"]
 
 [dependencies]
-harbor = { package = "halo-harbor", path = "..", version = "=0.4.9" }
+harbor = { package = "halo-harbor", path = "..", version = "=0.4.10" }
 tokio = { workspace = true }
 
 [dev-dependencies]

@@ -14,11 +14,11 @@ redis = ["dep:worker", "dep:halo_harbor_contrib", "halo_harbor_contrib/redis", "
 macros = { package = "halo-harbor-macros", path = "../macros", version = "=0.2.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-halo = { package = "halo-harbor", path = "..", version = "=0.4.9" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "=0.7.9", optional = true }
+halo = { package = "halo-harbor", path = "..", version = "=0.4.10" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", path = "../contrib", version = "=0.7.10", optional = true }
 tokio = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
-worker = { package = "halo-harbor-worker", path = "../worker", version = "=0.5.9", optional = true }
+worker = { package = "halo-harbor-worker", path = "../worker", version = "=0.5.10", optional = true }
 
 [[bin]]
 name = "worker"

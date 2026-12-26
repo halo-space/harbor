@@ -42,11 +42,9 @@ impl Store {
         let schema = halo_validator::validator::Schema::from_json(schema.to_string())
             .map_err(|error| crate::item::Error::Message(error.to_string()))?;
         let validator = Arc::new(halo_validator::validator::Validator::with_schema(schema));
-        if let Err(error) = futures_executor::block_on(validator.check_map(&serde_json::json!({})))
-            && !error.is_failed()
-        {
-            return Err(crate::item::Error::Message(error.to_string()));
-        }
+        validator
+            .prepare()
+            .map_err(|error| crate::item::Error::Message(error.to_string()))?;
         self.write().entry(key).or_insert(validator);
         Ok(key)
     }
@@ -95,5 +93,45 @@ fn canonical(value: &Value) -> Value {
         ),
         Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
         value => value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn registration_rejects_unknown_rules_before_caching() {
+        let store = Store::new();
+        let schema = json!({"fields": {
+            "title": {"type": "string", "rules": ["unknown_rule"]}
+        }});
+
+        assert!(store.register(&schema).is_err());
+        assert!(store.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn required_fields_are_checked_on_items_not_during_registration() {
+        let store = Store::new();
+        let schema = json!({"fields": {
+            "title": {"type": "string", "rules": ["required"]}
+        }});
+        let key = store.register(&schema).unwrap();
+        assert_eq!(store.register(&schema).unwrap(), key);
+
+        let Output::Invalid(fields) = store.validate(key, &json!({})).await.unwrap() else {
+            panic!("missing title must fail validation");
+        };
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field(), "title");
+        assert!(matches!(
+            store
+                .validate(key, &json!({"title": "Harbor"}))
+                .await
+                .unwrap(),
+            Output::Valid
+        ));
     }
 }
