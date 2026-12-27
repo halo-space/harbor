@@ -164,7 +164,7 @@ where
         {
             runtime = runtime.with_tracing(tracing);
         }
-        Box::pin(runtime.start()).await
+        runtime.start().await
     }
 }
 

@@ -78,9 +78,9 @@ jobs:
               $1 == "Running" { target = $2; last = "" }
               /^test [[:alnum:]_:]+ \.\.\. / { last = $2 }
               /\.\.\. FAILED/ { print "::error::Failed test: " $2 }
-              /panicked at .*\.rs:[0-9]+:[0-9]+/ { print "::error::" $0 }
+              /panicked at .*\.rs:[0-9]+:[0-9]+|has overflowed its stack/ { print "::error::" $0 }
               /^error: test failed|signal: [0-9]+/ { print "::error::" $0 }
-              END { print "::error::Cargo test stopped in " target "; last test: " last }
+              END { print "::error::Cargo test stopped in " target "; last reported test: " last }
             ' "$log"
             exit "$status"
           }

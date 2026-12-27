@@ -243,8 +243,8 @@ where
 
     async fn start_with(&mut self, exit_when_idle: bool) -> Result<(), crate::Error> {
         let mut shutdown: ShutdownSignal = Box::pin(shutdown_signal());
-        self.start_with_shutdown(exit_when_idle, &mut shutdown)
-            .await
+        // Keep the full lifecycle out of the caller's future, including direct Runtime users.
+        Box::pin(self.start_with_shutdown(exit_when_idle, &mut shutdown)).await
     }
 
     async fn start_with_shutdown(
@@ -324,11 +324,9 @@ where
             return Err(crate::Error::message("engine already started"));
         };
         events.set_limit(self.event_limit);
-        let init = self
-            .registry
-            .schemas
-            .clone()
-            .scope(self.init.init(self.scheduler.clone()));
+        // Rules initialization holds the snapshot and starting requests across awaits.
+        let init = Box::pin(self.init.init(self.scheduler.clone()));
+        let init = self.registry.schemas.clone().scope(init);
         let (init, shutdown_requested) = complete_while_listening(protect(init), shutdown).await?;
         if shutdown_requested {
             return Ok(());

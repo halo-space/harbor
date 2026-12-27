@@ -19,6 +19,14 @@ impl crate::Spider for Books {
     }
 }
 
+#[test]
+fn startup_futures_do_not_embed_the_runtime_lifecycle() {
+    let mut runtime = engine::Engine::new().with_spider(Books).build();
+    let start = std::mem::size_of_val(&runtime.start());
+    let idle = std::mem::size_of_val(&runtime.idle());
+    assert!(start < 4096 && idle < 4096, "start={start}, idle={idle}");
+}
+
 #[tokio::test]
 async fn static_and_loaded_starts_share_admission_and_commit_only_after_init() {
     use crate::engine::init::Init;
