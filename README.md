@@ -84,9 +84,9 @@ pin the versions used by the examples in this repository:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.11" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.11", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.11" }
+halo = { package = "halo-harbor", version = "=0.4.12" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.12", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.12" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
 
