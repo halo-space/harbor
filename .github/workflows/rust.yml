@@ -68,11 +68,22 @@ jobs:
       timeout-minutes: 5
       shell: bash
       run: |
-        cargo test --locked --workspace --all-targets --all-features 2>&1 |
-          sed -u -E \
-            -e '/^test .* has been running for over [0-9]+ seconds/s/^/::warning title=Slow test::/' \
-            -e '/^test [[:alnum:]_:]+ \.\.\. FAILED$/s/^/::error title=Rust test failed::/' \
-            -e 's|^thread .* panicked at ([[:alnum:]_./-]+\.rs):([0-9]+):[0-9]+:$|::error file=\1,line=\2,title=Rust panic::&|'
+        log="$RUNNER_TEMP/harbor-tests.log"
+        cargo test --color never --locked --workspace --all-targets --all-features 2>&1 |
+          tee "$log" |
+          sed -u -E '/^test .* has been running for over [0-9]+ seconds/s/^/::warning title=Slow test::/' || {
+            status=$?
+            # Cargo can exit before libtest prints a FAILED line (e.g. an aborted binary).
+            awk '
+              $1 == "Running" { target = $2; last = "" }
+              /^test [[:alnum:]_:]+ \.\.\. / { last = $2 }
+              /\.\.\. FAILED/ { print "::error::Failed test: " $2 }
+              /panicked at .*\.rs:[0-9]+:[0-9]+/ { print "::error::" $0 }
+              /^error: test failed|signal: [0-9]+/ { print "::error::" $0 }
+              END { print "::error::Cargo test stopped in " target "; last test: " last }
+            ' "$log"
+            exit "$status"
+          }
     - name: Run Clippy
       run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     - name: Build documentation
