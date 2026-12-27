@@ -69,7 +69,10 @@ jobs:
       shell: bash
       run: |
         cargo test --locked --workspace --all-targets --all-features 2>&1 |
-          sed -u -E '/^test .* has been running for over [0-9]+ seconds/s/^/::warning title=Slow test::/'
+          sed -u -E \
+            -e '/^test .* has been running for over [0-9]+ seconds/s/^/::warning title=Slow test::/' \
+            -e '/^test [[:alnum:]_:]+ \.\.\. FAILED$/s/^/::error title=Rust test failed::/' \
+            -e 's|^thread .* panicked at ([[:alnum:]_./-]+\.rs):([0-9]+):[0-9]+:$|::error file=\1,line=\2,title=Rust panic::&|'
     - name: Run Clippy
       run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     - name: Build documentation
