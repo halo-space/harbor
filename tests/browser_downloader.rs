@@ -7,7 +7,7 @@ use std::time::Duration;
 use halo::harbor::downloader::Download;
 use halo::harbor::downloader::Downloader;
 use halo::harbor::downloader::browser::Browser;
-use halo::harbor::net::{Mode, Request, Response, Scroll};
+use halo::harbor::net::{Mode, Request, Resource, Response, Scroll};
 use halo::harbor::{Error, engine};
 use macros::harbor;
 
@@ -156,6 +156,37 @@ type TestPages = (
     thread::JoinHandle<()>,
 );
 
+const RESOURCES: &str = r#"<!doctype html><html><head>
+<link rel="stylesheet" href="/assets/style">
+</head><body><script src="/assets/script"></script></body></html>"#;
+
+// Wait for actual network completion or a blocked resource, not an arbitrary sleep.
+const SCRIPT: &str = r#"
+const image = new Image();
+image.src = '/assets/picture';
+const font = new FontFace('test', 'url(/assets/font)');
+const audio = new Audio();
+const media = new Promise(resolve => {
+    audio.onloadedmetadata = audio.onerror = resolve;
+    audio.preload = 'auto';
+    audio.src = '/assets/sound';
+});
+const xhr = new Promise(resolve => {
+    const req = new XMLHttpRequest();
+    req.onload = () => resolve(req.responseText);
+    req.open('GET', '/assets/xhr');
+    req.send();
+});
+Promise.all([
+    fetch('/assets/data.png').then(r => r.text()), xhr,
+    image.decode().catch(() => {}), font.load().catch(() => {}), media
+]).then(([data, text]) => {
+    sessionStorage.visits = Number(sessionStorage.visits || 0) + 1;
+    document.body.textContent = data + '-' + text + '-' + sessionStorage.visits;
+    document.body.id = 'ready';
+});
+"#;
+
 fn test_pages() -> TestPages {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -179,7 +210,27 @@ fn test_pages() -> TestPages {
             }
             let request = String::from_utf8_lossy(&request[..size]).into_owned();
             let path = request.split_whitespace().nth(1).unwrap_or_default();
+            if path.starts_with("/assets/") {
+                captured.lock().unwrap().push(request.clone());
+            }
             let reply = match path {
+                "/assets/page" => Some(("200 OK", "Content-Type: text/html", RESOURCES)),
+                "/assets/script" => Some(("200 OK", "Content-Type: text/javascript", SCRIPT)),
+                "/assets/data.png" => Some(("200 OK", "Content-Type: text/plain", "fetch")),
+                "/assets/xhr" => Some(("200 OK", "Content-Type: text/plain", "xhr")),
+                "/assets/style" => {
+                    Some(("200 OK", "Content-Type: text/css", "body { color: red }"))
+                }
+                "/assets/picture" => Some((
+                    "200 OK",
+                    "Content-Type: image/svg+xml",
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+                )),
+                "/assets/font" | "/assets/sound" => Some((
+                    "204 No Content",
+                    "Content-Type: application/octet-stream",
+                    "",
+                )),
                 "/session" => Some((
                     "200 OK",
                     "Set-Cookie: saved=original; Path=/; HttpOnly",
@@ -198,7 +249,7 @@ fn test_pages() -> TestPages {
             if let Some((status, headers, body)) = reply {
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{headers}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 continue;
@@ -477,6 +528,84 @@ async fn explicit_cookie_temporarily_overrides_an_existing_session_cookie() {
         })
         .collect();
     assert_eq!(cookies, ["saved=temporary", "saved=original"]);
+}
+
+#[tokio::test]
+async fn resource_filters_are_scoped_to_one_navigation_in_a_shared_session() {
+    if std::env::var_os("BROWSER_TESTS").is_none() {
+        return;
+    }
+    let (url, requests, stop, server) = test_pages();
+    let browser = browser();
+    browser.open().await.unwrap();
+    let page = Request::new(url.replace("/cookie", "/assets/page"))
+        .unwrap()
+        .with_mode(Mode::Browser)
+        .with_wait_selector("#ready")
+        .with_timeout(15_000);
+    let mut visits = Vec::new();
+    for request in [
+        page.clone().with_block_resources([
+            Resource::Image,
+            Resource::Font,
+            Resource::Media,
+            Resource::Stylesheet,
+        ]),
+        page.clone().with_block_resources([Resource::Image]),
+        page,
+    ] {
+        let response = browser.fetch(request).await;
+        let paths: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|request| {
+                request
+                    .split_whitespace()
+                    .nth(1)?
+                    .strip_prefix("/assets/")
+                    .map(str::to_owned)
+            })
+            .collect();
+        visits.push((response, paths));
+    }
+    browser.close().await.unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+
+    for (i, (response, paths)) in visits.into_iter().enumerate() {
+        let response = response.unwrap_or_else(|error| panic!("visit {i}: {error}; {paths:?}"));
+        assert_eq!(response.status.0, 200);
+        assert_eq!(
+            response
+                .css()
+                .unwrap()
+                .find("#ready")
+                .unwrap()
+                .unwrap()
+                .text(),
+            format!("fetch-xhr-{}", i + 1)
+        );
+        for required in ["page", "script", "data.png", "xhr"] {
+            assert_eq!(
+                paths.iter().filter(|path| *path == required).count(),
+                1,
+                "{paths:?}"
+            );
+        }
+        for optional in ["picture", "font", "sound", "style"] {
+            let expected = if optional == "picture" {
+                i == 2
+            } else {
+                i != 0
+            };
+            assert_eq!(
+                paths.iter().any(|path| path == optional),
+                expected,
+                "visit {i}: {optional} in {paths:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

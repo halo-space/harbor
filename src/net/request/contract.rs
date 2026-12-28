@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -17,6 +17,16 @@ pub enum Mode {
     Browser,
 }
 
+/// Optional Browser subresources that may be blocked for a single navigation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resource {
+    Image,
+    Font,
+    Media,
+    Stylesheet,
+}
+
 impl Mode {
     pub(crate) fn validate_request(&self, request: &Request) -> Result<(), String> {
         self.validate(
@@ -24,6 +34,7 @@ impl Mode {
             !matches!(request.body, Body::Empty),
             &request.wait_selector,
             request.scroll.as_ref(),
+            request.block_resources.as_ref(),
         )
     }
 
@@ -33,6 +44,7 @@ impl Mode {
         has_body: bool,
         selector: &str,
         scroll: Option<&Scroll>,
+        block_resources: Option<&BTreeSet<Resource>>,
     ) -> Result<(), String> {
         match self {
             Self::Http => {
@@ -43,6 +55,11 @@ impl Mode {
                 }
                 if scroll.is_some() {
                     return Err("HTTP Downloader does not support scroll; use browser mode".into());
+                }
+                if block_resources.is_some() {
+                    return Err(
+                        "HTTP Downloader does not support block_resources; use browser mode".into(),
+                    );
                 }
             }
             Self::Browser => {
@@ -194,6 +211,7 @@ pub struct Request {
     pub max_body_bytes: Option<u64>,
     pub wait_selector: String,
     pub scroll: Option<Scroll>,
+    pub block_resources: Option<BTreeSet<Resource>>,
     pub proxy: Option<ProxyConfig>,
     pub tls: Option<TlsConfig>,
 
@@ -258,6 +276,7 @@ impl Request {
             max_body_bytes: None,
             wait_selector: String::new(),
             scroll: None,
+            block_resources: None,
             proxy: None,
             tls: None,
             middlewares: Vec::new(),
@@ -398,6 +417,11 @@ impl Request {
 
     pub fn with_scroll(mut self, scroll: Scroll) -> Self {
         self.scroll = Some(scroll);
+        self
+    }
+
+    pub fn with_block_resources(mut self, resources: impl IntoIterator<Item = Resource>) -> Self {
+        self.block_resources = Some(resources.into_iter().collect());
         self
     }
 
@@ -573,6 +597,7 @@ impl fmt::Debug for Request {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("wait_selector", &self.wait_selector)
             .field("scroll", &self.scroll)
+            .field("block_resources", &self.block_resources)
             .field("proxy", &self.proxy)
             .field("tls", &self.tls)
             .field("middlewares_len", &self.middlewares.len())

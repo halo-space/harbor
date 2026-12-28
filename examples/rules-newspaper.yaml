@@ -13,7 +13,6 @@ graph:
     index:
       fields:
           page_links:
-            required: true
             extractors:
               - kind: css
                 expr: ul[class~="conRList"] a::attr(href)
@@ -28,7 +27,6 @@ graph:
     page:
       fields:
           article_links:
-            required: true
             extractors:
               - kind: css
                 expr: ul[class~="conMItemList"] a::attr(href)
@@ -43,14 +41,13 @@ graph:
     detail:
       fields:
           title:
-            required: true
+            default: ""
             extractors:
               - kind: css
                 expr: h2[class~="detConTit"]::text
               - kind: css
                 expr: a[class~="group1"]::attr(title)
           content:
-            required: false
             default: ""
             extractors:
               - kind: css

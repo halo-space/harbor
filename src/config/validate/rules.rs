@@ -100,11 +100,6 @@ fn check_condition(
 
 fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
     for (field_name, field) in &node.fields {
-        if field.extractors.is_empty() && field.required {
-            return Err(Error::Message(format!(
-                "node {name} required field {field_name} has no extractors"
-            )));
-        }
         for extractor in &field.extractors {
             if extractor.expr().trim().is_empty() {
                 return Err(Error::Message(format!(
@@ -122,6 +117,11 @@ fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
                         Error::Message(format!(
                             "node {name} field {field_name} invalid css selector: {error}"
                         ))
+                    })?;
+                }
+                graph::rules::Extractor::XPath { expr } => {
+                    crate::selector::xpath::compile(expr).map_err(|error| {
+                        Error::Message(format!("node {name} field {field_name} {error}"))
                     })?;
                 }
                 graph::rules::Extractor::Regex { expr, .. } => {

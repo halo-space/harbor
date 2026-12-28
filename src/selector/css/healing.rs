@@ -60,7 +60,7 @@ pub(super) fn recover<'a>(
     soup: &'a scrape_core::Soup,
     compiled: &scrape_core::CompiledSelector,
     config: &Config,
-) -> Result<Vec<scrape_core::Tag<'a>>, selector::Error> {
+) -> Result<(Vec<scrape_core::Tag<'a>>, f64), selector::Error> {
     let reference = reference::Reference::new(compiled)?;
     score::select(soup, &reference, config.min)
 }

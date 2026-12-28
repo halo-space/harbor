@@ -47,7 +47,7 @@ pub(super) fn select<'a>(
     soup: &'a Soup,
     reference: &Reference,
     min: f64,
-) -> Result<Vec<Tag<'a>>, selector::Error> {
+) -> Result<(Vec<Tag<'a>>, f64), selector::Error> {
     let candidates = soup
         .select("*")
         .map_err(|error| selector::Error::Css(error.to_string()))?;
@@ -69,13 +69,14 @@ pub(super) fn select<'a>(
         .map(|(_, score)| *score)
         .fold(0.0_f64, f64::max);
     if highest_score + EPSILON < min || highest_score == 0.0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), highest_score));
     }
-    Ok(scored
+    let nodes = scored
         .into_iter()
         .filter(|(_, score)| (score - highest_score).abs() <= EPSILON)
         .map(|(candidate, _)| candidate)
-        .collect())
+        .collect();
+    Ok((nodes, highest_score))
 }
 
 fn evaluate_branch(candidate: Tag<'_>, branch: &Branch, cache: &mut Cache) -> f64 {

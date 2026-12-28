@@ -16,23 +16,30 @@ pub(super) fn matches(
 
     match condition {
         Condition::Predicate(predicate) => predicate_matches(predicate, context),
-        Condition::All(group) => {
-            for condition in &group.all {
-                if !matches(Some(condition), context)? {
-                    return Ok(false);
-                }
+        Condition::All(group) => group_matches(&group.all, true, context),
+        Condition::Any(group) => group_matches(&group.any, false, context),
+    }
+}
+
+fn group_matches(
+    group: &[Condition],
+    all: bool,
+    context: &Context<'_>,
+) -> Result<bool, crate::Error> {
+    // A failed dependency is not false: a later false (all) or true (any)
+    // can still decide the group without it.
+    let mut unresolved = None;
+    for condition in group {
+        match matches(Some(condition), context) {
+            Ok(value) if value != all => return Ok(value),
+            Ok(_) => {}
+            Err(error @ crate::Error::Graph(crate::error::graph::Error::Dependency(_))) => {
+                unresolved.get_or_insert(error);
             }
-            Ok(true)
-        }
-        Condition::Any(group) => {
-            for condition in &group.any {
-                if matches(Some(condition), context)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            Err(error) => return Err(error),
         }
     }
+    unresolved.map_or(Ok(all), Err)
 }
 
 fn predicate_matches(predicate: &Predicate, context: &Context<'_>) -> Result<bool, crate::Error> {
@@ -114,6 +121,7 @@ mod tests {
             response,
             fields,
             binds,
+            preview: None,
             item: None,
         }
     }

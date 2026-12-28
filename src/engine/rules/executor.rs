@@ -6,7 +6,10 @@ mod bind;
 mod build;
 mod condition;
 mod field;
+mod preview;
 mod value;
+
+pub(super) use preview::inspect;
 
 /// 解释执行当前 Rules node，并把产物送回统一 Spider/Tx 链路。
 pub(crate) async fn execute<P>(
@@ -39,6 +42,7 @@ where
         response,
         fields: &fields,
         binds: &bind,
+        preview: None,
         item: None,
     };
 
@@ -257,6 +261,7 @@ graph:
                 response: &page,
                 fields: &fields,
                 binds: &binds,
+                preview: None,
                 item: None,
             };
             for (edge_index, edge) in config.graph.edges[..2].iter().enumerate() {
@@ -337,6 +342,7 @@ graph:
             response: &page,
             fields: &fields,
             binds: &binds,
+            preview: None,
             item: None,
         };
         let (requests, _) = build::requests(&config, edge, &context).unwrap();
@@ -402,6 +408,7 @@ graph:
             response: &page,
             fields: &fields,
             binds: &binds,
+            preview: None,
             item: None,
         };
         let (requests, _) = build::requests(&config, edge, &context).unwrap();
@@ -470,6 +477,7 @@ graph:
                 response: &page,
                 fields: &fields,
                 binds: &binds,
+                preview: None,
                 item: None,
             };
             let (detail, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
@@ -536,6 +544,7 @@ graph:
             response: &page,
             fields: &fields,
             binds: &IndexMap::new(),
+            preview: None,
             item: None,
         };
         let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
@@ -604,6 +613,7 @@ graph:
             response: &response,
             fields: &fields,
             binds: &IndexMap::new(),
+            preview: None,
             item: None,
         };
         assert!(condition::matches(edge.when.as_ref(), &context).unwrap());
@@ -671,6 +681,7 @@ graph:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -729,6 +740,7 @@ graph:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -801,6 +813,7 @@ graph:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -865,6 +878,7 @@ graph:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -910,6 +924,7 @@ graph:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -987,6 +1002,7 @@ item: {schema: {fields: {title: {type: string, rules: [required]}}}}
             response: &response(""),
             fields: &fields,
             binds: &IndexMap::new(),
+            preview: None,
             item: None,
         };
         let store = Arc::new(crate::item::schema::Store::new());
@@ -1073,6 +1089,7 @@ item:
             response: &response(""),
             fields: &fields,
             binds: &IndexMap::new(),
+            preview: None,
             item: None,
         };
         let (items, invalid) = build::items::<crate::item::Map>(
@@ -1143,6 +1160,7 @@ item:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -1194,6 +1212,7 @@ item:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
 
@@ -1209,7 +1228,6 @@ item:
             serde_json::from_value::<crate::graph::rules::FieldsConfig>(serde_json::json!({
                 "fields": {
                     "title": {
-                        "required": true,
                         "extractors": [
                             {"kind": "css", "expr": "h2::text"},
                             {"kind": "css", "expr": "h1::text"}
@@ -1321,6 +1339,7 @@ item:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
         let vars = serde_json::from_value::<IndexMap<String, ValueRef>>(serde_json::json!({
@@ -1346,6 +1365,7 @@ item:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
         let vars = serde_json::from_value::<IndexMap<String, ValueRef>>(serde_json::json!({
@@ -1382,6 +1402,7 @@ item:
             response: &page,
             fields: &fields,
             binds: &binds,
+            preview: None,
             item: None,
         };
         let render = |code: Value, market: Value| {
@@ -1424,6 +1445,7 @@ item:
             response: &response,
             fields: &fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
         let vars = serde_json::from_value::<IndexMap<String, ValueRef>>(serde_json::json!({

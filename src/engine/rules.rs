@@ -9,6 +9,8 @@ pub type Runtime<S, D, P, O = crate::item::Jsonl> =
 
 #[doc(hidden)]
 pub mod executor;
+pub mod preview;
+pub use preview::Preview;
 
 pub struct Rules<S, D, P, O = crate::item::Jsonl> {
     pub(super) engine: super::Engine<S, D, P, O>,

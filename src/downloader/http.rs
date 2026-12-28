@@ -316,6 +316,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_browser_resource_filters_before_connecting() {
+        let request = net::Request::new("https://example.com")
+            .unwrap()
+            .with_block_resources([net::Resource::Image]);
+        let error = Http::new().fetch(request).await.unwrap_err();
+        assert!(matches!(error, downloader::Error::InvalidConfig(message)
+            if message.contains("block_resources")));
+    }
+
+    #[tokio::test]
     async fn rejects_browser_scroll_configuration() {
         let request = net::Request::new("https://example.com")
             .unwrap()

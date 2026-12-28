@@ -15,6 +15,8 @@ pub use handler::{BoxFuture, Handler, HandlerFn};
 pub use headers::Headers;
 pub use method::Method;
 pub use protocol::Protocol;
-pub use request::{Mode, ProxyConfig, Request, Scroll, Snapshot, State, TIMEOUT_MILLIS, TlsConfig};
+pub use request::{
+    Mode, ProxyConfig, Request, Resource, Scroll, Snapshot, State, TIMEOUT_MILLIS, TlsConfig,
+};
 pub use response::{HttpVersion, Response};
 pub use status::StatusCode;

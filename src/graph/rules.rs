@@ -10,8 +10,6 @@ pub struct Field {
     #[serde(default)]
     pub download: bool,
     #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
     pub default: Option<Value>,
     #[serde(default)]
     pub extractors: Vec<Extractor>,
@@ -34,6 +32,10 @@ pub enum Extractor {
         #[serde(default)]
         args: crate::selector::css::Config,
     },
+    #[serde(rename = "xpath")]
+    XPath {
+        expr: String,
+    },
     Regex {
         expr: String,
         #[serde(default)]
@@ -55,6 +57,10 @@ impl Extractor {
         }
     }
 
+    pub fn xpath(expr: impl Into<String>) -> Self {
+        Self::XPath { expr: expr.into() }
+    }
+
     pub fn regex(expr: impl Into<String>) -> Self {
         Self::Regex {
             expr: expr.into(),
@@ -73,6 +79,7 @@ impl Extractor {
     pub fn expr(&self) -> &str {
         match self {
             Self::Css { expr, .. }
+            | Self::XPath { expr }
             | Self::Regex { expr, .. }
             | Self::Json { expr }
             | Self::Ai { expr } => expr,

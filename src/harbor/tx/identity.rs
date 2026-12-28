@@ -171,6 +171,7 @@ pub(super) fn fingerprint(request: &net::Request) -> Result<[u8; 32], crate::Err
         max_body_bytes: request.max_body_bytes,
         wait_selector: &request.wait_selector,
         scroll: &request.scroll,
+        block_resources: &request.block_resources,
         proxy: &request.proxy,
         tls: &request.tls,
         middlewares: &request.middlewares,
@@ -245,6 +246,8 @@ struct View<'a> {
     max_body_bytes: Option<u64>,
     wait_selector: &'a str,
     scroll: &'a Option<net::Scroll>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_resources: &'a Option<BTreeSet<net::Resource>>,
     proxy: &'a Option<net::ProxyConfig>,
     tls: &'a Option<net::TlsConfig>,
     middlewares: &'a [middleware::Spec],
@@ -308,6 +311,26 @@ mod tests {
         assign(&mut requests, "req-parent", &allocator).unwrap();
 
         assert_ne!(requests[0].id, requests[1].id);
+    }
+
+    #[test]
+    fn child_identity_uses_the_blocked_resource_set_not_its_order() {
+        use net::Resource::{Font, Image};
+
+        let request = net::Request::new("https://example.com/")
+            .unwrap()
+            .with_mode(net::Mode::Browser);
+        let first = request.clone().with_block_resources([Image, Font]);
+        let reordered = request.clone().with_block_resources([Font, Image, Font]);
+        let different = request.with_block_resources([Image]);
+        assert_eq!(
+            fingerprint(&first).unwrap(),
+            fingerprint(&reordered).unwrap()
+        );
+        assert_ne!(
+            fingerprint(&first).unwrap(),
+            fingerprint(&different).unwrap()
+        );
     }
 
     #[test]

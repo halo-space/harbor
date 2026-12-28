@@ -12,6 +12,11 @@ pub enum Next<T> {
 /// Override the hooks you need with `#[async_trait]` on the impl.
 #[async_trait]
 pub trait Middleware: Send + Sync {
+    /// Opt this instance into a single-node Rules preview. The default never runs user code.
+    fn preview(&self, _hook: &str, _spec: &Spec) -> bool {
+        false
+    }
+
     fn order(&self, _hook: &str) -> i32 {
         0
     }

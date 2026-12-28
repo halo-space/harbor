@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::engine::contract::Execute;
 use crate::error::spider::Error as SpiderError;
 use crate::harbor::tx;
+use crate::middleware::rate_limit::Feedback;
 use crate::{downloader, middleware, net, scheduler, stats};
 
 pub(super) mod task;
@@ -11,11 +12,14 @@ async fn download(
     request: &net::Request,
     downloader: &impl downloader::Download,
     registry: &middleware::Registry,
+    feedback: Feedback,
     attempt: usize,
 ) -> Result<middleware::registry::Output<net::Response>, crate::Error> {
     let fetch = async {
         crate::trace::record_http_method(&request.method);
-        let response = downloader.fetch(request.clone()).await?;
+        let result = downloader.fetch(request.clone()).await;
+        feedback.report(&result).await;
+        let response = result?;
         crate::trace::record_http_status(response.status);
         if response.vals.get("topic") != request.vals.get("topic") {
             return Err(downloader::Error::InvalidConfig(
@@ -68,14 +72,14 @@ where
                 .await
                 .map_err(crate::Error::Middleware)
         };
-        let mut request = match crate::trace::operation(
+        let (result, feedback) = Feedback::collect(crate::trace::operation(
             "middleware.before_download",
             Some(download_attempt + 1),
             before_download,
             crate::trace::error_class,
-        )
-        .await?
-        {
+        ))
+        .await;
+        let mut request = match result? {
             middleware::registry::Output::Continue(request) => request,
             middleware::registry::Output::Skip { .. } => {
                 stats.filter(claimed.node_key(), 1);
@@ -96,6 +100,7 @@ where
             &request,
             downloader.as_ref(),
             &registry,
+            feedback,
             download_attempt + 1,
         )
         .await
@@ -229,7 +234,7 @@ fn is_parse_error(error: &crate::Error) -> bool {
     )
 }
 
-fn is_allowed(request: &net::Request) -> bool {
+pub(super) fn is_allowed(request: &net::Request) -> bool {
     let Ok(url) = url::Url::parse(&request.url) else {
         return false;
     };

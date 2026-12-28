@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use serde_json::Value;
 
 use crate::config::Error;
 use crate::middleware;
-use crate::net::{Body, Cookies, Headers, Method, Mode, Request, Scroll};
+use crate::net::{Body, Cookies, Headers, Method, Mode, Request, Resource, Scroll};
 
 use super::{body, template, transport};
 
@@ -26,6 +26,8 @@ pub struct Config {
     pub requeue_limit: Option<i32>,
     #[serde(default)]
     pub wait_selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_resources: Option<BTreeSet<Resource>>,
     #[serde(default)]
     pub dont_filter: Option<bool>,
     #[serde(default)]
@@ -53,6 +55,7 @@ impl fmt::Debug for Config {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("requeue_limit", &self.requeue_limit)
             .field("wait_selector", &self.wait_selector)
+            .field("block_resources", &self.block_resources)
             .field("dont_filter", &self.dont_filter)
             .field("headers_len", &self.headers.len())
             .field("cookies_len", &self.cookies.len())
@@ -96,6 +99,7 @@ impl Config {
             self.body.as_ref().is_some_and(|body| !body.is_null()),
             &self.wait_selector,
             scroll,
+            self.block_resources.as_ref(),
         )
         .map_err(invalid)?;
         if mode == Mode::Browser && !cfg!(feature = "browser") {
@@ -189,12 +193,12 @@ impl Config {
             .chain(self.body.iter())
     }
 
-    pub(crate) fn references(&self, matches: impl Fn(&str) -> bool) -> Result<bool, Error> {
+    pub(crate) fn references(&self, mut matches: impl FnMut(&str) -> bool) -> Result<bool, Error> {
         for value in self.templates() {
             if template::references(value)
                 .map_err(Error::Message)?
                 .into_iter()
-                .any(&matches)
+                .any(&mut matches)
             {
                 return Ok(true);
             }
@@ -214,6 +218,7 @@ impl Config {
             request.requeue_limit = requeue_limit;
         }
         request.wait_selector.clone_from(&self.wait_selector);
+        request.block_resources.clone_from(&self.block_resources);
         request.dont_filter = self.dont_filter.unwrap_or(false);
         if self.download_mode.is_some() {
             request.mode = self.mode().map_err(Error::Message)?;

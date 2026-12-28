@@ -28,7 +28,7 @@ resolver = "3"
 edition = "2024"
 license = "MIT"
 rust-version = "1.97.0"
-version = "0.4.12"
+version = "0.4.13"
 
 [workspace.dependencies]
 async-openai = { version = "0.41.1", default-features = false, features = ["chat-completion", "middleware", "rustls"] }
@@ -71,6 +71,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 secrecy = "0.10"
 cookie_store = { version = "0.22.1", default-features = false, features = ["serde"] }
 psl = "2.1.219"
+parsec-xpath = { version = "0.4.0", default-features = false }
 scrape-core = "=0.2.9"
 selectors = "0.39.0"
 strsim = "0.11"
@@ -101,6 +102,7 @@ indexmap = { workspace = true }
 kameo = { workspace = true }
 lru = { workspace = true }
 mime = { workspace = true }
+parsec-xpath = { workspace = true }
 psl = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }

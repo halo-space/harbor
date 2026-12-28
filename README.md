@@ -15,7 +15,7 @@ contract supports local execution and durable Redis, MySQL 9, or PostgreSQL sche
   deterministic response decoding.
 - Browser downloading uses `thirtyfour` with Chrome/Chromium, rendered DOM responses, Session cookie
   reuse, and optional CSS waits.
-- CSS selection, deterministic CSS healing, RFC 9535 JSONPath, and explicit OpenAI-compatible JSON-object extraction are built in.
+- CSS and XPath share one HTML DOM. Deterministic CSS healing, RFC 9535 JSONPath, and explicit OpenAI-compatible JSON-object extraction are built in.
 - Items use an independent Store contract; JSONL is the default local implementation.
 - Optional `fastrace` instrumentation traces each Request independently without changing business
   `trace_id` or crawler control flow.
@@ -84,9 +84,9 @@ pin the versions used by the examples in this repository:
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.12" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.12", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.12" }
+halo = { package = "halo-harbor", version = "=0.4.13" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.13" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
 

@@ -17,6 +17,58 @@ use halo::harbor::{
 };
 use serde_json::Value;
 
+#[tokio::test]
+#[ignore = "requires the public EastMoney service"]
+async fn eastmoney_css_and_xpath_match_the_same_fund_rows() {
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: fund_profile
+  start: [{node: index, url: "https://fundf10.eastmoney.com/jbgk_002910.html"}]
+graph:
+  nodes:
+    index:
+      fields:
+        css: {extractors: [{kind: css, expr: "table.info tr > td:first-of-type::text"}]}
+        xpath: {extractors: [{kind: xpath, expr: "//table[contains(@class,'info')]//tr/td[1]"}]}
+        manager: {extractors: [{kind: xpath, expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"}]}
+"#,
+    )
+    .unwrap();
+    let request = config
+        .initial_requests("funds", config.next_trace_id(), Default::default())
+        .unwrap()
+        .remove(0);
+    let result = halo::harbor::engine::Engine::new()
+        .with_rules(config)
+        .preview(request)
+        .await
+        .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let response = result.response.unwrap();
+    assert_eq!(response.status.0, 200);
+    // Use the actual row structure as the reference, not a fixed row count.
+    let soup = response.css().unwrap();
+    let expected: Vec<_> = soup
+        .select("table.info tr")
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| {
+            row.children()
+                .find(|c| c.name() == Some("td"))
+                .map(|c| c.text())
+        })
+        .collect();
+    assert!(expected.len() > 1);
+    assert_eq!(result.fields["css"], serde_json::json!(expected));
+    assert_eq!(result.fields["xpath"], result.fields["css"]);
+    assert!(
+        result.fields["manager"]
+            .as_str()
+            .is_some_and(|url| url.contains("/manager/"))
+    );
+}
+
 #[cfg(feature = "browser")]
 struct EastMoneySpider {
     tx: Tx,

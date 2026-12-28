@@ -1,14 +1,17 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use harbor::middleware::{Error, Middleware, Next, Spec};
+use harbor::middleware::{Error, Middleware, Next, Spec, rate_limit};
 use harbor::net::Request;
 
 use super::connection::Connection;
 
 const IDLE_TTL_MS: u64 = 60_000;
 const MAX_LUA_INTEGER: u128 = 9_007_199_254_740_991;
+static ADAPTIVE: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(include_str!("rate_limit/adaptive.lua")));
 
 /// A Redis-backed RateLimit shared by every Worker using the same group.
 pub struct Redis {
@@ -41,13 +44,42 @@ impl Redis {
                 .parse::<u64>()
                 .map(Duration::from_micros)
                 .map_err(|_| message("Redis RateLimit returned an invalid delay")),
-            "CONFLICT" => Err(invalid("group is already active with a different qps")),
-            "RANGE" => Err(invalid("qps exceeds the Redis server time range")),
-            "CORRUPT" => Err(message("Redis RateLimit state is invalid")),
-            _ => Err(message(format!(
-                "Redis RateLimit returned an unknown status: {status}"
-            ))),
+            _ => Err(script_error(&status)),
         }
+    }
+
+    async fn acquire(&self, group: &str, maximum: f64, minimum: f64) -> Result<(), Error> {
+        let mut command = ADAPTIVE.key(key(group));
+        command.arg(maximum).arg(minimum).arg(IDLE_TTL_MS);
+        let mut connection = self.connection.manager().await.map_err(redis_error)?;
+        let (round, sent) = loop {
+            let (status, value, sent): (String, u64, u64) = command
+                .invoke_async(&mut connection)
+                .await
+                .map_err(redis_error)?;
+            match status.as_str() {
+                "WAIT" => tokio::time::sleep(Duration::from_micros(value)).await,
+                "OK" => break (value, sent),
+                _ => return Err(script_error(&status)),
+            }
+        };
+
+        rate_limit::on_response(move |status, pause| async move {
+            let delay = pause.map_or(0, |d| d.as_nanos().div_ceil(1_000));
+            let (result, _, _): (String, u64, u64) = command
+                .arg(round)
+                .arg(sent)
+                .arg(status)
+                .arg(delay.min(MAX_LUA_INTEGER) as u64)
+                .invoke_async(&mut connection)
+                .await
+                .map_err(redis_error)?;
+            match result.as_str() {
+                "OK" => Ok(()),
+                _ => Err(script_error(&result)),
+            }
+        });
+        Ok(())
     }
 }
 
@@ -58,12 +90,16 @@ impl Middleware for Redis {
     }
 
     async fn before_download(&self, request: Request, spec: &Spec) -> Result<Next<Request>, Error> {
-        let config = harbor::middleware::rate_limit::Config::from_spec(spec)?;
-        let delay = self
-            .reserve(&config.group(&request)?, config.interval())
-            .await?;
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+        let config = rate_limit::Config::from_spec(spec)?;
+        let group = config.group(&request)?;
+        if let Some(minimum) = config.min_qps() {
+            interval_micros(config.interval())?;
+            self.acquire(&group, config.qps(), minimum).await?;
+        } else {
+            let delay = self.reserve(&group, config.interval()).await?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
         }
         Ok(Next::Continue(request))
     }
@@ -84,6 +120,17 @@ fn interval_micros(interval: Duration) -> Result<u64, Error> {
 fn key(group: &str) -> String {
     let group = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(group.as_bytes());
     format!("rate_limit:{group}")
+}
+
+fn script_error(status: &str) -> Error {
+    match status {
+        "CONFLICT" => invalid("group is already active with a different qps or adaptive policy"),
+        "RANGE" => invalid("qps exceeds the Redis server time range"),
+        "CORRUPT" => message("Redis RateLimit state is invalid"),
+        _ => message(format!(
+            "Redis RateLimit returned an unknown status: {status}"
+        )),
+    }
 }
 
 fn redis_error(error: redis::RedisError) -> Error {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -43,6 +43,8 @@ struct View<'a> {
     max_body_bytes: Option<u64>,
     wait_selector: &'a str,
     scroll: &'a Option<net::Scroll>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_resources: &'a Option<BTreeSet<net::Resource>>,
     proxy: &'a Option<net::ProxyConfig>,
     tls: &'a Option<net::TlsConfig>,
     middlewares: Specs<'a>,
@@ -81,6 +83,7 @@ impl<'a> View<'a> {
             max_body_bytes,
             wait_selector,
             scroll,
+            block_resources,
             proxy,
             tls,
             middlewares,
@@ -113,6 +116,7 @@ impl<'a> View<'a> {
             max_body_bytes: *max_body_bytes,
             wait_selector,
             scroll,
+            block_resources,
             proxy,
             tls,
             middlewares: Specs(middlewares),
@@ -350,6 +354,9 @@ mod tests {
                 wait_ms: 100,
                 stable_rounds: 1,
             });
+        });
+        assert_changed(&base, "block_resources", |snapshot| {
+            snapshot.block_resources = Some(BTreeSet::from([net::Resource::Image]));
         });
         assert_changed(&base, "proxy", |snapshot| {
             snapshot.proxy = Some(net::ProxyConfig {

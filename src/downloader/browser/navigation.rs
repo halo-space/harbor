@@ -60,12 +60,14 @@ pub(super) async fn fetch(
     cdp.send_raw("Network.setExtraHTTPHeaders", json!({"headers":headers}))
         .await
         .map_err(driver_error)?;
-    cdp.send_raw(
-        "Fetch.enable",
-        json!({"patterns":[{"resourceType":"Document","requestStage":"Request"}]}),
-    )
-    .await
-    .map_err(driver_error)?;
+    let blocked = blocked_types(&request);
+    let patterns: Vec<_> = std::iter::once("Document")
+        .chain(blocked.iter().copied())
+        .map(|kind| json!({"resourceType":kind,"requestStage":"Request"}))
+        .collect();
+    cdp.send_raw("Fetch.enable", json!({"patterns":patterns}))
+        .await
+        .map_err(driver_error)?;
 
     // Keep servicing paused navigations while WebDriver waits for the page and its frames.
     let mut document = Document::default();
@@ -79,6 +81,11 @@ pub(super) async fn fetch(
                     let data = &event.params;
                     let main = data["frameId"] == frame;
                     if event.method == "Fetch.requestPaused" {
+                        // Subresources share the main frame ID but are not navigations.
+                        if data["resourceType"].as_str().is_some_and(|kind| blocked.contains(&kind)) {
+                            block(&cdp, &data["requestId"]).await?;
+                            continue;
+                        }
                         let check = if main {
                             validate_target(&request, &url, overrides.is_some(), &data["request"]["url"])
                         } else {
@@ -125,6 +132,20 @@ pub(super) async fn fetch(
     Ok(response)
 }
 
+fn blocked_types(request: &net::Request) -> Vec<&'static str> {
+    request
+        .block_resources
+        .iter()
+        .flatten()
+        .map(|resource| match resource {
+            net::Resource::Image => "Image",
+            net::Resource::Font => "Font",
+            net::Resource::Media => "Media",
+            net::Resource::Stylesheet => "Stylesheet",
+        })
+        .collect()
+}
+
 fn validate_target(
     request: &net::Request,
     start: &Url,
@@ -144,18 +165,23 @@ fn validate_target(
     Ok(())
 }
 
+async fn block(cdp: &CdpSession, id: &Value) -> Result<(), downloader::Error> {
+    cdp.send_raw(
+        "Fetch.failRequest",
+        json!({"requestId":id,"errorReason":"BlockedByClient"}),
+    )
+    .await
+    .map_err(driver_error)?;
+    Ok(())
+}
+
 async fn resume(
     cdp: &CdpSession,
     id: &Value,
     check: Result<(), downloader::Error>,
 ) -> Result<(), downloader::Error> {
     if check.is_err() {
-        let _ = cdp
-            .send_raw(
-                "Fetch.failRequest",
-                json!({"requestId":id,"errorReason":"BlockedByClient"}),
-            )
-            .await;
+        let _ = block(cdp, id).await;
         return check;
     }
     cdp.send_raw("Fetch.continueRequest", json!({"requestId":id}))

@@ -1,7 +1,10 @@
 mod config;
+mod feedback;
 mod memory;
 
 pub use config::Config;
+pub(crate) use feedback::Feedback;
+pub use feedback::on_response;
 pub use memory::Memory;
 
 use crate::middleware::Spec;

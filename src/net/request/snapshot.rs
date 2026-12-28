@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use crate::{middleware, net, trace};
@@ -30,6 +30,8 @@ pub struct Snapshot {
     pub max_body_bytes: Option<u64>,
     pub wait_selector: String,
     pub scroll: Option<net::Scroll>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_resources: Option<BTreeSet<net::Resource>>,
     pub proxy: Option<net::ProxyConfig>,
     pub tls: Option<net::TlsConfig>,
     pub middlewares: Vec<middleware::Spec>,
@@ -66,6 +68,7 @@ impl fmt::Debug for Snapshot {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("wait_selector", &self.wait_selector)
             .field("scroll", &self.scroll)
+            .field("block_resources", &self.block_resources)
             .field("proxy", &self.proxy)
             .field("tls", &self.tls)
             .field("middlewares_len", &self.middlewares.len())
@@ -106,6 +109,7 @@ impl TryFrom<net::Request> for Snapshot {
             max_body_bytes: request.max_body_bytes,
             wait_selector: request.wait_selector,
             scroll: request.scroll,
+            block_resources: request.block_resources,
             proxy: request.proxy,
             tls: request.tls,
             middlewares: request.middlewares,
@@ -184,6 +188,7 @@ impl Snapshot {
                 !matches!(self.body, net::Body::Empty),
                 &self.wait_selector,
                 self.scroll.as_ref(),
+                self.block_resources.as_ref(),
             )
             .map_err(|error| format!("Request Snapshot: {error}"))?;
         if self.state != net::State::Pending {
@@ -275,6 +280,7 @@ impl Snapshot {
         request.max_body_bytes = self.max_body_bytes;
         request.wait_selector = self.wait_selector;
         request.scroll = self.scroll;
+        request.block_resources = self.block_resources;
         request.proxy = self.proxy;
         request.tls = self.tls;
         request.middlewares = self.middlewares;
@@ -332,6 +338,11 @@ graph:
         request.timeout = Some(3_000);
         request.max_body_bytes = Some(1_048_576);
         request.mode = net::Mode::Browser;
+        request = request.with_block_resources([
+            net::Resource::Font,
+            net::Resource::Image,
+            net::Resource::Image,
+        ]);
         request.scroll = Some(net::Scroll {
             max_rounds: 3,
             wait_ms: 100,
@@ -353,6 +364,10 @@ graph:
         assert_eq!(encoded["protocol"], "http");
         assert_eq!(encoded["method"], "GET");
         assert_eq!(encoded["mode"], "browser");
+        assert_eq!(
+            encoded["block_resources"],
+            serde_json::json!(["image", "font"])
+        );
         assert_eq!(encoded["state"], 0);
         assert_eq!(
             encoded["headers"]["x-test"],
@@ -372,6 +387,10 @@ graph:
         assert_eq!(restored.priority, 7);
         assert_eq!(restored.timeout, Some(3_000));
         assert_eq!(restored.max_body_bytes, Some(1_048_576));
+        assert_eq!(
+            restored.block_resources,
+            Some(BTreeSet::from([net::Resource::Image, net::Resource::Font]))
+        );
         assert_eq!(
             restored.scroll,
             Some(net::Scroll {
@@ -463,6 +482,7 @@ graph:
         let mut snapshot = Snapshot::try_from(browser.clone()).unwrap();
         for invalid in [
             http.clone().with_wait_selector("#app"),
+            http.clone().with_block_resources([net::Resource::Media]),
             browser.clone().with_method(net::Method::Post),
             browser.clone().with_body(net::Body::Text("payload".into())),
             browser.clone().with_wait_selector("["),
@@ -478,6 +498,14 @@ graph:
                 .contains("only supports GET")
         );
         let mut snapshot = Snapshot::try_from(http).unwrap();
+        let mut invalid = snapshot.clone();
+        invalid.block_resources = Some(BTreeSet::from([net::Resource::Font]));
+        assert!(
+            invalid
+                .restore(Some(code_trace()))
+                .unwrap_err()
+                .contains("block_resources")
+        );
         snapshot.wait_selector = "#app".into();
         assert!(
             snapshot

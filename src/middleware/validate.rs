@@ -23,6 +23,11 @@ impl Validate {
 
 #[async_trait]
 impl Middleware for Validate {
+    fn preview(&self, hook: &str, _spec: &Spec) -> bool {
+        // The preview reports individual schema violations instead of dropping the Item.
+        hook != "before_item"
+    }
+
     fn order(&self, hook: &str) -> i32 {
         if hook == "before_item" { 200 } else { 100 }
     }

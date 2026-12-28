@@ -175,6 +175,130 @@ fn invalid_redis_url_fails_during_construction() {
     );
 }
 
+struct Page {
+    tx: harbor::Tx,
+    url: String,
+    limit: Spec,
+}
+
+impl harbor::Spider for Page {
+    type Item = harbor::item::Map;
+
+    fn name(&self) -> &str {
+        "adaptive"
+    }
+
+    fn tx(&self) -> &harbor::Tx {
+        &self.tx
+    }
+
+    async fn start(&self) -> Result<(), harbor::Error> {
+        let request = Request::new(&self.url)
+            .unwrap()
+            .with_middleware(self.limit.clone())
+            .with_retry(4, [0]);
+        self.tx.request(vec![request]).await
+    }
+}
+
+async fn worker(server: &server::Handle, url: String, limit: Spec) {
+    let mut engine = harbor::engine::Engine::new()
+        .with_spider(move |tx| Page { tx, url, limit })
+        .with_middleware("rate_limit", Redis::new(server.url()).unwrap())
+        .build();
+    engine.idle().await.unwrap();
+    assert_eq!(engine.scheduler().done_len(), 1);
+}
+
+async fn receive(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut buffer = [0; 4096];
+    let mut len = 0;
+    while !buffer[..len].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        let n = stream.read(&mut buffer[len..]).await.unwrap();
+        assert_ne!(n, 0);
+        len += n;
+    }
+    stream
+}
+
+#[tokio::test]
+async fn adaptive_workers_share_rounds_pauses_and_recovery() {
+    use tokio::io::AsyncWriteExt;
+    let Some(server) = server::Handle::connect().await else {
+        return;
+    };
+    let group = server::namespace("adaptive");
+    let limit = Spec::new("rate_limit")
+        .hook("before_download")
+        .args(serde_json::json!({"group":group,"qps":100,"adaptive":true,"min_qps":30}));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/page", listener.local_addr().unwrap());
+    let scenario = async {
+        // Hold both connections until both Workers have been admitted in the same round.
+        let serve = async {
+            let mut paused = None;
+            for (round, rate, status) in [
+                ("0", "100", "429 Too Many Requests"),
+                ("1", "50", "429 Too Many Requests"),
+                ("2", "30", "429 Too Many Requests"),
+                ("3", "30", "503 Busy\r\nRetry-After: 1"),
+                ("3", "30", "200 OK"),
+            ] {
+                let mut first = receive(&listener).await;
+                if let Some(start) = paused {
+                    assert!(Instant::now().duration_since(start) >= Duration::from_secs(1));
+                }
+                let mut second = receive(&listener).await;
+                let current = state(&server, &group).await;
+                assert_eq!(current["round"], round);
+                assert_eq!(current["qps"], rate);
+                if status.starts_with("503") {
+                    paused = Some(Instant::now());
+                }
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                first.write_all(response.as_bytes()).await.unwrap();
+                second.write_all(response.as_bytes()).await.unwrap();
+            }
+            paused.unwrap()
+        };
+        let (_, _, pause) = tokio::join!(
+            worker(&server, url.clone(), limit.clone()),
+            worker(&server, url.clone(), limit.clone()),
+            serve
+        );
+        let reduced = state(&server, &group).await;
+        assert_eq!(reduced["successes"], "2");
+        assert!(
+            Redis::new(server.url())
+                .unwrap()
+                .before_download(Request::new(&url).unwrap(), &spec(&group, 100.0))
+                .await
+                .is_err()
+        );
+
+        // A pause is not part of the ten-second success window. No timer-only increase.
+        tokio::time::sleep_until((pause + Duration::from_millis(11_200)).into()).await;
+        assert_eq!(state(&server, &group).await["qps"], "30");
+        tokio::join!(worker(&server, url, limit), async {
+            let mut stream = receive(&listener).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let recovered = state(&server, &group).await;
+        assert_eq!(recovered["qps"], "40");
+        assert_eq!(recovered["successes"], "0");
+    };
+    tokio::time::timeout(Duration::from_secs(30), scenario)
+        .await
+        .unwrap();
+    remove(&server, &group).await;
+}
+
 fn spec(group: &str, qps: f64) -> Spec {
     Spec::new("rate_limit")
         .hook("before_download")

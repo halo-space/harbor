@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{net, selector};
 
 pub mod healing;
+mod position;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Config {
@@ -49,21 +50,60 @@ pub fn select<'a>(
     expr: &str,
     config: &Config,
 ) -> Result<Vec<scrape_core::Tag<'a>>, selector::Error> {
+    select_with_score(soup, expr, config).map(|(nodes, _)| nodes)
+}
+
+/// Only a Healing attempt has a score, including candidates below the threshold.
+pub(crate) fn select_with_score<'a>(
+    soup: &'a scrape_core::Soup,
+    expr: &str,
+    config: &Config,
+) -> Result<(Vec<scrape_core::Tag<'a>>, Option<f64>), selector::Error> {
     let compiled = scrape_core::CompiledSelector::compile(expr)
         .map_err(|error| selector::Error::Css(error.to_string()))?;
-    let exact = soup.select_compiled(&compiled);
+    let exact = position::select(soup, &compiled);
     if !exact.is_empty() {
-        return Ok(exact);
+        return Ok((exact, None));
     }
     let Some(config) = config.healing() else {
-        return Ok(exact);
+        return Ok((exact, None));
     };
-    healing::recover(soup, &compiled, config)
+    let (nodes, score) = healing::recover(soup, &compiled, config)?;
+    Ok((nodes, Some(score)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn position_checks_do_not_reuse_other_elements_indices() {
+        let soup = scrape_core::Soup::parse(
+            "<table><tr><th>A</th><td>1</td><th>B</th><td>2</td></tr>
+                    <tr><th>C</th><td>3</td><th>D</th><td>4</td></tr></table>",
+        );
+        let values = |expr| {
+            select(&soup, expr, &Config::default())
+                .unwrap()
+                .iter()
+                .map(|tag| tag.text())
+                .collect::<Vec<_>>()
+        };
+        for expr in [
+            "td:first-of-type",
+            "td:nth-child(2)",
+            "td:not(:nth-of-type(2))",
+        ] {
+            assert_eq!(values(expr), ["1", "3"], "{expr}");
+        }
+        assert_eq!(values("td:last-of-type"), ["2", "4"]);
+        assert_eq!(values("tr:nth-child(even) > td:nth-child(2)"), ["3"]);
+        assert_eq!(
+            values("td:first-of-type, td:last-child"),
+            ["1", "2", "3", "4"]
+        );
+        assert_eq!(values("html:first-child").len(), 1);
+    }
 
     #[test]
     fn exact_selection_without_healing_returns_empty_on_miss() {

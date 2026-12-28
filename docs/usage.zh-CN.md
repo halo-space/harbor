@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.12" }
+halo = { package = "halo-harbor", version = "=0.4.13" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.12", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.12" }
+worker = { package = "halo-harbor-worker", version = "=0.5.13" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -504,8 +504,16 @@ self.tx.request(vec![next]).await?;
 ```
 
 ```rust
-// CSS 解析返回页面节点。
+// 解析一次 HTML。位置选择器使用 Harbor 的 CSS 入口。
 let soup = response.css()?;
+let cells = halo::harbor::selector::css::select(
+    &soup, "table.info tr > td:first-of-type", &Default::default(),
+)?;
+
+// 借用同一份 DOM，多条 XPath 复用该页的索引。
+let xpath = halo::harbor::selector::xpath::Document::new(&soup)?;
+let names = xpath.select("//table[contains(@class,'info')]//tr/td[1]")?;
+let links = xpath.select("//a/@href")?;
 
 // JSON 解析保留数字、布尔值、对象和数组的原始类型。
 let document: serde_json::Value = response.json()?;
@@ -595,6 +603,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+**单节点调试**
+
+用 `preview(request)` 抓取并解析当前节点，不会自动跟进下一跳。只需解析已有的
+`Response` 时，用 `rules.preview_response(response).await?`，不会打开 Downloader。
+手动指定节点可传入 `Request::new(url)?.with_node("detail")`；要复用 DSL 起始参数，
+用 `initial_requests`。下例假设列表节点会生成指向 `detail` 的请求。
+
+```rust
+use halo::harbor::{config::Config, engine::Engine};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 读取 DSL，沿用第一个有效起始请求的抓取模式、请求头和其他参数。
+    let config = Config::load("rules.yaml").await?;
+    let start = config.initial_requests("demo", config.next_trace_id(), Default::default())?
+        .into_iter().next().ok_or("no start URL")?;
+    let mut rules = Engine::new().with_rules(config);
+    let list = rules.preview(start).await?;
+    println!("requests={} errors={}", list.requests.len(), list.errors.len());
+
+    // 按字段和实际尝试顺序查看匹配结果，不打印可能含有敏感信息的表达式。
+    for (field, attempts) in &list.matches {
+        for m in attempts {
+            println!("{field}[{}] {} {} count={}", m.index, m.extractor, m.kind, m.count);
+            if let (Some(score), Some(min)) = (m.score, m.min) {
+                println!("  score={score:.3} min={min:.3}");
+            }
+        }
+    }
+
+    // 只选一条详情请求继续，保留列表节点传下来的 vals。
+    if let Some(request) = list.requests.into_iter().find(|r| r.node_key() == "detail") {
+        let detail = rules.preview(request).await?;
+        println!("items={} errors={}", detail.items.len(), detail.errors.len());
+        for error in &detail.errors {
+            println!("{} {:?} {:?}", error.stage, error.field, error.depends);
+        }
+    }
+    Ok(())
+}
+```
+
+- `fields`、`binds` 保存成功的结果。选择器没匹配到值时仍按字段的默认值处理。
+  提取或计算出错时，查看 `errors` 中的 `stage`、`field`、`index`、`depends` 和 `message`。
+  依赖失败的 Item 字段会省略，其他字段保留；真正的空值仍按 `item.schema` 校验。
+- `matches` 只记录实际执行的 CSS、XPath、JSON、Regex 和 AI 提取器。`index` 从 0 开始，`expr` 是
+  原表达式。`exact` 表示直接提取成功，`healing` 表示相似匹配成功，成功后不再尝试后面的规则。
+  `miss` 表示没有提取到可用值，默认值不算命中。`error` 表示执行出错，按 `field` 和 `index` 查 `errors`。
+- `count` 是提取到的有效值数量，不计缺列占位。例如 `$.rows` 取到一个非空数组算 1 次，
+  `$.rows[*].code` 在三行中取到两个值算 2 次。只有实际执行了 CSS Healing 才有最高相似度
+  `score` 和阈值 `min`；低于阈值仍能看到分数，并继续尝试下一个提取器。
+- `edges` 按原图顺序列出本节点的分支。`matched` 为 `Some(true)`、`Some(false)` 或
+  `None`（条件无法判断）。`requests` 和 `items` 是候选结果，校验不通过的行也能查看。
+  配置或输入无效时返回 `Err`；执行异常请检查 `errors`，未取得响应时 `response` 为 `None`。
+- 不启动 Worker，不入队、不写去重指纹、不执行框架重试、附件下载、Spider 的 Item 函数或 Store。
+  自定义中间件默认不参与；仅对需要的钩子和实例在 `Middleware::preview` 中返回 `true`，
+  `order` 和 `skip` 仍生效。真实抓取、AI 提取和允许执行的自定义代码仍可能访问外部服务。
+  请勿输出含凭据的完整 Request 或 Response。
 
 ## 4. Spider 配置
 
@@ -695,13 +762,13 @@ graph:
 
 ## 6. Fields 字段提取
 
-### 6.1 CSS
+### 6.1 CSS 与 XPath
 
 ```yaml
 fields:
   title:
-    # 所有 extractor 都为空时，该字段报错。
-    required: true
+    # 所有提取规则都未匹配时使用空字符串。
+    default: ""
     extractors:
       - kind: css
         expr: "h1.title::text"
@@ -740,6 +807,30 @@ fields:
             # 取值范围为 0.0 到 1.0。
             min: 0.8
 ```
+
+**XPath**
+
+同一节点内的 CSS 和 XPath 共用一份 HTML。以下示例在东财基金基本概况页取每行的第一个
+`td` 和基金经理链接。`td[1]` 按父元素分别取第一列，`(//td)[1]` 只取整页第一个单元格。
+
+```yaml
+fields:
+  values:
+    # 单行也保留为数组。
+    default: []
+    extractors:
+      - kind: xpath
+        expr: "//table[contains(@class,'info')]//tr/td[1]"
+  manager_url:
+    extractors:
+      - kind: xpath
+        expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"
+```
+
+选中元素时返回包含后代的文本，`/text()` 只选直接文本节点，`/@href` 只选实际存在的属性。
+按行对齐时应选每行都存在的元素：空单元格保留空字符串，缺失的属性或文本节点不会自动补位。
+没有可用结果时继续尝试下一个提取器。`count(...)` 返回数字，`boolean(...)` 返回布尔值，
+`0` 和 `false` 都是有效结果。Healing 只适用于 CSS。
 
 ### 6.2 Regex
 
@@ -783,7 +874,7 @@ fields:
 提取出的 `titles` 为 `["基金A", "", "基金C"]`，`$.data.total` 仍是整页共用的标量。
 JSON 列和 CSS 文本或属性列配置 `default: []` 后，没有匹配到行才返回 `[]`。
 匹配到三行但都缺少标题时，保留 `["", "", ""]`；只匹配到一行且缺少标题时，保留 `[""]`。
-整列为空时先尝试后续提取规则，仍为空且 `required: true` 则报错。
+整列为空时先尝试后续提取规则。没有匹配本身不会触发解析重试。
 不同来源的两列实际行数不一致时，生成详情请求仍会报错，不自动补齐。
 
 以[东财行情接口](https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6)为例，`secids` 指定六只证券，
@@ -801,7 +892,7 @@ cargo test --test json_selector -- --ignored --nocapture
 ```yaml
 fields:
   title:
-    required: true
+    default: ""
     extractors:
       # 第一个 extractor 有非空结果时停止。
       - kind: css
@@ -812,12 +903,11 @@ fields:
         expr: "meta[property='og:title']::attr(content)"
 ```
 
-可选字段没有结果时使用 `default`；省略时结果为 `null`：
+所有提取规则都未匹配时使用 `default`；省略时结果为 `null`。提取器执行异常（例如响应正文不是合法 JSON）仍会报错，不使用默认值掩盖错误：
 
 ```yaml
 fields:
   summary:
-    required: false
     default: ""
     extractors:
       - kind: css
@@ -922,7 +1012,7 @@ graph:
 列表展开时，`vals.idx` 从 1 开始，表示原始行号。用 `$.rows[*].url` 提取详情地址，
 或用 `$.rows[*].code` 在 `binds` 中拼接地址，末页只剩一行时仍有 `idx=1`，不需要 `default: []`。
 没有匹配行时不生成请求。普通单地址（如 `$.next_url`）不会自动添加 `idx`。
-CSS 或正则提取的动态链接如果需要行号，可以在请求模板中使用 `{idx}` 或 `{vals.idx}`，
+CSS、XPath 或正则提取的动态链接如果需要行号，可以在请求模板中使用 `{idx}` 或 `{vals.idx}`，
 例如 `headers: {X-Row: "{idx}"}`，只命中一条时也会写入行号 1。
 
 请求头、Cookie 和请求体中的业务变量必须写明来源。起始请求用 `{vals.code}`；
@@ -1065,7 +1155,6 @@ graph:
 ```yaml
 fields:
   next_url:
-    required: false
     extractors:
       - kind: json
         expr: "$.next"
@@ -1091,7 +1180,6 @@ graph:
     list:
       fields:
         next_href:
-          required: false
           extractors:
             - kind: css
               expr: "a.next::attr(href)"
@@ -1143,7 +1231,7 @@ item:
 内置 `before_item.validate` 默认执行 Schema 校验，不接受校验参数。要跳过该步骤，
 在节点的 `middlewares` 中配置 `{name: validate, hook: before_item, skip: true}`。
 Rust 代码直接产生的 Item 如果没有 Schema，内置校验直接放行；业务校验可用自定义
-`before_item` 中间件实现。提取字段的 `required: true` 只控制提取阶段。
+`before_item` 中间件实现。仅在字段有值时才执行某条边，使用该边的 `when` 和 `present`。
 
 同一 Engine 内，不同任务和 Trace 使用相同的 `item.schema` 时会自动复用校验器，无需配置。
 缓存最多保留最近使用的 256 份规则。已生成的 Item 仍按原规则校验；规则被淘汰后，
@@ -1342,13 +1430,15 @@ graph:
     count: 3
     backoff: [1000, 3000, 5000]
 
-# 限速。
+# 自适应限速。省略 adaptive 和 min_qps 时按固定 qps 放行。
 - hook: before_download
   name: rate_limit
   key: api
   args:
     group: example_api
-    qps: 2
+    qps: 10
+    adaptive: true
+    min_qps: 2
 
 # 请求去重。
 - hook: before_scheduler
@@ -1359,7 +1449,29 @@ graph:
     ttl: 604800000
 ```
 
-上例使用内存去重，指纹保留 7 天。RedisBloom 不支持单条指纹过期，使用时将 `ttl` 改为
+`rate_limit` 不写 `group` 时按请求 URL 的主机名分组。默认使用当前 Worker 的 Memory。
+要跨 Worker 共享限速，在各 Worker 上注册同一个 Redis 实例地址：
+
+```rust
+use halo_harbor_contrib::middleware::rate_limit::Redis;
+
+// 同一 Redis 中同名分组共享速率和暂停时间，不按任务或 Worker 隔离。
+let engine = engine.with_middleware("rate_limit", Redis::new("redis://127.0.0.1:6379")?);
+```
+
+同一活跃分组使用相同配置。只有 `adaptive: true` 才允许设置 `min_qps`，其取值须大于 0
+且不超过 `qps`，省略时为 `qps` 的 10%。上例的速率变化如下：
+
+- 每轮首次收到 429，速率减半：`10 → 5 → 2.5 → 2`。同一轮其他 429 不重复降速。
+  到达下限后再次限流仍开启新一轮，重置恢复计时和成功次数。
+- 429 或 503 携带有效的 `Retry-After` 时，整组暂停到最晚截止时间；503 不降速。
+  其他状态和网络超时不触发降速。已发出的请求正常结束，等待中的请求放行前重新检查。
+- 从上次调速或暂停结束起，至少经过 10 秒且新放行的请求至少有 3 次 HTTP 2xx/3xx
+  响应时，增加配置 `qps` 的 10%（上例每次增加 1），不超过上限。每次恢复后重新计时计数。
+  旧轮次的成功响应不计入恢复。活跃组不会靠空等提速；分组空闲回收后按新组初始化。
+- `retry` 只决定当前请求是否重试。每次重试重新通过限速，等待放行不消耗重试次数。
+
+上面 `dedup` 示例使用内存去重，指纹保留 7 天。RedisBloom 不支持单条指纹过期，使用时将 `ttl` 改为
 `-1`（永久）。代码模式下 `.with_dedup(["$request.url"], None)` 使用不带实例 `key` 的永久规则。
 两种实现都可用 `ttl: 0` 或 `dont_filter: true` 跳过请求去重。
 
@@ -1399,7 +1511,7 @@ RedisBloom 仍有误判概率。
 
 HTTP 是默认抓取模式。未指定 `User-Agent` 时，每次抓取自动生成一个带版本和随机后缀的
 Harbor UA，不写入快照。同源重定向沿用本次 UA；跨源时不转发自定义 UA，改用自动生成的值。
-要固定 UA，在 `headers` 中设置 `User-Agent`。HTTP 不能配置 `wait_selector` 或 `scroll`。
+要固定 UA，在 `headers` 中设置 `User-Agent`。HTTP 不能配置 `wait_selector`、`scroll` 或 `block_resources`。
 
 ```yaml
 spider:
@@ -1438,12 +1550,28 @@ spider:
         max_rounds: 10
         wait_ms: 500
         stable_rounds: 2
+      block_resources: [image, font, media]
 ```
 
 `max_rounds` 是最多滚动次数，`wait_ms` 是每次滚动后的等待时间，`stable_rounds` 是页面高度
 连续不增长后停止所需的次数。未配置 `scroll` 时只导航一次。`scroll` 只能与
 `download_mode: browser` 一起使用；HTTP 配置了 `scroll` 会直接校验失败。Browser 第一版仍不支持
 在 Rules 中配置点击、表单操作或多 Tab 流程。
+
+在 `spider.start` 或 `graph.edges[].request` 中设置 `block_resources`，只影响这一条 Browser
+请求的页面加载和滚动，不影响登录步骤、后续请求或 Item 附件下载。不配置时不屏蔽任何资源。
+可选 `image`（图片）、`font`（字体）、`media`（音视频）和 `stylesheet`（样式表）。
+按浏览器识别的类型判断，不按文件后缀判断。主文档、脚本、XHR 和 Fetch 不受此配置影响。
+主动屏蔽资源不触发重试；依赖页面高度或懒加载时，先确认屏蔽后滚动和等待条件仍能满足。
+
+```rust
+use halo::harbor::net::{Mode, Request, Resource};
+
+// 只屏蔽本页的图片和字体。
+let request = Request::new("https://example.com/list")?
+    .with_mode(Mode::Browser)
+    .with_block_resources([Resource::Image, Resource::Font]);
+```
 
 登录 Cookie 默认保存在内存。多个 Worker 需要共享登录状态时，可为 Browser 注入 Redis：
 

@@ -903,7 +903,6 @@ graph:
     search:
       fields:
         title:
-          required: true
           extractors:
             - kind: json
               expr: "$.data.items[0].title"
@@ -1146,7 +1145,6 @@ graph:
     list:
       fields:
           links:
-            required: true
             extractors:
               - {kind: css, expr: "a.detail::attr(href)"}
           titles:
@@ -1169,7 +1167,6 @@ graph:
     detail:
       fields:
           title:
-            required: true
             extractors:
               - {kind: css, expr: "h1::text"}
       binds:
@@ -1541,7 +1538,6 @@ graph:
     detail:
       fields:
           title:
-            required: true
             extractors:
               - {kind: css, expr: "h1::text"}
       binds:
@@ -1712,7 +1708,6 @@ graph:
     detail:
       fields:
           title:
-            required: true
             extractors:
               - {kind: css, expr: "h1::text"}
       binds:
@@ -2231,35 +2226,52 @@ async fn rules_node_can_skip_item_download_middleware() {
 }
 
 #[tokio::test]
-async fn rules_required_field_failure_fails_only_that_request() {
+async fn rules_missing_title_uses_default_and_only_item_schema_filters_it() {
     let config = halo::harbor::config::Config::from_yaml(
         r#"
 spider:
-  name: rules-fail
-  start: [{node: index, url: https://example.com/list, method: GET}]
+  name: missing-title
+  start:
+    - {node: index, url: https://example.com/list}
+    - {node: index, url: https://example.com/detail/1}
 graph:
   nodes:
     index:
       fields:
-          missing:
-            required: true
-            extractors:
-              - {kind: css, expr: "h2::text"}
-      binds: {}
-  edges: []
+        title:
+          default: ""
+          extractors: [{kind: css, expr: "h1::text"}]
+        category:
+          default: "books"
+          extractors: [{kind: css, expr: "h2::text"}]
+  edges:
+    - {from: index, kind: item}
+item:
+  schema:
+    fields:
+      title: {type: string, rules: [required]}
+      category: {type: string, rules: [required]}
 "#,
     )
     .unwrap();
+    let stored = Arc::new(Mutex::new(Vec::new()));
     let mut engine = engine::Engine::new()
         .with_rules(config)
         .with_spider(RulesSpider::new())
         .with_downloader(RulesDownload)
+        .with_store(RecordingStore::new(stored.clone()))
         .build();
 
     engine.idle().await.unwrap();
 
-    assert_eq!(engine.scheduler().done_len(), 0);
-    assert_eq!(engine.scheduler().failed_len(), 1);
+    let scheduler = engine.scheduler();
+    assert_eq!(scheduler.done_len(), 2, "{:?}", scheduler.errors());
+    assert_eq!(scheduler.failed_len(), 0);
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert_eq!(stats["items"].total, 2);
+    assert_eq!(stats["items"].validate, 1);
+    assert_eq!(stats["items"].done, 1);
+    assert_eq!(stored.lock().unwrap().len(), 1);
 }
 
 struct PagingDownload;
@@ -2328,45 +2340,22 @@ graph:
     assert_eq!(engine.scheduler().failed_len(), 0);
 }
 
-struct IsolatedRulesDownload;
-
-impl downloader::Download for IsolatedRulesDownload {
-    async fn open(&self) -> Result<(), downloader::Error> {
-        Ok(())
-    }
-
-    async fn close(&self) -> Result<(), downloader::Error> {
-        Ok(())
-    }
-
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let body = if request.url.ends_with("/good") {
-            "<h1>Good</h1>"
-        } else {
-            ""
-        };
-        Ok(response(request, body))
-    }
-}
-
 #[tokio::test]
-async fn rules_error_fails_only_the_invalid_request() {
+async fn rules_invalid_json_fails_only_that_request_even_with_a_default() {
     let config = halo::harbor::config::Config::from_yaml(
         r#"
 spider:
   name: rules-isolation
   start:
-    - {node: index, url: https://example.com/good, method: GET}
-    - {node: index, url: https://example.com/bad, method: GET}
+    - {node: index, url: https://example.com/funds}
+    - {node: index, url: https://example.com/list}
 graph:
   nodes:
     index:
       fields:
-          title:
-            required: true
-            extractors:
-              - {kind: css, expr: "h1::text"}
-      binds: {}
+        title:
+          default: ""
+          extractors: [{kind: json, expr: "$[0].title"}]
   edges: []
 "#,
     )
@@ -2374,7 +2363,7 @@ graph:
     let mut engine = engine::Engine::new()
         .with_rules(config)
         .with_spider(RulesSpider::new())
-        .with_downloader(IsolatedRulesDownload)
+        .with_downloader(RulesDownload)
         .build()
         .with_concurrency(2);
 

@@ -10,6 +10,7 @@ pub struct Registry {
     pub(crate) schemas: Arc<crate::item::schema::Store>,
     attachment: Box<dyn crate::item::attachment::AttachmentDownloader>,
     defaults: Vec<Spec>,
+    preview: bool,
 }
 
 struct Attachment;
@@ -36,6 +37,16 @@ struct Bind {
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn for_preview(&self) -> Self {
+        Self {
+            middlewares: RwLock::new(self.read().clone()),
+            schemas: self.schemas.clone(),
+            attachment: Box::new(crate::item::attachment::Local),
+            defaults: self.defaults.clone(),
+            preview: true,
+        }
     }
 
     pub fn register<M>(&self, name: impl Into<String>, middleware: M)
@@ -360,21 +371,25 @@ impl Registry {
         } else {
             &[]
         };
-        let mut resolved = effective(defaults.iter().chain(specs), hook)?
-            .map(|(sequence, spec)| {
-                let middleware = middlewares
-                    .get(&spec.name)
-                    .cloned()
-                    .ok_or_else(|| Error::NotRegistered(spec.name.clone()))?;
-                let order = spec.order.unwrap_or_else(|| middleware.order(hook));
-                Ok(Bind {
-                    spec: spec.clone(),
-                    middleware,
-                    order,
-                    sequence,
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
+        let mut resolved = Vec::new();
+        for (sequence, spec) in effective(defaults.iter().chain(specs), hook)? {
+            let middleware = middlewares
+                .get(&spec.name)
+                .ok_or_else(|| Error::NotRegistered(spec.name.clone()))?;
+            if self.preview
+                && (matches!(spec.name.as_str(), "download" | "retry" | "dedup")
+                    || !middleware.preview(hook, spec))
+            {
+                continue;
+            }
+            let order = spec.order.unwrap_or_else(|| middleware.order(hook));
+            resolved.push(Bind {
+                spec: spec.clone(),
+                middleware: middleware.clone(),
+                order,
+                sequence,
+            });
+        }
         resolved.sort_by_key(|bind| (bind.order, bind.sequence));
 
         Ok(resolved)
@@ -463,6 +478,7 @@ impl Registry {
             schemas: schemas.clone(),
             attachment: Box::new(crate::item::attachment::Local),
             defaults,
+            preview: false,
         };
         registry.register(
             "validate",

@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.12" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.12", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.12" }
+halo = { package = "halo-harbor", version = "=0.4.13" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.13" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -809,6 +809,41 @@ args:
     min: 0.8
 ```
 
+CSS and XPath use the same parsed HTML in a Rules node. On an EastMoney fund profile, use
+`td[1]` for the first cell of each row, not `(//td)[1]` for the first cell on the entire page:
+
+```yaml
+fields:
+  values:
+    # Keep a list even for a single row.
+    default: []
+    extractors:
+      - kind: xpath
+        expr: "//table[contains(@class,'info')]//tr/td[1]"
+  manager_url:
+    extractors:
+      - kind: xpath
+        expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"
+```
+
+Elements yield their descendant text. `/text()` selects only direct text nodes and `/@href`
+selects existing attributes. For row alignment select an element present in each row: an empty
+cell retains its position, but absent text nodes or attributes do not produce placeholders.
+An empty result tries the next extractor. `count(...)` and `boolean(...)` return numbers and
+booleans; zero and false are valid results. Healing applies only to CSS.
+
+```rust
+// Use Harbor's CSS entry point for positional selectors.
+let soup = response.css()?;
+let cells = halo::harbor::selector::css::select(
+    &soup, "table.info tr > td:first-of-type", &Default::default(),
+)?;
+// Reuse one DOM and one XPath index for multiple expressions.
+let xpath = halo::harbor::selector::xpath::Document::new(&soup)?;
+let names = xpath.select("//table[contains(@class,'info')]//tr/td[1]")?;
+let links = xpath.select("//a/@href")?;
+```
+
 The Rules executor deserializes a JSON response once and reuses that document across JSON fields.
 Code mode obtains the full `serde_json::Value` through `Response::json<T>()`, then queries it with
 RFC 9535 JSONPath. Selected values are returned by reference without stringifying numbers, booleans,
@@ -834,7 +869,7 @@ graph:
     index:
       fields:
         quotes:
-          required: true
+          default: []
           extractors:
             - kind: json
               expr: $.data.diff[*]
@@ -877,8 +912,9 @@ Use the same row selector for related columns. For example, `$.data.items[*].cod
 titles are `["Fund A", "", "Fund C"]`. A page-level value such as `$.data.total` remains a
 shared scalar. With `default: []`, JSON columns and CSS text or attribute columns return `[]`
 when no rows match. Three rows with missing titles yield `["", "", ""]`; a single row yields `[""]`.
-An entirely empty column tries the remaining extractors first. If none succeeds, `required: true`
-still fails. Request edges reject columns with different row counts instead of padding them.
+An entirely empty column tries the remaining extractors first. If no extractor matches, the
+field uses `default` or `null`. A miss does not trigger a parse retry. Request edges reject
+columns with different row counts instead of padding them.
 
 For example, `$.data.diff[*].f12` selects security codes from the EastMoney quote response. A valid miss
 continues to the next extractor. One row keeps its field value and multiple rows become an
@@ -925,6 +961,70 @@ after HTTP content decoding and before `async-openai` buffers it. Each provider 
 60-second timeout; retries remain controlled by the existing `error_parse` policy.
 
 ## Rules Mode
+
+**Preview one node**
+
+Use `preview(request)` to fetch and parse one node without following its links. For an existing
+`Response`, use `rules.preview_response(response).await?` without opening the Downloader.
+Pass `Request::new(url)?.with_node("detail")` for a specific URL or use `initial_requests` to
+apply the DSL start settings. This example assumes a list node with a request edge to `detail`.
+
+```rust
+use halo::harbor::{config::Config, engine::Engine};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the mode, headers and other options from the first eligible start.
+    let config = Config::load("rules.yaml").await?;
+    let start = config.initial_requests("demo", config.next_trace_id(), Default::default())?
+        .into_iter().next().ok_or("no start URL")?;
+    let mut rules = Engine::new().with_rules(config);
+    let list = rules.preview(start).await?;
+    println!("requests={} errors={}", list.requests.len(), list.errors.len());
+
+    // Inspect each attempt without printing expressions that may contain sensitive data.
+    for (field, attempts) in &list.matches {
+        for m in attempts {
+            println!("{field}[{}] {} {} count={}", m.index, m.extractor, m.kind, m.count);
+            if let (Some(score), Some(min)) = (m.score, m.min) {
+                println!("  score={score:.3} min={min:.3}");
+            }
+        }
+    }
+
+    // Follow just one detail request, preserving its vals.
+    if let Some(request) = list.requests.into_iter().find(|r| r.node_key() == "detail") {
+        let detail = rules.preview(request).await?;
+        println!("items={} errors={}", detail.items.len(), detail.errors.len());
+        for error in &detail.errors {
+            println!("{} {:?} {:?}", error.stage, error.field, error.depends);
+        }
+    }
+    Ok(())
+}
+```
+
+- `fields` and `binds` contain successful results. Selector misses use normal field defaults.
+  For execution errors, inspect `stage`, `field`, `index`, `depends` and `message` in `errors`.
+  Failed dependencies omit only the affected Item keys. Ordinary empty values still go through
+  `item.schema` validation.
+- `matches` lists only CSS, XPath, JSON, regex and AI extractors that ran, in order by field.
+  `index` is zero-based and `expr` is the configured expression. Extraction stops at the first
+  direct (`exact`) or CSS Healing (`healing`) hit. A `miss` returned no usable value; defaults
+  do not count. For `error`, look up the field and extractor index in `errors`.
+- `count` excludes empty row placeholders. For example, `$.rows` matches a nonempty array once,
+  while `$.rows[*].code` counts two hits if only two of three rows have codes. Only CSS Healing
+  reports the best `score` and threshold `min`. A score below the threshold remains visible
+  even if a later extractor supplies the value.
+- `edges` lists this node's branches in graph order. `matched` is `Some(true)`, `Some(false)` or
+  `None` for an undecidable condition. Inspect `requests` and `items` for candidates, including
+  invalid rows. Invalid configuration or input returns `Err`. Check `errors` for execution issues;
+  `response` is `None` if no response was obtained.
+- Preview does not start a Worker, enqueue requests, write dedup fingerprints, retry stages,
+  download attachments, invoke Spider Item functions or submit to the Store. Custom middleware
+  is excluded unless `Middleware::preview` returns `true` for that hook and instance.
+  `order` and `skip` still apply. Live fetching, AI extractors and opted-in code can access
+  external services. Avoid logging complete requests or responses containing credentials.
 
 Use `each: $fields.rows` on an Item edge to skip empty results, process a single match once,
 or iterate an array. For CSS elements, read the current row text with `$item.text`. A single
@@ -978,7 +1078,7 @@ without changing the current node or sibling edges.
 
 Use `$.rows[*].url` for detail links or `$.rows[*].code` to build URLs in `binds`. A one-row
 last page still gets `idx=1` without `default: []`. No matches produce no requests. A scalar
-link such as `$.next_url` does not automatically add `idx`. For dynamic CSS or regex links,
+link such as `$.next_url` does not automatically add `idx`. For dynamic CSS, XPath or regex links,
 use `{idx}` or `{vals.idx}` in the request template (e.g. `headers: {X-Row: "{idx}"}`)
 to number even a single match.
 
@@ -1054,7 +1154,7 @@ deduplication on Requests only.
 The built-in `before_item.validate` runs the schema by default and takes no rule arguments.
 To skip it, add `{name: validate, hook: before_item, skip: true}` to the node's `middlewares`.
 Rust Items without a schema pass through. Use custom `before_item` middleware for business
-checks. An extractor field's `required: true` only applies during extraction.
+checks. To run an edge only when a field has a value, use `present` in its `when` condition.
 
 Tasks and traces in one Engine automatically share validators for identical `item.schema` values.
 The Engine caches the 256 most recently used schemas. Items already built keep their validator
@@ -1296,7 +1396,7 @@ options.
 Set `User-Agent` in `headers` to identify your client. If omitted, each download uses a
 Harbor UA with a version and a random suffix. It is not stored in the snapshot. Same-origin
 redirects keep the current UA. Cross-origin redirects use a generated UA instead of forwarding
-your custom value. Only Browser requests accept `wait_selector` and `scroll`.
+your custom value. Only Browser requests accept `wait_selector`, `scroll` and `block_resources`.
 
 The HTTP downloader applies proxy and TLS settings per Request. It reuses clients only for the same
 proxy URL and `accept_invalid_certs` setting, retains at most 64 idle clients by default, lazily
@@ -1336,12 +1436,40 @@ must use the Request cookie API.
 
 ## Rate Limiting
 
-Each `rate_limit` group fixes its interval while active. Reusing the group with a conflicting QPS is
-invalid configuration; an inactive group is removed lazily only after its next permitted instant has
-passed. The default `middleware::rate_limit::Memory` is Worker-local.
-`halo_harbor_contrib::middleware::rate_limit::Redis` uses Redis server time to reserve one shared schedule per
-group across Workers; it derives the key only from the explicit group or, when omitted, the Request
-URL host, never from `task_id` or Worker identity.
+`rate_limit` uses fixed QPS unless `adaptive: true` is set. Use the same settings for each active
+group. The group defaults to the request URL host. The built-in Memory implementation is local
+to the Worker. For shared limits, register the same Redis server on each Worker:
+
+```rust
+use halo_harbor_contrib::middleware::rate_limit::Redis;
+
+// A group shares one schedule across tasks and Workers, using Redis server time.
+let engine = engine.with_middleware("rate_limit", Redis::new("redis://127.0.0.1:6379")?);
+```
+
+```yaml
+middlewares:
+  - hook: before_download
+    name: rate_limit
+    args:
+      group: example_api
+      qps: 10
+      adaptive: true
+      min_qps: 2
+```
+
+`min_qps` requires adaptive mode, defaults to 10% of `qps` and must be positive and no higher than `qps`.
+
+- The first 429 per round halves the rate: `10 → 5 → 2.5 → 2`. At the floor a new 429 still
+  advances the round and resets the recovery window. Other 429s from that round do not halve it again.
+- A valid `Retry-After` on 429 or 503 pauses the whole group until the latest deadline.
+  A 503 never lowers QPS. Other errors and timeouts do not lower QPS either.
+  Requests already sent finish normally. Waiting requests recheck before proceeding.
+- After a rate change or the end of a pause, at least 10 seconds and three successful HTTP
+  2xx/3xx responses from newly admitted requests are required to add 10% of the configured
+  maximum (1 here). Each increase resets the window; the rate cannot exceed `qps`. Idle time
+  alone does not raise the rate. Evicted idle groups start fresh.
+- `retry` controls individual attempts. Each retry acquires a new slot; waiting does not consume retries.
 
 ## Response Text
 
@@ -1366,8 +1494,8 @@ The executable depends directly on `fastrace` to install a Reporter. For a Worke
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.12" }
-worker = { package = "halo-harbor-worker", version = "=0.5.12", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.13" }
+worker = { package = "halo-harbor-worker", version = "=0.5.13", features = ["runtime-tracing"] }
 ```
 
 The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`
@@ -1638,6 +1766,7 @@ spider:
         max_rounds: 10
         wait_ms: 500
         stable_rounds: 2
+      block_resources: [image, font, media]
 ```
 
 `max_rounds` limits scroll attempts, `wait_ms` waits after each scroll, and `stable_rounds` stops when
@@ -1645,6 +1774,23 @@ the document height has not grown for that many rounds. Without `scroll`, Browse
 `scroll` is Browser-only; HTTP rejects it during configuration or download rather than silently ignoring it.
 HTML next-page links remain ordinary Rules pagination: extract the link with a CSS field and create the
 next Request through `when` and a Request edge. API pagination uses the same edge flow with JSON fields.
+
+Set `block_resources` on a `spider.start` entry or `graph.edges[].request` to filter one Browser
+navigation, including scrolling. Omit it to allow all resources. The supported types are `image`,
+`font`, `media` (audio/video) and `stylesheet`. Chrome's resource type, not the URL extension,
+determines what is blocked. Documents, scripts, XHR and Fetch remain available. The filters do not
+affect login, later requests or Item attachments. Blocking a resource does not trigger a retry.
+Check layout, scrolling and wait conditions if the page depends on those resources.
+
+```rust
+use halo::harbor::net::{Mode, Request, Resource};
+
+// Block only images and fonts on this page.
+let request = Request::new("https://example.com/list")?
+    .with_mode(Mode::Browser)
+    .with_block_resources([Resource::Image, Resource::Font]);
+```
+
 Memory uses the internal identity `local` and does not register or heartbeat. For Redis, MySQL,
 and PostgreSQL, set the Worker ID, host, and version on the Scheduler before opening it.
 All four schedulers reject an empty mode list immediately in `with_modes`.

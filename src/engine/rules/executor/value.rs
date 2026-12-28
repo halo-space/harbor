@@ -11,7 +11,27 @@ pub(super) struct Context<'a> {
     pub(super) response: &'a net::Response,
     pub(super) fields: &'a IndexMap<String, Value>,
     pub(super) binds: &'a IndexMap<String, Value>,
+    pub(super) preview: Option<&'a crate::graph::node::Config>,
     pub(super) item: Option<(&'a Value, &'a ItemPaths<'a>)>,
+}
+
+impl Context<'_> {
+    // Even a selector miss produces an entry (default or null). Only a failed
+    // computation leaves a declared field or bind absent during preview.
+    pub(super) fn unavailable(&self, path: &str) -> bool {
+        let Some(node) = self.preview else {
+            return false;
+        };
+        match path.trim_start_matches('$').split_once('.') {
+            Some(("fields", name)) => {
+                node.fields.contains_key(name) && !self.fields.contains_key(name)
+            }
+            Some(("binds", name)) => {
+                node.binds.contains_key(name) && !self.binds.contains_key(name)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn resolve(value_ref: &ValueRef, context: &Context<'_>) -> Result<Value, crate::Error> {
@@ -44,6 +64,9 @@ pub(super) fn resolve_optional_path(
     path: &str,
     context: &Context<'_>,
 ) -> Result<Option<Value>, crate::Error> {
+    if context.unavailable(path) {
+        return Err(crate::error::graph::Error::Dependency(path.to_string()).into());
+    }
     if let Some((row, paths)) = context.item
         && let Some(query) = paths.get(path)
     {

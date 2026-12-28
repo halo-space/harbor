@@ -262,7 +262,7 @@ graph:
       kind: request
       request: {node: detail, url: https://example.com/book, NEXT}
 "#;
-        let browser = "download_mode: Browser, method: get, wait_selector: '.book', scroll: {}";
+        let browser = "download_mode: Browser, method: get, wait_selector: '.book', scroll: {}, block_resources: [image, font, media, stylesheet]";
         let valid = if cfg!(feature = "browser") {
             browser
         } else {
@@ -284,6 +284,11 @@ graph:
         for (invalid, expected) in [
             ("wait_selector: '.book'", "wait_selector"),
             ("download_mode: http, scroll: {}", "scroll"),
+            ("block_resources: [image]", "block_resources"),
+            (
+                "download_mode: http, block_resources: []",
+                "block_resources",
+            ),
             ("download_mode: browser, method: POST", "only supports GET"),
             ("download_mode: browser, body: {data: 1}", "request.body"),
         ] {
@@ -299,6 +304,27 @@ graph:
                     "{error}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn browser_blocks_only_optional_resource_types() {
+        let rules = r#"
+spider:
+  name: books
+  start:
+    - node: index
+      url: https://example.com
+      download_mode: browser
+      block_resources: [RESOURCE]
+graph:
+  nodes: {index: {}}
+"#;
+        for resource in ["document", "script", "xhr", "fetch", "unknown"] {
+            let error = Config::from_yaml(&rules.replace("RESOURCE", resource))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(resource), "{error}");
         }
     }
 
@@ -461,6 +487,11 @@ graph:
 "#;
         let config = Config::from_yaml(rules).unwrap();
         let encoded = serde_json::to_value(crate::trace::Snapshot::rules("task", config)).unwrap();
+        assert!(
+            encoded["dsl"]["graph"]["nodes"]["index"]["fields"]["title"]
+                .get("required")
+                .is_none()
+        );
         assert_eq!(
             encoded["dsl"]["graph"]["nodes"]["index"]["fields"]["article"]["extractors"][0],
             serde_json::json!({
@@ -491,6 +522,31 @@ graph:
     }
 
     #[test]
+    fn node_fields_reject_required_even_when_false() {
+        for flag in [true, false] {
+            let rules = format!(
+                r#"
+spider:
+  name: news
+  start: [{{node: index, url: https://example.com}}]
+graph:
+  nodes:
+    index:
+      fields:
+        title:
+          required: {flag}
+          extractors: [{{kind: css, expr: "h1::text"}}]
+"#
+            );
+            let error = Config::from_yaml(&rules).unwrap_err().to_string();
+            assert!(
+                error.contains("unknown field") && error.contains("required"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn json_extractor_is_validated_during_loading() {
         let rules = r#"
 spider:
@@ -503,7 +559,6 @@ graph:
     index:
       fields:
           quotes:
-            required: true
             extractors:
               - kind: json
                 expr: $.data.diff[*]

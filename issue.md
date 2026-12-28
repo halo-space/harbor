@@ -914,7 +914,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - [x] 65. 修复 `before_scheduler` 改写 `vals.topic` 导致 Redis 投错队列的问题。
   每个回调放行时检查路由，拒绝增删或覆盖，错误不输出实际值。已验证同值放行及普通业务字段可改。
 - [x] 66. CSS 匹配多行时，缺失的普通文本属性或空文本用 `""` 保留行位置，不再把唯一
-  有值的编号当作公共标量。全空时仍尝试后续提取规则并遵守必填校验和默认值。
+  有值的编号当作公共标量。全空时仍尝试后续提取规则并按默认值处理。
   已验证详情 Request 的 `vals`、公共标量和原始 `idx`，空 URL 只跳过对应行。
   `when` 仍在展开 URL 数组前判断整条 Edge，数组长度不一致仍报错。
 
@@ -930,7 +930,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   报错、超时、返回 5 字节但上限为 4 字节时，重试输入和最终 JSONL 均保留原媒体，
   Request 正常完成，`items.done` 为 1，`items.download` 为 0。
 - [x] 69. URL 提取结果全为 null、空串或空白时继续尝试下一条规则。部分非空时按
-  第 59 项保留原始行号。已验证 CSS 回退、JSON 默认值、必填校验、非法类型和普通字段不受影响。
+  第 59 项保留原始行号。已验证 CSS 回退、JSON 默认值、非法类型和普通字段不受影响。
 - [x] 70. `with_spider_middleware` 在启动时校验 hook，错误配置在领取配置前报错。
   已验证省略 hook、显式指定 `before_spider` / `after_spider` 和跳过的用法。
 - [x] 71. `download` 先执行绑定的 `before_item` 回调，放行后按配置调用下载器。
@@ -980,7 +980,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 
 - [x] 76. Rules 在 JSON 列表中逐行提取字段，缺失或 null 的位置用 `""` 占位，公共标量仍可广播。
   实测 [PR #3142](https://github.com/serde-rs/serde/pull/3142) 和 [Issue #3141](https://github.com/serde-rs/serde/issues/3141)：
-  前者保留 `pull_request.url`，后者拿到 `""`。已覆盖稀疏链接、嵌套字段、过滤、切片、回退与必填校验。
+  前者保留 `pull_request.url`，后者拿到 `""`。已覆盖稀疏链接、嵌套字段、过滤、切片与回退。
   列表到详情再写入 JSONL 的回归测试保留了全部三条基金记录，`002` 的 `title` 为 `""`，`003` 仍为 `"基金C"`。
 - [x] 77. 列表展开按原始位置写入 `vals.idx`。空页不生成请求，单行仍为 1，跳过空链接不重排。
   JSON 列表经 `binds` 拼接仍保留单行；CSS 和正则动态链接可在请求模板中引用 `{idx}` 或 `{vals.idx}`。
@@ -1083,7 +1083,7 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   实测 Redis Worker 在 12 秒退避中收到 Ctrl-C 后完成一次重试，最终 404 只记一次失败，
   `requeue_count=0`。停机后新投递的配置保留到同 ID 重启，东财抓取返回 200。
 - [x] 100. JSON 和 CSS 文本列的 `default: []` 不再覆盖已匹配行的空位。零行返回 `[]`，
-  一行缺失保留 `[""]`，多行按原顺序保留。后续提取规则、必填检查和真实列长校验不变。
+  一行缺失保留 `[""]`，多行按原顺序保留。后续提取规则和真实列长校验不变。
   使用 GitHub API 实测三行均缺少 `nickname` 时，生成三个候选请求，`idx` 为 1、2、3，值均为 `""`。
 - [x] 101. Request Edge 生成后续请求时逐行跳过非 HTTP(S) 链接，保留原始提取值、
   `idx` 和 `vals` 对齐关系，同页 Item 正常提交。已构造的 Request 批次仍严格校验。
@@ -1132,7 +1132,8 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
 - [x] 109. Item 字段规则统一由 `item.schema.fields` 声明。DSL 和 Rust 的内置 `validate`
   均不接受规则参数；无 Schema 的 Rust Item 直接放行，业务校验使用自定义中间件。
   独立消费者实测 Rust 官网：缺少必填 code 时 Request 完成，`items.validate` 增加 1，
-  Redis 写入 0 条；`skip: true` 时写入 1 条。提取阶段的 `required: true` 不变。
+  Redis 写入 0 条；`skip: true` 时写入 1 条。节点提取未命中时使用默认值或 `null`，
+  不触发解析重试；提取器执行异常仍报错。已验证缺标题仅过滤当前 Item，其他结果正常提交。
 - [x] 110. PostgreSQL 使用会话级设置。真实 PostgreSQL 17 默认隔离为 repeatable read，
   即使连接参数指定 serializable，Scheduler 注册事务实测为 read committed，独立连接仍为
   serializable。
@@ -1220,6 +1221,61 @@ EastMoney、X、真实 HTTP、Browser/ChromeDriver 和真实数据库测试目�
   Scheduler 示例均已通过编译。
 - [x] 129. 两份使用手册均补齐 SQL Scheduler 的 Worker ID、host、version 和依赖配置。
   从中文手册提取构造代码，分别连接 MySQL 9.7.1 和 PostgreSQL 17，完成真实请求和统计写入。
+
+## 框架能力对照（130 至 141）
+
+状态：待逐项讨论。以下为能力缺口和验收目标，不代表已确定的 DSL 或公开接口。
+
+### P1
+
+- [ ] 130. Browser 后台 API 响应采集。按配置选取本次页面访问中浏览器已收到的
+  XHR / Fetch 响应，复用现有字段提取和后续流程，不重发接口请求，不覆盖主文档
+  `Response.body`、URL、状态码和响应头。验证 DOM 与接口混合提取、同一接口多次响应、
+  未命中、超时、大小上限及会话复用时不串数据。匹配和取值方式待讨论。
+- [ ] 131. 开发时记录和回放 Response。允许用一次真实抓取的响应反复调试解析，区分
+  HTTP 原文与 Browser 渲染结果。验证离线重放不访问目标站，明确敏感数据和缓存清理规则。
+- [x] 132. Rules 单节点调试。`preview(request)` 只抓当前节点，`preview_response(response)`
+  直接解析已有响应。复用现有规则，返回 `fields`、`binds`、`when` 判断、候选 Request、
+  Item 和校验错误。依赖失败只影响相关结果，不写队列、去重指纹和 Store。
+  `matches` 按字段记录实际执行的 CSS、XPath、JSON、Regex 和 AI 提取器、命中数及回退顺序。
+  仅 CSS Healing 执行时记录最高相似度和阈值，低于阈值的分数也可查看。
+  独立消费者用 GitHub API 串联 serde #3142 两个节点，均返回 200；绑定计算失败时仍保留
+  标题和编号，复用 Response 结果一致。同一 Engine 调试后仍能正式处理列表和详情请求。
+- [x] 133. 自适应限速。只在 `adaptive: true` 时启用，`min_qps` 默认取配置上限的 10%。
+  每轮 429 只减半一次，达到下限仍递增轮次。429、503 的有效 `Retry-After` 可延长整组暂停；
+  503 不降速，网络耗时不作为降速信号。恢复须满 10 秒且至少成功 3 次，每次加上限的 10%。
+  独立消费者访问 httpbingo.org 的 429 接口，关闭重试退避时，Memory 和 Redis 均从 2 降到
+  1 QPS，重试等待约 1 秒。Memory 实测两次成功后放行间隔 1001 ms，第三次后为 835 ms。
+  两个 Engine 共享真实 Redis，受控 HTTP 并发响应下实测 `100 → 50 → 30 → 30`，
+  503 暂停 1 秒后恢复窗口重新计时，第三次成功后升到 40 QPS。其他分组独立。
+
+### P2
+
+- [x] 137. Browser 资源过滤。起始和后续 Request 可分别配置 `block_resources`，只按
+  `image`、`font`、`media`、`stylesheet` 过滤，默认全部放行。HTTP 不接受此配置。
+  不影响登录和 Item 附件下载。Chrome 159 同一会话依次屏蔽四类、只屏蔽图片和不屏蔽，
+  本地服务分别收到 0、3、4 类可选资源。主文档、脚本、XHR 和 Fetch 每次均请求一次，
+  页面正常渲染，SessionStorage 连续计数，未发生跨请求误拦。
+- [x] 138. XPath 提取。`kind: xpath` 用 `parsec-xpath` 借用 CSS 的 DOM，在首次执行时创建
+  当前页索引。支持元素文本、直接文本、属性、标量、空值回退、配置校验及单节点调试。
+  多行对齐时选每行都存在的元素，空单元格保留位置；缺失的属性不产生 XPath 节点。
+  Harbor CSS 对位置选择器逐节点匹配，避免 `scrape-core 0.2.9` 共享位置缓存串值，
+  普通选择器仍批量执行。东财 002910 三页存档和重新发起的三次 HTTP 200 响应分别通过
+  22 组逐值、逐序对照。概况 10 行，主页 12 个首列表头、10 条持仓，净值页仅返回模板。
+  在线回归：`cargo test -p halo-harbor --test eastmoney_funds -- --ignored --exact eastmoney_css_and_xpath_match_the_same_fund_rows`。
+- [ ] 139. 增量抓取。区分 URL 去重与内容更新，验证条件请求、304 及相同 URL 内容发生
+  变化时的处理，不把未变化误判为抓取失败。
+- [ ] 140. CLI 与交互调试。评估配置检查、单节点解析、运行和查看输出的命令行入口，
+  复用 #132 和现有运行入口，不另写执行流程。
+
+### P3
+
+- [ ] 141. 外围工具和输出扩展。分别评估 MCP、正文 Markdown 提取，以及通过现有
+  `Store` 接入数据库、对象存储和 CSV 等格式；各项独立确认，不强制引入依赖。
+
+其他对照项（待评估，未排期）：代理轮换、按域名并发控制、robots.txt、Sitemap 和数据源模板、
+链接提取范围与排除规则、相似元素查找、流式输出、浏览器页面交互、运行指标和告警、
+Redis Cluster 适配及可重复的性能基准。
 
 ## 外部验收测试
 

@@ -13,7 +13,10 @@ if now > MAX_SAFE_INTEGER or interval > MAX_SAFE_INTEGER - now then
     return { "RANGE", "0" }
 end
 
-local stored = redis.call("HMGET", KEYS[1], "interval", "next")
+local stored = redis.call("HMGET", KEYS[1], "interval", "next", "max_qps")
+if stored[3] then
+    return { "CONFLICT", "0" }
+end
 local next_slot = now
 if stored[1] or stored[2] then
     if not stored[1] or not stored[2] then

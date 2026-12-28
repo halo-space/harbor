@@ -1,9 +1,11 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use indexmap::IndexMap;
 use serde_json::Value;
 
 use super::value;
+use crate::engine::rules::preview::{self, Match, Preview};
 use crate::{graph, net, selector};
 
 #[derive(PartialEq)]
@@ -61,146 +63,234 @@ pub(super) async fn parse(
     response: &net::Response,
     url_fields: &IndexMap<&str, UrlField>,
 ) -> Result<IndexMap<String, Value>, crate::Error> {
-    let mut soup = None;
+    parse_with(fields_config, response, url_fields, None).await
+}
+
+pub(super) async fn parse_with(
+    fields_config: &graph::rules::Fields,
+    response: &net::Response,
+    url_fields: &IndexMap<&str, UrlField>,
+    mut preview: Option<&mut Preview>,
+) -> Result<IndexMap<String, Value>, crate::Error> {
+    let soup = OnceLock::new();
+    let mut xpath = None;
     let mut document = None;
     let mut fields = IndexMap::new();
     for (name, field) in fields_config {
         let source = url_fields.get(name.as_str());
-        let is_url = source == Some(&UrlField::Direct);
-        let empty_list = matches!(&field.default, Some(Value::Array(values)) if values.is_empty());
-        let mut field_value = None;
-        let mut empty_rows = None;
-        for extractor in &field.extractors {
-            let mut list = false;
-            let selection = match extractor {
-                graph::rules::Extractor::Css { expr, args } => {
-                    if soup.is_none() {
-                        soup = Some(response.css()?);
-                    }
-                    let (expr, output) =
-                        graph::rules::parse_css_output(expr).map_err(selector::Error::Css)?;
-                    selector::css::select(
-                        soup.as_ref().expect("CSS document initialized above"),
-                        expr,
-                        args,
-                    )
-                    .map(|nodes| {
-                        // Align by matched node, not by the number of non-empty values.
-                        if (nodes.len() > 1 || (empty_list && nodes.len() == 1))
-                            && (is_url || field.kind == crate::item::config::Kind::Text)
-                        {
-                            let missing = if is_url { Value::Null } else { Value::from("") };
-                            let rows: Vec<_> = nodes
-                                .into_iter()
-                                .map(|node| {
-                                    css_value(node, output).unwrap_or_else(|| missing.clone())
-                                })
-                                .collect();
-                            if !is_url && rows.iter().all(value::is_empty) {
-                                // Try other extractors before using the empty row placeholders.
-                                empty_rows.get_or_insert(Value::Array(rows));
-                                return Vec::new();
-                            }
-                            return rows;
-                        }
-                        nodes
-                            .into_iter()
-                            .filter_map(|node| css_value(node, output))
-                            .filter(|value| !value::is_empty(value))
-                            .collect()
-                    })
-                }
-                graph::rules::Extractor::Regex { expr, .. } => {
-                    selector::regex::select(response, expr)
-                        .map(|values| values.into_iter().map(Value::String).collect::<Vec<_>>())
-                }
-                graph::rules::Extractor::Json { expr } => {
-                    if document.is_none() {
-                        document = Some(response.json::<Value>()?);
-                    }
-                    let doc = document.as_ref().expect("JSON document initialized above");
-                    let projection = selector::json::rows(expr);
-                    list = source.is_some() && projection.is_some();
-                    if let Some((rows, column)) = projection
-                        && !column.is_empty()
-                    {
-                        let path = selector::json::compile(&format!("${column}"))?;
-                        let rows = selector::json::select(doc, rows)?;
-                        // Query each row separately: a missing property otherwise shifts all
-                        // following values and can turn a single match into a shared scalar.
-                        let values: Vec<_> = rows
-                            .into_iter()
-                            .map(|row| {
-                                path.query(row)
-                                    .first()
-                                    .filter(|v| !v.is_null())
-                                    .cloned()
-                                    .unwrap_or_else(|| Value::from(""))
-                            })
-                            .collect();
-                        if !is_url && !values.is_empty() && values.iter().all(value::is_empty) {
-                            empty_rows
-                                .get_or_insert_with(|| collapse(values, field.default.as_ref()));
-                            continue;
-                        }
-                        Ok(values)
-                    } else {
-                        selector::json::select(doc, expr)
-                            .map(|values| values.into_iter().cloned().collect())
-                    }
-                }
-                #[cfg(not(feature = "ai"))]
-                graph::rules::Extractor::Ai { .. } => {
-                    return Err(crate::Error::message(
-                        "AI extractor requires the `ai` feature",
-                    ));
-                }
-                #[cfg(feature = "ai")]
-                graph::rules::Extractor::Ai { expr } => response.ai(expr).await.map(|value| {
-                    if !is_url && value::is_empty(&value) {
-                        Vec::new()
-                    } else {
-                        vec![value]
-                    }
-                }),
-            };
-            match selection {
-                Ok(values) if !values.is_empty() => {
-                    let selected = if list {
-                        Value::Array(values)
-                    } else {
-                        collapse(values, field.default.as_ref())
-                    };
-                    let empty = if is_url {
-                        empty_urls(&selected)
-                    } else {
-                        value::is_empty(&selected)
-                    };
-                    if empty {
-                        continue;
-                    }
-                    field_value = Some(selected);
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) => return Err(crate::Error::Selector(error)),
+        let attempts = preview
+            .as_deref_mut()
+            .filter(|_| !field.extractors.is_empty())
+            .map(|output| output.matches.entry(name.clone()).or_default());
+        match extract(
+            field,
+            response,
+            source,
+            &soup,
+            &mut xpath,
+            &mut document,
+            attempts,
+        )
+        .await
+        {
+            Ok(value) => {
+                fields.insert(name.clone(), value);
+            }
+            Err(error) => {
+                let Some(output) = preview.as_deref_mut() else {
+                    return Err(error);
+                };
+                let index =
+                    output
+                        .matches
+                        .get_mut(name)
+                        .and_then(|v| v.last_mut())
+                        .map(|attempt| {
+                            attempt.kind = "error";
+                            attempt.index
+                        });
+                output
+                    .errors
+                    .push(preview::Error::at("fields", Some(name), index, error));
             }
         }
-
-        let value = match (field_value, empty_rows) {
-            (Some(value), _) => value,
-            _ if field.required => {
-                return Err(crate::Error::message(format!(
-                    "required field is empty: {name}"
-                )));
-            }
-            // An empty list means no rows, not a matched column of missing values.
-            (None, Some(rows)) if empty_list => rows,
-            (None, rows) => field.default.clone().or(rows).unwrap_or(Value::Null),
-        };
-        fields.insert(name.clone(), value);
     }
     Ok(fields)
+}
+
+async fn extract<'a>(
+    field: &graph::rules::Field,
+    response: &net::Response,
+    source: Option<&UrlField>,
+    soup: &'a OnceLock<scrape_core::Soup>,
+    xpath: &mut Option<selector::xpath::Document<'a>>,
+    document: &mut Option<Value>,
+    mut attempts: Option<&mut Vec<Match>>,
+) -> Result<Value, crate::Error> {
+    // Parse on the first HTML extractor, even if a previous extractor was JSON or AI.
+    let html = || -> Result<_, net::Error> {
+        if let Some(doc) = soup.get() {
+            return Ok(doc);
+        }
+        let doc = response.css()?;
+        Ok(soup.get_or_init(|| doc))
+    };
+    let is_url = source == Some(&UrlField::Direct);
+    let empty_list = matches!(&field.default, Some(Value::Array(values)) if values.is_empty());
+    let mut field_value = None;
+    let mut empty_rows = None;
+    for (index, extractor) in field.extractors.iter().enumerate() {
+        let mut attempt = attempts.as_deref_mut().and_then(|log| {
+            log.push(Match::new(index, extractor));
+            log.last_mut()
+        });
+        let mut list = false;
+        let selection = match extractor {
+            graph::rules::Extractor::Css { expr, args } => {
+                let (expr, output) =
+                    graph::rules::parse_css_output(expr).map_err(selector::Error::Css)?;
+                selector::css::select_with_score(html()?, expr, args).map(|(nodes, score)| {
+                    if let (Some(report), Some(score)) = (&mut attempt, score) {
+                        report.score = Some(score);
+                        report.min = args.healing().map(|config| config.min());
+                    }
+                    // Align by matched node, not by the number of non-empty values.
+                    if (nodes.len() > 1 || (empty_list && nodes.len() == 1))
+                        && (is_url || field.kind == crate::item::config::Kind::Text)
+                    {
+                        let missing = if is_url { Value::Null } else { Value::from("") };
+                        let rows: Vec<_> = nodes
+                            .into_iter()
+                            .map(|node| css_value(node, output).unwrap_or_else(|| missing.clone()))
+                            .collect();
+                        if !is_url && rows.iter().all(value::is_empty) {
+                            // Try other extractors before using the empty row placeholders.
+                            empty_rows.get_or_insert(Value::Array(rows));
+                            return Vec::new();
+                        }
+                        return rows;
+                    }
+                    nodes
+                        .into_iter()
+                        .filter_map(|node| css_value(node, output))
+                        .filter(|value| !value::is_empty(value))
+                        .collect()
+                })
+            }
+            graph::rules::Extractor::XPath { expr } => {
+                let doc = match xpath {
+                    Some(doc) => doc,
+                    None => xpath.insert(selector::xpath::Document::new(html()?)?),
+                };
+                let rows = doc.select(expr)?;
+                if !is_url && !rows.is_empty() && rows.iter().all(value::is_empty) {
+                    if rows.len() > 1 || empty_list {
+                        empty_rows.get_or_insert(Value::Array(rows));
+                    }
+                    continue;
+                }
+                Ok(rows)
+            }
+            graph::rules::Extractor::Regex { expr, .. } => selector::regex::select(response, expr)
+                .map(|values| values.into_iter().map(Value::String).collect::<Vec<_>>()),
+            graph::rules::Extractor::Json { expr } => {
+                if document.is_none() {
+                    *document = Some(response.json::<Value>()?);
+                }
+                let doc = document.as_ref().expect("JSON document initialized above");
+                let projection = selector::json::rows(expr);
+                list = source.is_some() && projection.is_some();
+                if let Some((rows, column)) = projection
+                    && !column.is_empty()
+                {
+                    let path = selector::json::compile(&format!("${column}"))?;
+                    let rows = selector::json::select(doc, rows)?;
+                    // Query each row separately: a missing property otherwise shifts all
+                    // following values and can turn a single match into a shared scalar.
+                    let values: Vec<_> = rows
+                        .into_iter()
+                        .map(|row| {
+                            path.query(row)
+                                .first()
+                                .filter(|v| !v.is_null())
+                                .cloned()
+                                .unwrap_or_else(|| Value::from(""))
+                        })
+                        .collect();
+                    if !is_url && !values.is_empty() && values.iter().all(value::is_empty) {
+                        empty_rows.get_or_insert_with(|| collapse(values, field.default.as_ref()));
+                        continue;
+                    }
+                    Ok(values)
+                } else {
+                    selector::json::select(doc, expr)
+                        .map(|values| values.into_iter().cloned().collect())
+                }
+            }
+            #[cfg(not(feature = "ai"))]
+            graph::rules::Extractor::Ai { .. } => {
+                return Err(crate::Error::message(
+                    "AI extractor requires the `ai` feature",
+                ));
+            }
+            #[cfg(feature = "ai")]
+            graph::rules::Extractor::Ai { expr } => response.ai(expr).await.map(|value| {
+                if !is_url && value::is_empty(&value) {
+                    Vec::new()
+                } else {
+                    vec![value]
+                }
+            }),
+        };
+        match selection {
+            Ok(values) if !values.is_empty() => {
+                let count = attempt.as_ref().map(|_| {
+                    values
+                        .iter()
+                        .filter(|value| {
+                            if is_url {
+                                !value::blank(value)
+                            } else {
+                                !value::is_empty(value)
+                            }
+                        })
+                        .count()
+                });
+                let selected = if list {
+                    Value::Array(values)
+                } else {
+                    collapse(values, field.default.as_ref())
+                };
+                let empty = if is_url {
+                    empty_urls(&selected)
+                } else {
+                    value::is_empty(&selected)
+                };
+                if empty {
+                    continue;
+                }
+                if let (Some(report), Some(count)) = (attempt, count) {
+                    report.kind = if report.score.is_some() {
+                        "healing"
+                    } else {
+                        "exact"
+                    };
+                    report.count = count;
+                }
+                field_value = Some(selected);
+                break;
+            }
+            Ok(_) => {}
+            Err(error) => return Err(crate::Error::Selector(error)),
+        }
+    }
+
+    Ok(match (field_value, empty_rows) {
+        (Some(value), _) => value,
+        // An empty list means no rows, not a matched column of missing values.
+        (None, Some(rows)) if empty_list => rows,
+        (None, rows) => field.default.clone().or(rows).unwrap_or(Value::Null),
+    })
 }
 
 fn empty_urls(value: &Value) -> bool {
@@ -333,8 +423,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_css_rows_preserve_fallbacks_defaults_and_required_checks() {
-        let mut fields: graph::rules::Fields = serde_json::from_value(serde_json::json!({
+    async fn empty_css_rows_preserve_fallbacks_and_defaults() {
+        let fields: graph::rules::Fields = serde_json::from_value(serde_json::json!({
             "codes": {"extractors": [{"kind":"css", "expr":"a::attr(data-code)"}]},
             "category": {
                 "default":"other",
@@ -351,9 +441,6 @@ mod tests {
         assert_eq!(selected["codes"], serde_json::json!(["", ""]));
         assert_eq!(selected["category"], "other");
         assert_eq!(selected["labels"], serde_json::json!(["One", "Two"]));
-        fields["codes"].required = true;
-        let error = parse(&fields, &page, &[]).await.unwrap_err();
-        assert!(error.to_string().contains("required field is empty: codes"));
     }
 
     #[tokio::test]
@@ -394,13 +481,6 @@ mod tests {
                 assert_eq!(selected["titles"], expected, "{kind}: {body}");
             }
 
-            fields["titles"].required = true;
-            let error = parse(&fields, &response(all), &[]).await.unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("required field is empty: titles")
-            );
             fields["titles"].extractors.push(
                 serde_json::from_value(json!({
                     "kind":kind, "expr":fallback
@@ -415,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn url_fallback_only_replaces_an_entirely_blank_selection() {
         let fields = serde_json::from_value(serde_json::json!({
-            "links": {"required": true, "extractors": [
+            "links": {"extractors": [
                 {"kind":"css", "expr":"a::attr(href)"},
                 {"kind":"css", "expr":"a::attr(data-id)"}
             ]}
@@ -428,7 +508,8 @@ mod tests {
         let selected = parse(&fields, &sparse, &["links"]).await.unwrap();
         assert_eq!(selected["links"], serde_json::json!([null, "/b"]));
         let missing = response("<a>A</a><a>B</a>");
-        assert!(parse(&fields, &missing, &["links"]).await.is_err());
+        let selected = parse(&fields, &missing, &["links"]).await.unwrap();
+        assert!(selected["links"].is_null());
     }
 
     #[tokio::test]
@@ -455,7 +536,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![graph::rules::Extractor::css("h2.title::text", healing(0.7))],
                 },
@@ -479,7 +559,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: false,
                     default: Some(Value::Array(Vec::new())),
                     extractors: vec![graph::rules::Extractor::regex(r"([0-9]{6})")],
                 },
@@ -499,7 +578,6 @@ mod tests {
                     graph::rules::Field {
                         kind: crate::item::config::Kind::Text,
                         download: false,
-                        required: true,
                         default: None,
                         extractors: vec![graph::rules::Extractor::css(
                             "a.entry::attr(href)",
@@ -512,7 +590,6 @@ mod tests {
                     graph::rules::Field {
                         kind: crate::item::config::Kind::Text,
                         download: false,
-                        required: true,
                         default: None,
                         extractors: vec![graph::rules::Extractor::css("a.entry", healing(0.7))],
                     },
@@ -539,7 +616,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![
                         graph::rules::Extractor::css("article#target.title::text", healing(1.0)),
@@ -602,8 +678,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_json_columns_preserve_fallback_default_and_required_checks() {
-        let mut fields: graph::rules::Fields = serde_json::from_value(serde_json::json!({
+    async fn empty_json_columns_preserve_fallbacks_and_defaults() {
+        let fields: graph::rules::Fields = serde_json::from_value(serde_json::json!({
             "titles": {"extractors": [{"kind":"json", "expr":"$.rows[*].title"}]},
             "category": {"default":"other", "extractors":[{"kind":"json","expr":"$.rows[*].category"}]},
             "labels": {"extractors": [
@@ -621,13 +697,6 @@ mod tests {
         assert_eq!(selected["category"], "other");
         assert_eq!(selected["labels"], serde_json::json!(["A", "B", ""]));
         assert_eq!(selected["urls"], serde_json::json!(["", "/b", ""]));
-        fields["titles"].required = true;
-        let error = parse(&fields, &page, &["urls"]).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("required field is empty: titles")
-        );
     }
 
     #[tokio::test]
@@ -639,7 +708,6 @@ mod tests {
                     graph::rules::Field {
                         kind: crate::item::config::Kind::Text,
                         download: false,
-                        required: true,
                         default: None,
                         extractors: vec![graph::rules::Extractor::json("$.data.total")],
                     },
@@ -649,7 +717,6 @@ mod tests {
                     graph::rules::Field {
                         kind: crate::item::config::Kind::Text,
                         download: false,
-                        required: true,
                         default: None,
                         extractors: vec![graph::rules::Extractor::json("$.data.diff[0]")],
                     },
@@ -659,7 +726,6 @@ mod tests {
                     graph::rules::Field {
                         kind: crate::item::config::Kind::Text,
                         download: false,
-                        required: true,
                         default: None,
                         extractors: vec![graph::rules::Extractor::json("$.data.diff[*].f12")],
                     },
@@ -669,7 +735,6 @@ mod tests {
                     graph::rules::Field {
                         kind: crate::item::config::Kind::Text,
                         download: false,
-                        required: true,
                         default: None,
                         extractors: vec![graph::rules::Extractor::json("$.mixed[*]")],
                     },
@@ -696,7 +761,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![
                         graph::rules::Extractor::json("$.empty"),
@@ -719,7 +783,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![graph::rules::Extractor::json("$.data.diff[0].f12")],
                 },
@@ -731,7 +794,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![graph::rules::Extractor::json("$.data[")],
                 },
@@ -761,7 +823,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![graph::rules::Extractor::ai("提取文章并返回 JSON")],
                 },
@@ -771,7 +832,18 @@ mod tests {
             "<article>Rust</article>",
             r#"{"title":"Rust","author":"Ferris"}"#,
         );
-        let fields = parse(&spec.fields, &response, &[]).await.unwrap();
+        let mut preview = Preview::default();
+        let fields = parse_with(
+            &spec.fields,
+            &response,
+            &IndexMap::new(),
+            Some(&mut preview),
+        )
+        .await
+        .unwrap();
+        let hit = &preview.matches["article"][0];
+        assert_eq!((hit.extractor, hit.kind, hit.count), ("ai", "exact", 1));
+        assert_eq!((hit.score, hit.min), (None, None));
         assert_eq!(fields["article"]["title"], Value::from("Rust"));
         assert_eq!(fields["article"]["author"], Value::from("Ferris"));
     }
@@ -785,7 +857,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![
                         graph::rules::Extractor::ai("提取标题并返回 JSON"),
@@ -795,7 +866,24 @@ mod tests {
             )]),
         };
         let response = response_with_ai("<h1>Fallback</h1>", "{}");
-        let fields = parse(&spec.fields, &response, &[]).await.unwrap();
+        let mut preview = Preview::default();
+        let fields = parse_with(
+            &spec.fields,
+            &response,
+            &IndexMap::new(),
+            Some(&mut preview),
+        )
+        .await
+        .unwrap();
+        let attempts = &preview.matches["title"];
+        assert_eq!(
+            (attempts[0].extractor, attempts[0].kind, attempts[0].count),
+            ("ai", "miss", 0)
+        );
+        assert_eq!(
+            (attempts[1].extractor, attempts[1].kind, attempts[1].count),
+            ("regex", "exact", 1)
+        );
         assert_eq!(fields["title"], Value::from("Fallback"));
     }
 
@@ -808,7 +896,6 @@ mod tests {
                 graph::rules::Field {
                     kind: crate::item::config::Kind::Text,
                     download: false,
-                    required: true,
                     default: None,
                     extractors: vec![graph::rules::Extractor::ai("提取标题并返回 JSON")],
                 },

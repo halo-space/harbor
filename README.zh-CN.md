@@ -13,7 +13,7 @@
 - Memory、Redis、MySQL、PostgreSQL Scheduler 使用同一套调度合同。
 - HTTP 下载支持重试、响应体上限、重定向、Cookie、Proxy/TLS 和确定性字符集解码。
 - Browser Downloader 使用 `thirtyfour` 驱动 Chrome/Chromium，支持渲染 DOM、Session Cookie 复用和 CSS 等待。
-- 内置 CSS Selector、确定性 CSS Healing、RFC 9535 JSONPath，以及显式的 OpenAI-compatible JSON 对象提取。
+- 内置 CSS、CSS Healing、XPath、RFC 9535 JSONPath 和显式的 OpenAI-compatible JSON 对象提取。CSS 与 XPath 共用 HTML DOM。
 - Item 使用独立 Store 合同，默认实现为本地 JSONL。
 - 可选 `fastrace` 运行期追踪为每条 Request 建立独立链路，不改变业务 `trace_id` 或爬虫控制流。
 
@@ -76,9 +76,9 @@ engine.start().await?;
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.12" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.12", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.12" }
+halo = { package = "halo-harbor", version = "=0.4.13" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.13" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
 

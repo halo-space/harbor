@@ -22,26 +22,30 @@ pub(super) fn evaluate(
             response,
             fields,
             binds: &bind,
+            preview: None,
             item: None,
         };
-        let value = match spec {
-            Bind::Pipeline { from, transforms } => {
-                let mut value = value::resolve_path(from, &context)?;
-                for transform in transforms {
-                    value = apply(value, transform, &context)?;
-                }
-                value
-            }
-            Bind::Template { template, vars } => render(
-                template,
-                vars,
-                &context,
-                url_templates.contains(name.as_str()),
-            )?,
-        };
+        let value = compute(spec, &context, url_templates.contains(name.as_str()))?;
         bind.insert(name.clone(), value);
     }
     Ok(bind)
+}
+
+pub(super) fn compute(
+    spec: &Bind,
+    context: &Context<'_>,
+    is_url: bool,
+) -> Result<Value, crate::Error> {
+    match spec {
+        Bind::Pipeline { from, transforms } => {
+            let mut value = value::resolve_path(from, context)?;
+            for transform in transforms {
+                value = apply(value, transform, context)?;
+            }
+            Ok(value)
+        }
+        Bind::Template { template, vars } => render(template, vars, context, is_url),
+    }
 }
 
 fn apply(
@@ -214,6 +218,7 @@ mod tests {
             response: &response,
             fields: &fields,
             binds: &binds,
+            preview: None,
             item: None,
         };
 

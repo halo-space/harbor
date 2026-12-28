@@ -79,6 +79,18 @@ pub(super) fn requests(
             filtered += 1;
             continue;
         }
+        if context.preview.is_some() && requests.is_empty() {
+            let mut missing = None;
+            spec.transport.references(|name| {
+                if context.unavailable(name) {
+                    missing = Some(format!("${name}"));
+                }
+                missing.is_some()
+            })?;
+            if let Some(path) = missing {
+                return Err(graph::Error::Dependency(path).into());
+            }
+        }
         request.set_node(target);
         if let Some(snapshot) = context.request.snapshot().cloned() {
             request.set_snapshot(snapshot);
@@ -140,15 +152,7 @@ pub(super) async fn items<I: item::Item>(
         .map(|path| value::resolve_path(path, context))
         .transpose()?;
     let rows = source.as_ref().map(value::each);
-    let mut paths = value::ItemPaths::new();
-    for source in edge.vals.values() {
-        if let Some(path) = source.from.as_deref()
-            && path.starts_with("$item")
-            && !paths.contains_key(path)
-        {
-            paths.insert(path, crate::selector::json::item_path(path)?);
-        }
-    }
+    let paths = item_paths(edge)?;
     let count = rows.map_or(1, <[Value]>::len);
     let mut items = Vec::with_capacity(count);
     let downloads = node
@@ -188,6 +192,19 @@ pub(super) async fn items<I: item::Item>(
     Ok((items, invalid))
 }
 
+pub(super) fn item_paths(edge: &graph::edge::Spec) -> Result<value::ItemPaths<'_>, crate::Error> {
+    let mut paths = value::ItemPaths::new();
+    for source in edge.vals.values() {
+        if let Some(path) = source.from.as_deref()
+            && path.starts_with("$item")
+            && !paths.contains_key(path)
+        {
+            paths.insert(path, crate::selector::json::item_path(path)?);
+        }
+    }
+    Ok(paths)
+}
+
 /// 根据 item edge 构造候选 Item，最终校验和提交仍走统一 Item 链。
 pub(super) fn item(
     fields_config: &graph::rules::Fields,
@@ -195,16 +212,45 @@ pub(super) fn item(
     edge: &graph::edge::Spec,
     context: &Context<'_>,
 ) -> Result<item::Values, crate::Error> {
+    item_with(fields_config, config, edge, context, |_, error| Err(error))
+}
+
+pub(super) fn item_with(
+    fields_config: &graph::rules::Fields,
+    config: &item::Config,
+    edge: &graph::edge::Spec,
+    context: &Context<'_>,
+    mut on_error: impl FnMut(&str, crate::Error) -> Result<(), crate::Error>,
+) -> Result<item::Values, crate::Error> {
     let mut fields = IndexMap::new();
     let schema_fields = config.schema_fields().map_err(crate::Error::Item)?;
     for name in schema_fields.keys() {
-        let value = match edge.vals.get(name) {
-            Some(source) => value::resolve_optional(source, context)?,
-            None => context
+        let resolved = match edge.vals.get(name) {
+            Some(source) => value::resolve_optional(source, context),
+            None if context
+                .preview
+                .is_some_and(|node| node.binds.contains_key(name)) =>
+            {
+                value::resolve_optional_path(&format!("$binds.{name}"), context)
+            }
+            None if context
+                .preview
+                .is_some_and(|node| node.fields.contains_key(name)) =>
+            {
+                value::resolve_optional_path(&format!("$fields.{name}"), context)
+            }
+            None => Ok(context
                 .binds
                 .get(name)
                 .or_else(|| context.fields.get(name))
-                .cloned(),
+                .cloned()),
+        };
+        let value = match resolved {
+            Ok(value) => value,
+            Err(error) => {
+                on_error(name, error)?;
+                continue;
+            }
         };
         let Some(value) = value.filter(|v| !v.is_null()) else {
             continue;
