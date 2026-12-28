@@ -305,16 +305,19 @@ impl downloader::Download for TestDownload {
         Ok(())
     }
 
-    async fn fetch(
+    fn fetch(
         &self,
         request: crate::net::Request,
-    ) -> Result<crate::net::Response, downloader::Error> {
-        self.fetches.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::net::Response::new(
-            request,
-            crate::net::StatusCode(200),
-            bytes::Bytes::new(),
-        ))
+    ) -> impl futures_util::Stream<Item = Result<crate::net::Response, downloader::Error>> + Send
+    {
+        futures_util::stream::once(async move {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::net::Response::new(
+                request,
+                crate::net::StatusCode(200),
+                bytes::Bytes::new(),
+            ))
+        })
     }
 }
 
@@ -336,8 +339,8 @@ impl engine::contract::Execute for TestExecutor {
         &self,
         _request: crate::net::Request,
         _response: crate::net::Response,
-    ) -> Result<(), crate::Error> {
-        Ok(())
+    ) -> Result<Vec<serde_json::Value>, crate::Error> {
+        Ok(Vec::new())
     }
 }
 
@@ -488,11 +491,12 @@ impl downloader::Download for FailingDownload {
         ))
     }
 
-    async fn fetch(
+    fn fetch(
         &self,
         _request: crate::net::Request,
-    ) -> Result<crate::net::Response, downloader::Error> {
-        unreachable!()
+    ) -> impl futures_util::Stream<Item = Result<crate::net::Response, downloader::Error>> + Send
+    {
+        futures_util::stream::once(async move { unreachable!() })
     }
 }
 
@@ -1005,23 +1009,26 @@ async fn unsupported_mode_stops_load_and_drains_the_active_claim_before_release(
         async fn close(&self) -> Result<(), downloader::Error> {
             Ok(())
         }
-        async fn fetch(
+        fn fetch(
             &self,
             request: crate::Request,
-        ) -> Result<crate::Response, downloader::Error> {
-            self.calls.lock().unwrap().push(request.id.clone());
-            if request.id == "running" {
-                self.running.notify_one();
-                self.finish.notified().await;
-                return Ok(crate::Response::new(
-                    request,
-                    crate::net::StatusCode(200),
-                    "ok",
-                ));
-            }
-            self.running.notified().await;
-            self.claiming.notified().await;
-            Err(downloader::Error::UnsupportedMode("browser".into()))
+        ) -> impl futures_util::Stream<Item = Result<crate::Response, downloader::Error>> + Send
+        {
+            futures_util::stream::once(async move {
+                self.calls.lock().unwrap().push(request.id.clone());
+                if request.id == "running" {
+                    self.running.notify_one();
+                    self.finish.notified().await;
+                    return Ok(crate::Response::new(
+                        request,
+                        crate::net::StatusCode(200),
+                        "ok",
+                    ));
+                }
+                self.running.notified().await;
+                self.claiming.notified().await;
+                Err(downloader::Error::UnsupportedMode("browser".into()))
+            })
         }
     }
     let claiming = Arc::new(Notify::new());
@@ -1113,23 +1120,26 @@ async fn shutdown_during_backoff_finishes_retries_before_close() {
             Ok(())
         }
 
-        async fn fetch(
+        fn fetch(
             &self,
             request: crate::Request,
-        ) -> Result<crate::Response, downloader::Error> {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push((request.id.clone(), Instant::now()));
-            let status = if calls.len() == 1 {
-                self.first.notify_one();
-                503
-            } else {
-                self.last_status
-            };
-            Ok(crate::Response::new(
-                request,
-                crate::net::StatusCode(status),
-                "body",
-            ))
+        ) -> impl futures_util::Stream<Item = Result<crate::Response, downloader::Error>> + Send
+        {
+            futures_util::stream::once(async move {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((request.id.clone(), Instant::now()));
+                let status = if calls.len() == 1 {
+                    self.first.notify_one();
+                    503
+                } else {
+                    self.last_status
+                };
+                Ok(crate::Response::new(
+                    request,
+                    crate::net::StatusCode(status),
+                    "body",
+                ))
+            })
         }
     }
 

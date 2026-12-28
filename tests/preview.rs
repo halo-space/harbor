@@ -413,13 +413,18 @@ impl downloader::Download for Fetch {
         self.0.lock().unwrap().push("close".into());
         Ok(())
     }
-    async fn fetch(&self, request: Request) -> Result<Response, downloader::Error> {
-        self.0.lock().unwrap().push(request.node_key().into());
-        let body = match request.node_key() {
-            "index" => r#"<a href="/detail">001</a><a href="/skip">002</a>"#,
-            _ => "<h1>Fund</h1>",
-        };
-        Ok(Response::new(request, StatusCode(200), body))
+    fn fetch(
+        &self,
+        request: Request,
+    ) -> impl futures_util::Stream<Item = Result<Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            self.0.lock().unwrap().push(request.node_key().into());
+            let body = match request.node_key() {
+                "index" => r#"<a href="/detail">001</a><a href="/skip">002</a>"#,
+                _ => "<h1>Fund</h1>",
+            };
+            Ok(Response::new(request, StatusCode(200), body))
+        })
     }
 }
 

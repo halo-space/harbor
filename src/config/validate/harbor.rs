@@ -87,6 +87,11 @@ pub(super) fn check(
             spec.scroll.as_ref(),
             valid_start_template,
         )?;
+        if let Some(scroll) = &spec.scroll {
+            scroll
+                .check_node(&graph.nodes[&spec.node])
+                .map_err(config::Error::Message)?;
+        }
     }
     Ok(())
 }

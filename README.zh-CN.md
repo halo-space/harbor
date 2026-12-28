@@ -76,9 +76,9 @@ engine.start().await?;
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.13" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.13" }
+halo = { package = "halo-harbor", version = "=0.4.14" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.14", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.14" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 ```
 

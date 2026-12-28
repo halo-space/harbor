@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use std::time::Duration;
 
 use halo_harbor_contrib::browser::RedisCookieStore;
@@ -18,7 +19,13 @@ async fn mixed_downloader_accepts_a_redis_cookie_store() {
         .unwrap()
         .with_mode(harbor::net::Mode::Browser)
         .with_method(harbor::net::Method::Post);
-    let error = downloader.fetch(request).await.unwrap_err();
+    let error = downloader
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
     assert!(error.to_string().contains("only supports GET"));
     downloader.close().await.unwrap();
 }

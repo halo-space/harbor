@@ -54,14 +54,20 @@ where
     fn validate(&self, request: &net::Request) -> Result<(), crate::Error> {
         let snapshot = trace(request)?;
         if let Some(config) = snapshot.dsl.as_ref() {
-            if !config.graph.nodes.contains_key(request.node_key()) {
+            let Some(node) = config.graph.nodes.get(request.node_key()) else {
                 return Err(crate::Error::message(format!(
                     "rules node does not exist: {}",
                     request.node_key()
                 )));
+            };
+            if let Some(scroll) = &request.scroll {
+                scroll.check_node(node).map_err(crate::Error::message)?;
             }
             Ok(())
         } else {
+            if request.scroll.as_ref().is_some_and(|s| s.key.is_some()) {
+                return Err(crate::Error::message("scroll.key requires a Rules node"));
+            }
             self.validate_code(request)
         }
     }
@@ -70,7 +76,7 @@ where
         &self,
         request: net::Request,
         response: net::Response,
-    ) -> impl Future<Output = Result<(), crate::Error>> + Send {
+    ) -> impl Future<Output = Result<Vec<serde_json::Value>, crate::Error>> + Send {
         #[cfg(feature = "ai")]
         let response = {
             let mut response = response;
@@ -82,7 +88,8 @@ where
         async move {
             let snapshot = trace(&request)?.clone();
             let Some(config) = snapshot.dsl.as_ref() else {
-                return Self::parse_code(spider.as_ref(), &request, response).await;
+                Self::parse_code(spider.as_ref(), &request, response).await?;
+                return Ok(Vec::new());
             };
 
             crate::engine::rules::executor::execute(

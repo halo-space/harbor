@@ -383,11 +383,12 @@ mod tests {
             Ok(())
         }
 
-        async fn fetch(
+        fn fetch(
             &self,
             _request: crate::net::Request,
-        ) -> Result<crate::net::Response, downloader::Error> {
-            panic!("download exploded")
+        ) -> impl futures_util::Stream<Item = Result<crate::net::Response, downloader::Error>> + Send
+        {
+            futures_util::stream::once(async move { panic!("download exploded") })
         }
     }
 
@@ -404,12 +405,15 @@ mod tests {
             Ok(())
         }
 
-        async fn fetch(
+        fn fetch(
             &self,
             _request: crate::net::Request,
-        ) -> Result<crate::net::Response, downloader::Error> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Err(downloader::Error::UnsupportedMode("browser".to_string()))
+        ) -> impl futures_util::Stream<Item = Result<crate::net::Response, downloader::Error>> + Send
+        {
+            futures_util::stream::once(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Err(downloader::Error::UnsupportedMode("browser".to_string()))
+            })
         }
     }
 
@@ -431,8 +435,8 @@ mod tests {
             &self,
             _request: crate::net::Request,
             _response: crate::net::Response,
-        ) -> Result<(), crate::Error> {
-            Ok(())
+        ) -> Result<Vec<serde_json::Value>, crate::Error> {
+            Ok(Vec::new())
         }
     }
 

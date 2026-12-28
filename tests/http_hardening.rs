@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -69,7 +70,13 @@ async fn request_cannot_raise_the_worker_body_limit() {
         .with_max_body_bytes(8)
         .unwrap();
 
-    let error = http.fetch(request).await.unwrap_err();
+    let error = http
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
 
     assert!(matches!(error, downloader::Error::InvalidConfig(_)));
     assert!(matches!(
@@ -95,7 +102,13 @@ async fn request_can_lower_the_worker_body_limit() {
         .with_max_body_bytes(16)
         .unwrap();
 
-    let error = http.fetch(request).await.unwrap_err();
+    let error = http
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
     server.join().unwrap();
 
     assert!(matches!(
@@ -119,7 +132,10 @@ async fn response_preserves_repeated_and_opaque_header_values() {
 
     let response = downloader::http::Http::new()
         .fetch(Request::new(url).unwrap())
+        .boxed()
+        .next()
         .await
+        .unwrap()
         .unwrap();
     server.join().unwrap();
 
@@ -149,7 +165,10 @@ async fn reqwest_errors_do_not_expose_url_credentials_or_query_values() {
 
     let error = downloader::http::Http::new()
         .fetch(request)
+        .boxed()
+        .next()
         .await
+        .unwrap()
         .unwrap_err();
     let message = error.to_string();
 
@@ -178,7 +197,13 @@ async fn omitted_request_limit_uses_the_worker_body_limit() {
         .with_max_body_bytes(8)
         .unwrap();
 
-    let error = http.fetch(request).await.unwrap_err();
+    let error = http
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
     server.join().unwrap();
 
     assert!(matches!(
@@ -210,7 +235,10 @@ async fn redirects_and_body_streaming_share_one_timeout_budget() {
 
     let error = downloader::http::Http::new()
         .fetch(request)
+        .boxed()
+        .next()
         .await
+        .unwrap()
         .unwrap_err();
     server.join().unwrap();
 
@@ -236,8 +264,14 @@ async fn each_fetch_receives_a_fresh_timeout_budget() {
     request.timeout = Some(80);
     let http = downloader::http::Http::new();
 
-    let first = http.fetch(request.clone()).await.unwrap_err();
-    let second = http.fetch(request).await.unwrap();
+    let first = http
+        .fetch(request.clone())
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
+    let second = http.fetch(request).boxed().next().await.unwrap().unwrap();
     server.join().unwrap();
 
     assert!(matches!(first, downloader::Error::Timeout));

@@ -17,9 +17,9 @@ automatically selecting a different patch version.
 
 ```toml
 [dependencies]
-halo = { package = "halo-harbor", version = "=0.4.13" }
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
-worker = { package = "halo-harbor-worker", version = "=0.5.13" }
+halo = { package = "halo-harbor", version = "=0.4.14" }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.14", features = ["redis"] }
+worker = { package = "halo-harbor-worker", version = "=0.5.14" }
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
 # Item derives and JSON responses.
 serde = { version = "1", features = ["derive"] }
@@ -1494,8 +1494,8 @@ The executable depends directly on `fastrace` to install a Reporter. For a Worke
 ```toml
 [dependencies]
 fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
-halo = { package = "halo-harbor", version = "=0.4.13" }
-worker = { package = "halo-harbor-worker", version = "=0.5.13", features = ["runtime-tracing"] }
+halo = { package = "halo-harbor", version = "=0.4.14" }
+worker = { package = "halo-harbor-worker", version = "=0.5.14", features = ["runtime-tracing"] }
 ```
 
 The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`
@@ -1754,23 +1754,50 @@ For a custom `CookieStore`, implement `async fn load` and `async fn save` direct
 `#[async_trait]`. The async methods of `Scheduler`, `Init`, `Download`, `Store`, and `Spider`
 also use native Rust syntax.
 
-Browser Requests may also configure generic page scrolling:
+For a virtual list with a fixed height, set `scroll.key` on `spider.start` or
+`graph.edges[].request` to a business identifier extracted by the target node:
 
 ```yaml
 spider:
+  name: article_list
   start:
     - node: list
       url: https://example.com/list
       download_mode: browser
       scroll:
+        key: "$fields.links"
         max_rounds: 10
         wait_ms: 500
         stable_rounds: 2
       block_resources: [image, font, media]
+graph:
+  nodes:
+    list:
+      fields:
+        links:
+          extractors:
+            - kind: css
+              expr: "article a::attr(href)"
 ```
 
-`max_rounds` limits scroll attempts, `wait_ms` waits after each scroll, and `stable_rounds` stops when
-the document height has not grown for that many rounds. Without `scroll`, Browser performs one navigation.
+The initial render and every scroll after `wait_ms` each yield the full current DOM. The next scroll
+waits for processing of the previous response. The final stable render is parsed too. `max_rounds`
+excludes the initial render: the example parses up to 11 responses but settles one Request.
+`timeout` covers the visit; `max_body_bytes` applies to each DOM. `preview(request)` shows the last render inspected.
+
+- Set `key` to `$fields.name` or `$binds.name`, yielding a scalar ID or array of IDs. Nulls and
+  blank strings are ignored; objects and nested arrays are invalid. The initial render sets the baseline.
+  Stop after `stable_rounds` consecutive scrolls with no new IDs across this visit. A new ID resets
+  the counter. Reappearing IDs are not new.
+- Without `key`, stop after `stable_rounds` consecutive scrolls without height growth. Code-mode
+  scrolling uses height. Without `scroll`, Browser yields one response.
+- Scroll keys do not deduplicate outputs. Use `before_scheduler.dedup` on detail Requests or
+  `before_item.dedup` for Items. See `examples/rules-x-profile.yaml`.
+
+When implementing `Download`, return `impl Stream<Item = Result<Response, downloader::Error>> + Send`
+from `fetch`. Use `futures_util::stream::once(async move { ... })` for a single response.
+Poll on demand and drop the stream when stopping early.
+
 `scroll` is Browser-only; HTTP rejects it during configuration or download rather than silently ignoring it.
 HTML next-page links remain ordinary Rules pagination: extract the link with a CSS field and create the
 next Request through `when` and a Request edge. API pagination uses the same edge flow with JSON fields.

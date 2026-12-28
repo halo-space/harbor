@@ -20,13 +20,18 @@ impl downloader::Download for Download {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        assert!(!request.headers.contains("traceparent"));
-        Ok(net::Response::new(
-            request,
-            net::StatusCode(200),
-            Bytes::from_static(b"ok"),
-        ))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            assert!(!request.headers.contains("traceparent"));
+            Ok(net::Response::new(
+                request,
+                net::StatusCode(200),
+                Bytes::from_static(b"ok"),
+            ))
+        })
     }
 }
 

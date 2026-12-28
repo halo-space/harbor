@@ -344,6 +344,7 @@ graph:
             net::Resource::Image,
         ]);
         request.scroll = Some(net::Scroll {
+            key: Some("$fields.links".into()),
             max_rounds: 3,
             wait_ms: 100,
             stable_rounds: 1,
@@ -394,6 +395,7 @@ graph:
         assert_eq!(
             restored.scroll,
             Some(net::Scroll {
+                key: Some("$fields.links".into()),
                 max_rounds: 3,
                 wait_ms: 100,
                 stable_rounds: 1,

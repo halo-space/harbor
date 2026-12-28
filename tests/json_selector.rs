@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use std::collections::HashSet;
 
 use halo::harbor::downloader::{Download, http::Http};
@@ -17,7 +18,13 @@ async fn eastmoney_json_selector_smoke() {
         .unwrap()
         .with_max_body_bytes(1024 * 1024);
     request.timeout = Some(10_000);
-    let response = Http::new().fetch(request).await.unwrap();
+    let response = Http::new()
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
 
     assert!((200..300).contains(&response.status.0));
     assert!(

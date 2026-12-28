@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -165,23 +166,54 @@ impl<S, D: downloader::Download, P, O> Rules<S, D, P, O> {
             .map_err(crate::Error::message)?;
 
         let downloader = &self.engine.downloader;
-        let result = match downloader.open().await {
+        match downloader.open().await {
             Ok(()) => {
-                let result = downloader.fetch(request.clone()).await;
-                feedback.report(&result).await;
-                result
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = downloader.close().await {
-            output.errors.push(Error::new("close", error));
-        }
-        match result {
-            Ok(response) => {
-                self.inspect(&registry, &request, response, &mut output)
-                    .await
+                let mut feedback = Some(feedback);
+                let mut progress = crate::engine::request::Progress::default();
+                let mut responses = std::pin::pin!(downloader.fetch(request.clone()));
+                while let Some(result) = responses.next().await {
+                    if let Some(feedback) = feedback.take() {
+                        feedback.report(&result).await;
+                    }
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(error) => {
+                            output.errors.push(Error::new("download", error));
+                            break;
+                        }
+                    };
+                    // A preview describes one render: retain only the last inspected one.
+                    output = Preview {
+                        node: output.node,
+                        ..Preview::default()
+                    };
+                    self.inspect(&registry, &request, response, &mut output)
+                        .await;
+                    if !output.errors.is_empty() {
+                        break;
+                    }
+                    match executor::scroll_keys(&request, &output.fields, &output.binds) {
+                        Ok(keys) => {
+                            if progress.finished(&request, keys) {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            output.errors.push(Error::new("scroll", error));
+                            break;
+                        }
+                    }
+                }
+                if feedback.is_some() {
+                    output
+                        .errors
+                        .push(Error::new("download", "downloader returned no response"));
+                }
             }
             Err(error) => output.errors.push(Error::new("download", error)),
+        }
+        if let Err(error) = downloader.close().await {
+            output.errors.push(Error::new("close", error));
         }
         Ok(output)
     }
@@ -215,6 +247,11 @@ impl<S, D, P, O> Rules<S, D, P, O> {
                 "rules node does not exist: {}",
                 request.node_key()
             )));
+        }
+        if let Some(scroll) = &request.scroll {
+            scroll
+                .check_node(&self.config.graph.nodes[request.node_key()])
+                .map_err(crate::Error::message)?;
         }
         let config = &self.config;
         if request.task_id.is_empty() {

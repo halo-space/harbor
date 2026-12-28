@@ -24,13 +24,13 @@ cargo run -p examples --bin rules
 ```toml
 [dependencies]
 # Harbor 核心公共入口提供 Engine、Request、Response、Item 和 Rules。
-halo = { package = "halo-harbor", version = "=0.4.13" }
+halo = { package = "halo-harbor", version = "=0.4.14" }
 
 # 下方 Worker 示例使用 Redis 调度器和配置队列。
-halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.13", features = ["redis"] }
+halo_harbor_contrib = { package = "halo-harbor-contrib", version = "=0.7.14", features = ["redis"] }
 
 # 常驻 Worker 封装；本地代码模式可不依赖它。
-worker = { package = "halo-harbor-worker", version = "=0.5.13" }
+worker = { package = "halo-harbor-worker", version = "=0.5.14" }
 
 # macros 提供 #[macros::harbor] 和 #[derive(macros::Item)]。
 macros = { package = "halo-harbor-macros", version = "=0.2.0" }
@@ -1195,8 +1195,8 @@ graph:
           from: "$fields.next_href"
 ```
 
-`scroll` 不是通用分页配置。它只属于 Browser Downloader，用于触发页面滚动并等待动态 DOM
-继续增长；接口分页、下一页链接和页码分页仍然通过字段、绑定、条件和 Request edge 完成。
+`scroll` 只用于 Browser 页面滚动。接口分页、下一页链接和页码分页仍然通过字段、绑定、
+条件和 Request edge 完成。
 
 ## 9. Item Schema
 
@@ -1538,25 +1538,48 @@ spider:
       wait_selector: "main.content"
 ```
 
-Browser 第一版支持 GET 页面导航、渲染后的 DOM、Cookie Session 复用、CSS 等待和页面滚动：
+Browser 支持 GET 页面导航、渲染后的 DOM、Cookie Session 复用、CSS 等待和页面滚动。
+对高度不变、内容轮换的列表，在 `spider.start` 或 `graph.edges[].request` 的 `scroll.key`
+中指定目标节点的业务标识，例如文章链接：
 
 ```yaml
 spider:
+  name: article_list
   start:
     - node: list
       url: "https://example.com/list"
       download_mode: browser
       scroll:
+        key: "$fields.links"
         max_rounds: 10
         wait_ms: 500
         stable_rounds: 2
       block_resources: [image, font, media]
+graph:
+  nodes:
+    list:
+      fields:
+        links:
+          extractors:
+            - kind: css
+              expr: "article a::attr(href)"
 ```
 
-`max_rounds` 是最多滚动次数，`wait_ms` 是每次滚动后的等待时间，`stable_rounds` 是页面高度
-连续不增长后停止所需的次数。未配置 `scroll` 时只导航一次。`scroll` 只能与
-`download_mode: browser` 一起使用；HTTP 配置了 `scroll` 会直接校验失败。Browser 第一版仍不支持
-在 Rules 中配置点击、表单操作或多 Tab 流程。
+首屏渲染完成后产出第一份完整 DOM。之后每次滚动等待 `wait_ms` 再产出当前完整 DOM。
+当前响应处理完再滚动，最后一轮也会解析。
+`max_rounds` 不含首屏，示例最多解析 11 次，只结算一个 Request。`timeout` 限制整次抓取，
+`max_body_bytes` 分别限制每份 DOM。`preview(request)` 仅返回最后检查的一轮结果。
+
+- 配置 `key`：可引用当前节点的 `$fields.名称` 或 `$binds.名称`，取单个标识或标识数组。
+  忽略 null 和空白字符串，不接受对象或嵌套数组。首屏建立基准，之后连续 `stable_rounds`
+  轮没有新增标识就停止。发现新标识会清零计数；本次抓取中旧标识消失后再出现不算新增。
+- 省略 `key`：连续 `stable_rounds` 轮页面高度不增长就停止。省略 `scroll` 时只产出一条响应。
+- 滚动判断不会过滤数据。要避免重复提交，请给详情 Request 配置 `before_scheduler.dedup`，
+  或给直接产出 Item 的节点配置 `before_item.dedup`。完整示例见 `examples/rules-x-profile.yaml`。
+
+HTTP 不能配置 `scroll`。Rust 代码模式使用高度判断。自定义 `Download` 时，`fetch` 返回
+`impl Stream<Item = Result<Response, downloader::Error>> + Send`；单响应可用
+`futures_util::stream::once(async move { ... })`。直接消费流时按需获取下一条，提前停止时释放流。
 
 在 `spider.start` 或 `graph.edges[].request` 中设置 `block_resources`，只影响这一条 Browser
 请求的页面加载和滚动，不影响登录步骤、后续请求或 Item 附件下载。不配置时不屏蔽任何资源。

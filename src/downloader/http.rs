@@ -163,27 +163,32 @@ impl downloader::Download for Http {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        if request.mode == net::Mode::Browser {
-            return Err(downloader::Error::UnsupportedMode(
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            if request.mode == net::Mode::Browser {
+                return Err(downloader::Error::UnsupportedMode(
                 "HTTP Downloader cannot navigate a browser request; enable the `browser` feature and use the Browser Downloader".into(),
             ));
-        }
-        net::Mode::Http
-            .validate_request(&request)
-            .map_err(downloader::Error::InvalidConfig)?;
-        let body_limit = self.body_limit(&request)?;
-        let timeout = request.timeout.unwrap_or(net::TIMEOUT_MILLIS);
-        let deadline = tokio::time::Instant::now()
-            .checked_add(Duration::from_millis(timeout))
-            .ok_or_else(|| {
-                downloader::Error::InvalidConfig(
-                    "Request timeout exceeds the supported duration".to_string(),
-                )
-            })?;
-        tokio::time::timeout_at(deadline, self.download(request, body_limit))
-            .await
-            .map_err(|_| downloader::Error::Timeout)?
+            }
+            net::Mode::Http
+                .validate_request(&request)
+                .map_err(downloader::Error::InvalidConfig)?;
+            let body_limit = self.body_limit(&request)?;
+            let timeout = request.timeout.unwrap_or(net::TIMEOUT_MILLIS);
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(timeout))
+                .ok_or_else(|| {
+                    downloader::Error::InvalidConfig(
+                        "Request timeout exceeds the supported duration".to_string(),
+                    )
+                })?;
+            tokio::time::timeout_at(deadline, self.download(request, body_limit))
+                .await
+                .map_err(|_| downloader::Error::Timeout)?
+        })
     }
 }
 
@@ -273,6 +278,7 @@ fn validate_redirect(target: &url::Url) -> Result<(), downloader::Error> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, mpsc};
@@ -310,7 +316,13 @@ mod tests {
         let request = net::Request::new("https://example.com")
             .unwrap()
             .with_wait_selector("#app");
-        let error = Http::new().fetch(request).await.unwrap_err();
+        let error = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error, downloader::Error::InvalidConfig(message)
             if message.contains("wait_selector")));
     }
@@ -320,7 +332,13 @@ mod tests {
         let request = net::Request::new("https://example.com")
             .unwrap()
             .with_block_resources([net::Resource::Image]);
-        let error = Http::new().fetch(request).await.unwrap_err();
+        let error = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error, downloader::Error::InvalidConfig(message)
             if message.contains("block_resources")));
     }
@@ -330,7 +348,13 @@ mod tests {
         let request = net::Request::new("https://example.com")
             .unwrap()
             .with_scroll(net::Scroll::default());
-        let error = Http::new().fetch(request).await.unwrap_err();
+        let error = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
 
         assert!(matches!(
             error,
@@ -468,7 +492,13 @@ mod tests {
         request.headers.try_set("cookie", "manual=old").unwrap();
         request.cookies.insert(&request_url, "sid", "1").unwrap();
 
-        let response = Http::new().fetch(request).await.unwrap();
+        let response = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
         let raw_request = request_rx.recv().unwrap().to_ascii_lowercase();
         server.join().unwrap();
 
@@ -496,7 +526,10 @@ mod tests {
 
         let response = Http::new()
             .fetch(net::Request::new(base_url).unwrap())
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap();
         server.join().unwrap();
 
@@ -540,7 +573,10 @@ mod tests {
 
         let response = Http::new()
             .fetch(net::Request::new(format!("{base_url}/start")).unwrap())
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap();
         server.join().unwrap();
 
@@ -565,7 +601,10 @@ mod tests {
 
         let response = Http::new()
             .fetch(net::Request::new(format!("{base_url}/cached")).unwrap())
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap();
         server.join().unwrap();
 
@@ -591,7 +630,13 @@ mod tests {
             .unwrap()
             .with_body(net::Body::Text("query".to_string()));
 
-        Http::new().fetch(request).await.unwrap();
+        Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
         server.join().unwrap();
         let request = request_rx.recv().unwrap();
 
@@ -627,9 +672,9 @@ mod tests {
             .unwrap()
             .with_body(net::Body::Text("body".into()));
         let http = Http::new();
-        let response = http.fetch(request).await.unwrap();
+        let response = http.fetch(request).boxed().next().await.unwrap().unwrap();
         let next = response.follow("/detail").unwrap();
-        http.fetch(next).await.unwrap();
+        http.fetch(next).boxed().next().await.unwrap().unwrap();
         let (post, get) = server.join().unwrap();
         assert_eq!(header(&post, "content-length"), Some("4"));
         assert!(get.starts_with("GET /detail HTTP/1.1\r\n"));
@@ -667,7 +712,13 @@ mod tests {
             .unwrap()
             .with_body(net::Body::Text("body".to_string()));
 
-        let response = Http::new().fetch(request).await.unwrap();
+        let response = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
         let follow = response.follow("/detail").unwrap();
         server.join().unwrap();
         let first = request_rx.recv().unwrap();
@@ -714,7 +765,10 @@ mod tests {
 
         let response = Http::new()
             .fetch(net::Request::new(format!("{base_url}/start")).unwrap())
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap();
         server.join().unwrap();
         let redirected = request_rx.recv().unwrap().to_ascii_lowercase();
@@ -749,7 +803,13 @@ mod tests {
         let mut request = net::Request::new(source_url).unwrap();
         request.set_allowed_domains(vec!["127.0.0.1".to_string()]);
 
-        let error = Http::new().fetch(request).await.unwrap_err();
+        let error = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
         server.join().unwrap();
 
         assert!(matches!(error, downloader::Error::DisallowedRedirect(_)));
@@ -775,7 +835,10 @@ mod tests {
 
         let error = Http::new()
             .fetch(net::Request::new(base_url).unwrap())
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap_err();
         server.join().unwrap();
 
@@ -820,7 +883,13 @@ mod tests {
         request.cookies.insert(&request_url, "sid", "1").unwrap();
         request.set_allowed_domains(vec!["127.0.0.1".to_string(), "localhost".to_string()]);
 
-        Http::new().fetch(request).await.unwrap();
+        Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
         source_server.join().unwrap();
         target_server.join().unwrap();
         let redirected = request_rx.recv().unwrap().to_ascii_lowercase();
@@ -841,10 +910,12 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let request = net::Request::new(base_url).unwrap().with_timeout(500);
 
-        let error = tokio::time::timeout(Duration::from_secs(5), Http::new().fetch(request))
-            .await
-            .expect("fetch did not enforce the Request timeout")
-            .unwrap_err();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            Http::new().fetch(request).boxed().next().await.unwrap()
+        })
+        .await
+        .expect("fetch did not enforce the Request timeout")
+        .unwrap_err();
         assert!(matches!(error, downloader::Error::Timeout));
         listener.accept().expect("client never connected");
     }
@@ -862,7 +933,10 @@ mod tests {
 
         let error = Http::new()
             .fetch(net::Request::new(base_url).unwrap())
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap_err();
         server.join().unwrap();
 
@@ -886,7 +960,10 @@ mod tests {
         let target = "http://origin.invalid/article?id=7";
         let response = Http::new()
             .fetch(through_proxy(target, &proxy_url))
+            .boxed()
+            .next()
             .await
+            .unwrap()
             .unwrap();
         server.join().unwrap();
         let request = request_rx.recv().unwrap();
@@ -924,8 +1001,8 @@ mod tests {
             }
         });
 
-        http.fetch(user).await.unwrap();
-        http.fetch(admin).await.unwrap();
+        http.fetch(user).boxed().next().await.unwrap().unwrap();
+        http.fetch(admin).boxed().next().await.unwrap().unwrap();
         server.join().unwrap();
         let user_request = request_rx.recv().unwrap();
         let admin_request = request_rx.recv().unwrap();
@@ -976,7 +1053,13 @@ mod tests {
             "second.invalid".to_string(),
         ]);
 
-        let response = Http::new().fetch(request).await.unwrap();
+        let response = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
         server.join().unwrap();
         let first = request_rx.recv().unwrap();
         let second = request_rx.recv().unwrap();
@@ -1030,7 +1113,13 @@ mod tests {
             "api.example.test".to_string(),
         ]);
 
-        let response = Http::new().fetch(request).await.unwrap();
+        let response = Http::new()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
         server.join().unwrap();
         let first = request_rx.recv().unwrap();
         let second = request_rx.recv().unwrap();

@@ -85,6 +85,11 @@ pub(super) fn check(config: &graph::Config, item_configured: bool) -> Result<(),
                     request.scroll.as_ref(),
                     |reference| valid_template(reference, &config.nodes[&edge.from]),
                 )?;
+                if let Some(scroll) = &request.scroll {
+                    scroll
+                        .check_node(&config.nodes[&request.node])
+                        .map_err(config::Error::Message)?;
+                }
             }
             graph::edge::Kind::Item => {
                 if edge.request.is_some() {

@@ -141,6 +141,9 @@ pub struct TlsConfig {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scroll {
+    /// Reference to a Rules field or binding holding the list's business keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     #[serde(default = "default_scroll_max_rounds")]
     pub max_rounds: u32,
     #[serde(default = "default_scroll_wait_ms")]
@@ -152,6 +155,7 @@ pub struct Scroll {
 impl Default for Scroll {
     fn default() -> Self {
         Self {
+            key: None,
             max_rounds: default_scroll_max_rounds(),
             wait_ms: default_scroll_wait_ms(),
             stable_rounds: default_scroll_stable_rounds(),
@@ -160,7 +164,31 @@ impl Default for Scroll {
 }
 
 impl Scroll {
+    pub(crate) fn check_node(&self, node: &crate::graph::node::Config) -> Result<(), String> {
+        if let Some(key) = &self.key
+            && !key
+                .strip_prefix("$fields.")
+                .is_some_and(|k| node.fields.contains_key(k))
+            && !key
+                .strip_prefix("$binds.")
+                .is_some_and(|k| node.binds.contains_key(k))
+        {
+            return Err(format!(
+                "scroll.key is not defined on the target node: {key}"
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(key) = &self.key
+            && !key
+                .strip_prefix("$fields.")
+                .or_else(|| key.strip_prefix("$binds."))
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            return Err("scroll.key must reference $fields.name or $binds.name".into());
+        }
         if self.max_rounds == 0 {
             return Err("scroll.max_rounds must be positive".to_string());
         }

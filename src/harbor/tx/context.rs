@@ -21,6 +21,7 @@ pub(crate) struct Submitted {
 pub(crate) struct Context {
     pub(crate) trace: Trace,
     id: String,
+    output_parent: Option<String>,
     version: i64,
     worker_id: String,
     node: String,
@@ -39,6 +40,7 @@ impl Context {
         stats: Arc<stats::Delta>,
         submitted: Option<Arc<Mutex<Submitted>>>,
         attempt: usize,
+        response_index: usize,
     ) -> Self {
         Self {
             trace: Trace {
@@ -47,6 +49,10 @@ impl Context {
                 vals: response.vals.clone(),
             },
             id: request.id.clone(),
+            // Preserve first-response IDs. Later renders have independent occurrence
+            // counters, but retries of the same render must replay identical IDs.
+            output_parent: (response_index != 0)
+                .then(|| format!("{}\0{response_index}", request.id)),
             version: request.version,
             worker_id: request.leased_by.clone(),
             node: request.node_key().to_string(),
@@ -82,6 +88,7 @@ impl Context {
                 vals,
             },
             id: String::new(),
+            output_parent: None,
             version: 0,
             worker_id: String::new(),
             node: String::new(),
@@ -131,14 +138,22 @@ impl Context {
         &self,
         requests: &mut [net::Request],
     ) -> Result<identity::Reservation, crate::Error> {
-        identity::assign(requests, &self.id, &self.occurrences)
+        identity::assign(
+            requests,
+            self.output_parent.as_deref().unwrap_or(&self.id),
+            &self.occurrences,
+        )
     }
 
     pub(crate) fn assign_item_ids(
         &self,
         items: &mut [Box<dyn item::Item>],
     ) -> Result<identity::Reservation, crate::Error> {
-        identity::assign_items(items, &self.id, &self.item_occurrences)
+        identity::assign_items(
+            items,
+            self.output_parent.as_deref().unwrap_or(&self.id),
+            &self.item_occurrences,
+        )
     }
 
     fn submitted(&self) -> Option<std::sync::MutexGuard<'_, Submitted>> {
@@ -241,11 +256,12 @@ pub(crate) async fn scope<T>(
     stats: Arc<stats::Delta>,
     submitted: Option<Arc<Mutex<Submitted>>>,
     attempt: usize,
+    response_index: usize,
     execution: impl Future<Output = T>,
 ) -> T {
     CURRENT
         .scope(
-            Context::new(request, response, stats, submitted, attempt),
+            Context::new(request, response, stats, submitted, attempt, response_index),
             execution,
         )
         .await

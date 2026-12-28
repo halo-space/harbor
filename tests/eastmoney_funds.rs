@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 #[cfg(feature = "browser")]
 use std::collections::HashMap;
 #[cfg(feature = "browser")]
@@ -110,7 +111,13 @@ async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
     let http = Http::new();
     http.open().await.unwrap();
 
-    let ranking_response = http.fetch(ranking_request).await.unwrap();
+    let ranking_response = http
+        .fetch(ranking_request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(ranking_response.status.0, 200);
     assert!(ranking_response.text().unwrap().contains("rankData"));
 
@@ -123,7 +130,10 @@ async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
     let overview_url = format!("https://fundf10.eastmoney.com/jbgk_{}.html", codes[0]);
     let overview_response = http
         .fetch(Request::new(overview_url).unwrap())
+        .boxed()
+        .next()
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(overview_response.status.0, 200);
     assert!(overview_response.text().unwrap().contains("基金全称"));
@@ -232,7 +242,13 @@ async fn real_http_keyword_post_round_trip() {
         .with_header("Content-Type", "application/json")
         .unwrap()
         .with_body(Body::Json(serde_json::json!({"query": "Rust"})));
-    let response = Http::new().fetch(request).await.unwrap();
+    let response = Http::new()
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(response.status.0, 200);
 
     let document: Value = response.json().unwrap();

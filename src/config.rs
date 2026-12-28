@@ -250,6 +250,41 @@ graph:
     }
 
     #[test]
+    #[cfg(feature = "browser")]
+    fn scroll_keys_must_exist_on_the_node_that_parses_the_response() {
+        let yaml = r#"
+spider:
+  name: books
+  start:
+    - {node: index, url: https://example.org, download_mode: browser, scroll: {key: "$fields.urls"}}
+graph:
+  nodes:
+    index:
+      fields:
+        urls: {extractors: [{kind: css, expr: "a::attr(href)"}]}
+    detail:
+      fields:
+        ids: {extractors: [{kind: css, expr: "div::attr(id)"}]}
+      binds:
+        keys: {kind: pipeline, from: "$fields.ids", transforms: [{kind: trim}]}
+  edges:
+    - from: index
+      kind: request
+      request: {node: detail, url: "/detail", download_mode: browser, scroll: {key: "$binds.keys"}}
+"#;
+        Config::from_yaml(yaml).unwrap();
+        for (path, invalid) in [
+            ("$fields.urls", "$fields.ids"),
+            ("$binds.keys", "$fields.urls"),
+            ("$fields.urls", "$vals.url"),
+            ("$fields.urls", ""),
+        ] {
+            let err = Config::from_yaml(&yaml.replace(path, invalid)).unwrap_err();
+            assert!(err.to_string().contains("scroll.key"), "{err}");
+        }
+    }
+
+    #[test]
     fn download_options_are_checked_on_start_and_follow_up_requests() {
         let rules = r#"
 spider:

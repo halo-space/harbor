@@ -7,8 +7,10 @@ pub trait Download: Send + Sync {
 
     fn close(&self) -> impl Future<Output = Result<(), crate::downloader::Error>> + Send;
 
+    /// Poll for the initial response, then for each subsequent render.
+    /// Dropping the stream stops this attempt without requesting another page.
     fn fetch(
         &self,
         request: net::Request,
-    ) -> impl Future<Output = Result<net::Response, crate::downloader::Error>> + Send;
+    ) -> impl futures_util::Stream<Item = Result<net::Response, crate::downloader::Error>> + Send;
 }

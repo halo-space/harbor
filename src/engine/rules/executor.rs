@@ -18,7 +18,7 @@ pub(crate) async fn execute<P>(
     config: &config::Config,
     request: &net::Request,
     response: &net::Response,
-) -> Result<(), crate::Error>
+) -> Result<Vec<serde_json::Value>, crate::Error>
 where
     P: harbor::Spider,
 {
@@ -46,6 +46,7 @@ where
         item: None,
     };
 
+    let keys = scroll_keys(request, &fields, &bind)?;
     let mut requests = Vec::new();
     let mut filtered = Vec::new();
     let mut invalid = 0;
@@ -108,7 +109,41 @@ where
             stats.validate("items", invalid);
         }
     }
-    Ok(())
+    Ok(keys)
+}
+
+pub(super) fn scroll_keys(
+    request: &net::Request,
+    fields: &indexmap::IndexMap<String, serde_json::Value>,
+    binds: &indexmap::IndexMap<String, serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, crate::Error> {
+    use serde_json::Value;
+    let Some(key) = request.scroll.as_ref().and_then(|s| s.key.as_deref()) else {
+        return Ok(Vec::new());
+    };
+    let value = key
+        .strip_prefix("$fields.")
+        .and_then(|name| fields.get(name))
+        .or_else(|| key.strip_prefix("$binds.").and_then(|name| binds.get(name)))
+        .ok_or_else(|| crate::Error::message(format!("undefined scroll.key: {key}")))?;
+    let rows = match value {
+        Value::Array(rows) => rows.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row {
+            Value::Null => continue,
+            Value::String(s) if s.trim().is_empty() => continue,
+            Value::Object(_) | Value::Array(_) => {
+                return Err(crate::Error::message(format!(
+                    "scroll.key {key} must yield scalar keys, not rows"
+                )));
+            }
+            _ => keys.push(row.clone()),
+        }
+    }
+    Ok(keys)
 }
 
 #[cfg(test)]

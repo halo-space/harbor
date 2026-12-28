@@ -63,8 +63,11 @@ impl downloader::Download for Downloader {
         self.http.close().await
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        self.http.fetch(request).await
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        self.http.fetch(request)
     }
 }
 
@@ -89,10 +92,14 @@ impl<C: CookieStore> downloader::Download for Downloader<C> {
         browser_result.and(http_result)
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        use futures_util::StreamExt;
         match request.mode {
-            Mode::Http => self.http.fetch(request).await,
-            Mode::Browser => self.browser.fetch(request).await,
+            Mode::Http => self.http.fetch(request).left_stream(),
+            Mode::Browser => self.browser.fetch(request).right_stream(),
         }
     }
 }
@@ -102,6 +109,7 @@ mod tests {
     use super::*;
     use crate::downloader::Download;
     use crate::net::Mode;
+    use futures_util::StreamExt;
 
     #[cfg(not(feature = "browser"))]
     #[tokio::test]
@@ -110,7 +118,13 @@ mod tests {
             .unwrap()
             .with_mode(Mode::Browser);
         let downloader = Downloader::new().with_http(Http::new());
-        let err = downloader.fetch(request).await.unwrap_err();
+        let err = downloader
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             matches!(err, downloader::Error::UnsupportedMode(message) if message.contains("`browser` feature"))
         );
@@ -120,7 +134,13 @@ mod tests {
     #[tokio::test]
     async fn browser_rejects_http_before_starting_a_session() {
         let request = net::Request::new("https://example.com").unwrap();
-        let error = Browser::default().fetch(request).await.unwrap_err();
+        let error = Browser::default()
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error, downloader::Error::UnsupportedMode(_)));
     }
 
@@ -134,7 +154,13 @@ mod tests {
 
         let downloader = Downloader::new();
         downloader.open().await.unwrap();
-        let error = downloader.fetch(request).await.unwrap_err();
+        let error = downloader
+            .fetch(request)
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err();
 
         assert!(
             matches!(error, downloader::Error::InvalidConfig(message) if message.contains("only supports GET"))

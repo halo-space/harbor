@@ -20,10 +20,10 @@ pub trait Execute: Send + Sync {
     /// 在下载前校验当前 Request 是否能由本执行器处理。
     fn validate(&self, request: &net::Request) -> Result<(), crate::Error>;
 
-    /// 执行代码 handler 或 Rules node 的响应解析逻辑。
+    /// 执行一次解析，返回当前响应提取的滚动 key；未配置时为空。
     fn parse(
         &self,
         request: net::Request,
         response: net::Response,
-    ) -> impl Future<Output = Result<(), crate::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<serde_json::Value>, crate::Error>> + Send;
 }

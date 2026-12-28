@@ -31,6 +31,39 @@ impl Spider for XProfileSpider {
 }
 
 #[tokio::test]
+async fn profiles_use_their_own_scroll_keys_and_deduplicate_detail_requests() {
+    let config = Config::from_yaml(include_str!("../examples/rules-x-profile.yaml")).unwrap();
+    let starts = config
+        .initial_requests("profiles", "run", Default::default())
+        .unwrap();
+    assert_eq!(starts.len(), 3);
+    let rules = engine::Engine::new().with_rules(config);
+    for start in starts {
+        assert_eq!(
+            start.scroll.as_ref().unwrap().key.as_deref(),
+            Some("$binds.post_urls")
+        );
+        let html = r#"<article><a href="/alice/status/1">post</a></article>"#;
+        let output = rules
+            .preview_response(halo::harbor::net::Response::new(
+                start,
+                halo::harbor::net::StatusCode(200),
+                html,
+            ))
+            .await
+            .unwrap();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert_eq!(output.requests.len(), 1);
+        assert!(
+            output.requests[0]
+                .middlewares
+                .iter()
+                .any(|spec| spec.name == "dedup")
+        );
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires a compatible visible ChromeDriver and the public X page"]
 async fn x_profile_rules_fetch_posts_and_items() {
     let webdriver_url = std::env::var("WEBDRIVER_URL")

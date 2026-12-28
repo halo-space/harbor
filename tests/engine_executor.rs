@@ -496,14 +496,19 @@ impl downloader::Download for TestDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        if request.url.contains("/fail") {
-            return Err(downloader::Error::Timeout);
-        }
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            if request.url.contains("/fail") {
+                return Err(downloader::Error::Timeout);
+            }
 
-        let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
-        response.reason = Some("OK".to_string());
-        Ok(response)
+            let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }
 
@@ -797,6 +802,80 @@ graph:
     assert_eq!(stats["detail"].dedup, 1);
 }
 
+#[cfg(feature = "browser")]
+#[tokio::test]
+async fn scroll_keys_are_request_local_and_each_render_keeps_its_own_outputs() {
+    struct Feed;
+
+    impl downloader::Download for Feed {
+        async fn open(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), downloader::Error> {
+            Ok(())
+        }
+        fn fetch(
+            &self,
+            request: net::Request,
+        ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+        {
+            let pages = ["AB", "BC", "A", "D", "C", "A", "unexpected"];
+            futures_util::stream::iter(pages.into_iter().map(move |page| {
+                assert_ne!(page, "unexpected", "polled past the second stable round");
+                let body: String = page.chars().map(|id| format!("<b>{id}</b>")).collect();
+                Ok(net::Response::new(
+                    request.clone(),
+                    net::StatusCode(200),
+                    body,
+                ))
+            }))
+        }
+    }
+
+    let config = halo::harbor::config::Config::from_yaml(r#"
+spider:
+  name: feed
+  start:
+    - {node: index, url: https://example.org/one, download_mode: browser, scroll: {key: "$fields.codes"}}
+    - {node: index, url: https://example.org/two, download_mode: browser, scroll: {key: "$fields.codes"}}
+graph:
+  nodes:
+    index:
+      fields:
+        codes: {extractors: [{kind: css, expr: "b::text"}]}
+  edges:
+    - from: index
+      kind: item
+      vals:
+        title: {value: "same"}
+item:
+  schema:
+    fields:
+      title: {type: string}
+"#).unwrap();
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = engine::Engine::new()
+        .with_rules(config)
+        .with_scheduler(
+            halo::harbor::Memory::new()
+                .with_modes([net::Mode::Browser])
+                .unwrap(),
+        )
+        .with_spider(RulesSpider::new())
+        .with_downloader(Feed)
+        .with_store(ItemIdsStore { ids: ids.clone() })
+        .build();
+    engine.idle().await.unwrap();
+    let scheduler = engine.scheduler();
+    let stats = scheduler.trace_stats(&scheduler.trace_ids()[0]);
+    assert_eq!((stats["index"].total, stats["index"].done), (2, 2));
+    assert_eq!(stats["items"].done, 12);
+    let mut ids = ids.lock().unwrap();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 12);
+}
+
 struct RulesDownload;
 
 impl downloader::Download for RulesDownload {
@@ -808,17 +887,21 @@ impl downloader::Download for RulesDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let body = if request.url.ends_with("/list") {
-            r#"<a class="detail" href="/detail/1">One</a><a class="detail" href="/detail/2">Two</a>"#
-        } else if request.url.ends_with("/funds") {
-            r#"[
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let body = if request.url.ends_with("/list") {
+                r#"<a class="detail" href="/detail/1">One</a><a class="detail" href="/detail/2">Two</a>"#
+            } else if request.url.ends_with("/funds") {
+                r#"[
                 {"url":"/detail/1","code":"001","title":"基金A"},
                 {"url":"/detail/2","code":"002"},
                 {"url":"/detail/3","code":"003","title":"基金C"}
             ]"#
-        } else if request.url.ends_with("/sparse") {
-            r#"<h1>Books</h1>
+            } else if request.url.ends_with("/sparse") {
+                r#"<h1>Books</h1>
                <a class="detail" href="/detail/1">One</a>
                <a class="detail" href="">Blank</a>
                <a class="detail">Missing</a>
@@ -826,14 +909,15 @@ impl downloader::Download for RulesDownload {
                <a class="detail" href="mailto:editor@example.com">Editor</a>
                <a class="detail" href="/preview/2">Preview</a>
                <a class="detail" href="/detail/2" data-code=" B "></a>"#
-        } else if request.url.ends_with("/detail/1") {
-            "<h1> First Book </h1>"
-        } else {
-            "<h1> Second Book </h1>"
-        };
-        let mut response = net::Response::new(request, net::StatusCode(200), body);
-        response.reason = Some("OK".to_string());
-        Ok(response)
+            } else if request.url.ends_with("/detail/1") {
+                "<h1> First Book </h1>"
+            } else {
+                "<h1> Second Book </h1>"
+            };
+            let mut response = net::Response::new(request, net::StatusCode(200), body);
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }
 
@@ -856,21 +940,26 @@ impl downloader::Download for KeywordDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let net::Body::Json(body) = &request.body else {
-            return Err(downloader::Error::InvalidConfig(
-                "expected a JSON POST body".to_string(),
-            ));
-        };
-        self.bodies.lock().unwrap().push(body.clone());
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let net::Body::Json(body) = &request.body else {
+                return Err(downloader::Error::InvalidConfig(
+                    "expected a JSON POST body".to_string(),
+                ));
+            };
+            self.bodies.lock().unwrap().push(body.clone());
 
-        let mut response = net::Response::new(
-            request,
-            net::StatusCode(200),
-            r#"{"data":{"items":[{"title":"returned from POST"}]}}"#,
-        );
-        response.reason = Some("OK".to_string());
-        Ok(response)
+            let mut response = net::Response::new(
+                request,
+                net::StatusCode(200),
+                r#"{"data":{"items":[{"title":"returned from POST"}]}}"#,
+            );
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }
 
@@ -1819,11 +1908,16 @@ impl downloader::Download for MediaDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        Ok(response(
-            request,
-            r#"<img src="../cover.JPG#preview" width="640" height="480" alt="Cover">"#,
-        ))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            Ok(response(
+                request,
+                r#"<img src="../cover.JPG#preview" width="640" height="480" alt="Cover">"#,
+            ))
+        })
     }
 }
 
@@ -1840,14 +1934,19 @@ impl downloader::Download for AttachmentPageDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        Ok(response(
-            request,
-            &format!(
-                r#"<img src="{}" width="640" height="480" alt="Cover">"#,
-                self.source
-            ),
-        ))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            Ok(response(
+                request,
+                &format!(
+                    r#"<img src="{}" width="640" height="480" alt="Cover">"#,
+                    self.source
+                ),
+            ))
+        })
     }
 }
 
@@ -2285,13 +2384,18 @@ impl downloader::Download for PagingDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let body = if request.url.ends_with("/page/1") {
-            r#"<a class="next" href="/page/2">Next</a>"#
-        } else {
-            ""
-        };
-        Ok(response(request, body))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let body = if request.url.ends_with("/page/1") {
+                r#"<a class="next" href="/page/2">Next</a>"#
+            } else {
+                ""
+            };
+            Ok(response(request, body))
+        })
     }
 }
 
@@ -2387,12 +2491,17 @@ impl downloader::Download for ConcurrentRulesDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_active.fetch_max(active, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        Ok(response(request, ""))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(response(request, ""))
+        })
     }
 }
 
@@ -2453,16 +2562,21 @@ impl downloader::Download for RetryDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        self.attempts
-            .lock()
-            .unwrap()
-            .push((request.version, request.requeue_count));
-        if request.requeue_count == 0 {
-            Err(downloader::Error::Timeout)
-        } else {
-            Ok(response(request, ""))
-        }
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push((request.version, request.requeue_count));
+            if request.requeue_count == 0 {
+                Err(downloader::Error::Timeout)
+            } else {
+                Ok(response(request, ""))
+            }
+        })
     }
 }
 
@@ -2481,12 +2595,17 @@ impl downloader::Download for LifecycleDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        self.calls.lock().unwrap().push("downloader.fetch");
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            self.calls.lock().unwrap().push("downloader.fetch");
 
-        let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
-        response.reason = Some("OK".to_string());
-        Ok(response)
+            let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }
 
@@ -2613,8 +2732,13 @@ impl downloader::Download for FailingCloseDownload {
         ))
     }
 
-    async fn fetch(&self, _request: net::Request) -> Result<net::Response, downloader::Error> {
-        Err(downloader::Error::UnsupportedMode("fetch".to_string()))
+    fn fetch(
+        &self,
+        _request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            Err(downloader::Error::UnsupportedMode("fetch".to_string()))
+        })
     }
 }
 
@@ -2629,8 +2753,13 @@ impl downloader::Download for FailingOpenDownload {
         Ok(())
     }
 
-    async fn fetch(&self, _request: net::Request) -> Result<net::Response, downloader::Error> {
-        Err(downloader::Error::UnsupportedMode("fetch".to_string()))
+    fn fetch(
+        &self,
+        _request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            Err(downloader::Error::UnsupportedMode("fetch".to_string()))
+        })
     }
 }
 
@@ -2648,15 +2777,20 @@ impl downloader::Download for SlowDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_active.fetch_max(active, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        self.active.fetch_sub(1, Ordering::SeqCst);
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
 
-        let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
-        response.reason = Some("OK".to_string());
-        Ok(response)
+            let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }
 

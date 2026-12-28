@@ -1,4 +1,8 @@
+use std::collections::HashSet;
 use std::sync::Arc;
+
+use futures_util::{Stream, StreamExt};
+use serde_json::Value;
 
 use crate::engine::contract::Execute;
 use crate::error::spider::Error as SpiderError;
@@ -8,17 +12,47 @@ use crate::{downloader, middleware, net, scheduler, stats};
 
 pub(super) mod task;
 
+/// Tracks only business keys, never DOMs or middleware deduplication state.
+#[derive(Default)]
+pub(super) struct Progress {
+    seen: HashSet<Value>,
+    stable: u32,
+    started: bool,
+}
+
+impl Progress {
+    pub(super) fn finished(&mut self, request: &net::Request, keys: Vec<Value>) -> bool {
+        let Some(scroll) = request.scroll.as_ref().filter(|s| s.key.is_some()) else {
+            return false;
+        };
+        let previous = self.seen.len();
+        self.seen.extend(keys);
+        if self.started && previous == self.seen.len() {
+            self.stable += 1;
+        } else {
+            self.stable = 0;
+        }
+        self.started = true;
+        self.stable >= scroll.stable_rounds
+    }
+}
+
 async fn download(
     request: &net::Request,
-    downloader: &impl downloader::Download,
+    responses: &mut (impl Stream<Item = Result<net::Response, downloader::Error>> + Unpin),
     registry: &middleware::Registry,
-    feedback: Feedback,
+    feedback: &mut Option<Feedback>,
     attempt: usize,
-) -> Result<middleware::registry::Output<net::Response>, crate::Error> {
+) -> Result<Option<middleware::registry::Output<net::Response>>, crate::Error> {
     let fetch = async {
         crate::trace::record_http_method(&request.method);
-        let result = downloader.fetch(request.clone()).await;
-        feedback.report(&result).await;
+        let Some(result) = responses.next().await else {
+            return Ok(None);
+        };
+        // Scrolling is not another network admission.
+        if let Some(feedback) = feedback.take() {
+            feedback.report(&result).await;
+        }
         let response = result?;
         crate::trace::record_http_status(response.status);
         if response.vals.get("topic") != request.vals.get("topic") {
@@ -26,10 +60,13 @@ async fn download(
                 "downloader must preserve vals.topic".to_string(),
             ));
         }
-        Ok(response)
+        Ok(Some(response))
     };
-    let response =
-        crate::trace::operation("downloader.fetch", Some(attempt), fetch, |_| "download").await?;
+    let Some(response) =
+        crate::trace::operation("downloader.fetch", Some(attempt), fetch, |_| "download").await?
+    else {
+        return Ok(None);
+    };
     let after_download = async {
         registry
             .after_download(response)
@@ -46,6 +83,7 @@ async fn download(
         crate::trace::error_class,
     )
     .await
+    .map(Some)
 }
 
 /// 执行一条已领取 Request 的完整下载与解析生命周期。
@@ -64,7 +102,7 @@ where
     executor.validate(claimed)?;
 
     let mut download_attempt = 0;
-    let (request, response) = loop {
+    loop {
         // Each attempt acquires its own rate limit without stacking transport changes.
         let before_download = async {
             registry
@@ -96,26 +134,69 @@ where
         }
 
         let download_retry = registry.download_retry(&request)?;
-        let error = match download(
-            &request,
-            downloader.as_ref(),
-            &registry,
-            feedback,
-            download_attempt + 1,
-        )
-        .await
-        {
-            Ok(middleware::registry::Output::Continue(response)) => break (request, response),
-            Ok(middleware::registry::Output::Skip { .. })
-            | Err(crate::Error::Download(downloader::Error::DisallowedRedirect(_))) => {
-                stats.filter(claimed.node_key(), 1);
-                return Ok(());
+        let error = {
+            let mut feedback = Some(feedback);
+            let mut responses = std::pin::pin!(downloader.fetch(request.clone()));
+            let mut progress = Progress::default();
+            let mut parsed = false;
+            let mut index = 0;
+            loop {
+                let response = match download(
+                    &request,
+                    &mut responses,
+                    &registry,
+                    &mut feedback,
+                    download_attempt + 1,
+                )
+                .await
+                {
+                    Ok(Some(middleware::registry::Output::Continue(response))) => response,
+                    Ok(Some(middleware::registry::Output::Skip { .. })) => {
+                        index += 1;
+                        continue;
+                    }
+                    Ok(None) if index == 0 => {
+                        break downloader::Error::InvalidConfig(
+                            "downloader returned no response".into(),
+                        );
+                    }
+                    Ok(None) => {
+                        if parsed {
+                            stats.done(claimed.node_key(), 1);
+                        } else {
+                            stats.filter(claimed.node_key(), 1);
+                        }
+                        return Ok(());
+                    }
+                    Err(crate::Error::Download(downloader::Error::DisallowedRedirect(_))) => {
+                        stats.filter(claimed.node_key(), 1);
+                        return Ok(());
+                    }
+                    Err(error @ crate::Error::Download(downloader::Error::UnsupportedMode(_))) => {
+                        return Err(error);
+                    }
+                    Err(crate::Error::Download(error)) => break error,
+                    Err(error) => return Err(error),
+                };
+                let keys = parse(
+                    claimed,
+                    &request,
+                    response,
+                    index,
+                    executor.as_ref(),
+                    &registry,
+                    &stats,
+                )
+                .await?;
+                index += 1;
+                if let Some(keys) = keys {
+                    parsed = true;
+                    if progress.finished(&request, keys) {
+                        stats.done(claimed.node_key(), 1);
+                        return Ok(());
+                    }
+                }
             }
-            Err(error @ crate::Error::Download(downloader::Error::UnsupportedMode(_))) => {
-                return Err(error);
-            }
-            Err(crate::Error::Download(error)) => error,
-            Err(error) => return Err(error),
         };
         if let Some(delay) = download_retry.download_delay(download_attempt, &error) {
             download_attempt += 1;
@@ -138,8 +219,18 @@ where
                 "failed to run download error middleware");
         }
         return Err(crate::Error::Download(error));
-    };
+    }
+}
 
+async fn parse(
+    claimed: &net::Request,
+    request: &net::Request,
+    response: net::Response,
+    index: usize,
+    executor: &impl Execute,
+    registry: &middleware::Registry,
+    stats: &Arc<stats::Delta>,
+) -> Result<Option<Vec<Value>>, crate::Error> {
     let before_parse = async {
         registry
             .before_parse(response)
@@ -155,10 +246,7 @@ where
     .await?
     {
         middleware::registry::Output::Continue(response) => response,
-        middleware::registry::Output::Skip { .. } => {
-            stats.filter(claimed.node_key(), 1);
-            return Ok(());
-        }
+        middleware::registry::Output::Skip { .. } => return Ok(None),
     };
 
     let parse_retry = registry
@@ -176,6 +264,7 @@ where
                 stats.clone(),
                 submitted.clone(),
                 parse_attempt,
+                index,
                 async { executor.parse(request.clone(), response.clone()).await },
             ),
             crate::trace::error_class,
@@ -183,10 +272,7 @@ where
         .await;
 
         match parsing {
-            Ok(()) => {
-                stats.done(claimed.node_key(), 1);
-                return Ok(());
-            }
+            Ok(keys) => return Ok(Some(keys)),
             Err(crate::Error::Spider(SpiderError::RequestRejected(message))) => {
                 return Err(crate::Error::Scheduler(scheduler::Error::Message(message)));
             }
@@ -272,11 +358,17 @@ mod tests {
             Ok(())
         }
 
-        async fn fetch(&self, _request: net::Request) -> Result<net::Response, downloader::Error> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(downloader::Error::DisallowedRedirect(
-                "https://outside.example".to_string(),
-            ))
+        fn fetch(
+            &self,
+            _request: net::Request,
+        ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+        {
+            futures_util::stream::once(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(downloader::Error::DisallowedRedirect(
+                    "https://outside.example".to_string(),
+                ))
+            })
         }
     }
 
@@ -297,15 +389,21 @@ mod tests {
             Ok(())
         }
 
-        async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut response = net::Response::new(
-                request,
-                net::StatusCode(200),
-                bytes::Bytes::from_static(b"<h1>book</h1>"),
-            );
-            response.reason = Some("OK".to_string());
-            Ok(response)
+        fn fetch(
+            &self,
+            request: net::Request,
+        ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+        {
+            futures_util::stream::once(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut response = net::Response::new(
+                    request,
+                    net::StatusCode(200),
+                    bytes::Bytes::from_static(b"<h1>book</h1>"),
+                );
+                response.reason = Some("OK".to_string());
+                Ok(response)
+            })
         }
     }
 
@@ -353,12 +451,12 @@ mod tests {
             &self,
             _request: net::Request,
             _response: net::Response,
-        ) -> Result<(), crate::Error> {
+        ) -> Result<Vec<serde_json::Value>, crate::Error> {
             let attempt = self.parses.fetch_add(1, Ordering::SeqCst);
             if attempt < 2 {
                 Err(crate::selector::Error::Css("temporary".to_string()).into())
             } else {
-                Ok(())
+                Ok(Vec::new())
             }
         }
     }
@@ -379,9 +477,9 @@ mod tests {
             &self,
             _request: net::Request,
             _response: net::Response,
-        ) -> Result<(), crate::Error> {
+        ) -> Result<Vec<serde_json::Value>, crate::Error> {
             self.parses.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(Vec::new())
         }
     }
 
@@ -405,7 +503,7 @@ mod tests {
             &self,
             _request: net::Request,
             _response: net::Response,
-        ) -> Result<(), crate::Error> {
+        ) -> Result<Vec<serde_json::Value>, crate::Error> {
             unreachable!()
         }
     }
@@ -425,6 +523,82 @@ mod tests {
         request.trace_id = "trace-1".to_string();
         request.set_snapshot(Arc::new(crate::trace::Snapshot::code("task-1")));
         request
+    }
+
+    #[tokio::test]
+    async fn a_late_download_error_retries_the_visit_but_skip_only_filters_one_render() {
+        struct Pages(AtomicUsize);
+        impl downloader::Download for Pages {
+            async fn open(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), downloader::Error> {
+                Ok(())
+            }
+            fn fetch(
+                &self,
+                request: net::Request,
+            ) -> impl Stream<Item = Result<net::Response, downloader::Error>> + Send {
+                let status = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    503
+                } else {
+                    200
+                };
+                futures_util::stream::iter(
+                    [(200, "skip"), (200, "keep"), (status, "last")]
+                        .into_iter()
+                        .map(move |(status, body)| {
+                            Ok(net::Response::new(
+                                request.clone(),
+                                net::StatusCode(status),
+                                body,
+                            ))
+                        }),
+                )
+            }
+        }
+        struct Skip;
+        #[async_trait]
+        impl middleware::Middleware for Skip {
+            async fn before_parse(
+                &self,
+                response: net::Response,
+                _: &middleware::Spec,
+            ) -> Result<middleware::Next<net::Response>, middleware::Error> {
+                Ok(if response.body().as_ref() == b"skip" {
+                    middleware::Next::Skip
+                } else {
+                    middleware::Next::Continue(response)
+                })
+            }
+        }
+        let registry = Arc::new(middleware::Registry::new());
+        registry.register("omit", Skip);
+        for (budget, attempts, parses, done) in [(0, 1, 1, false), (1, 2, 3, true)] {
+            let request = claimed("https://example.com")
+                .with_middleware(middleware::Spec::new("omit").hook("before_parse"))
+                .with_retry(budget, [0]);
+            let pages = Arc::new(Pages(AtomicUsize::new(0)));
+            let executor = Arc::new(Executor {
+                parses: AtomicUsize::new(0),
+            });
+            let stats = Arc::new(stats::Delta::default());
+            let result = execute(
+                &request,
+                pages.clone(),
+                executor.clone(),
+                registry.clone(),
+                stats.clone(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), done);
+            assert_eq!(pages.0.load(Ordering::SeqCst), attempts);
+            assert_eq!(executor.parses.load(Ordering::SeqCst), parses);
+            let stats = stats.snapshot();
+            assert_eq!(stats["index"]["done"], i64::from(done));
+            assert_eq!(stats["index"]["download"], i64::from(!done));
+            assert_eq!(stats["index"]["filter"], 0);
+        }
     }
 
     #[tokio::test]
@@ -453,16 +627,19 @@ mod tests {
             async fn close(&self) -> Result<(), downloader::Error> {
                 Ok(())
             }
-            async fn fetch(
+            fn fetch(
                 &self,
                 request: net::Request,
-            ) -> Result<net::Response, downloader::Error> {
-                let code = if request.vals["attempt"] == 0 {
-                    503
-                } else {
-                    200
-                };
-                Ok(net::Response::new(request, net::StatusCode(code), "body"))
+            ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+            {
+                futures_util::stream::once(async move {
+                    let code = if request.vals["attempt"] == 0 {
+                        503
+                    } else {
+                        200
+                    };
+                    Ok(net::Response::new(request, net::StatusCode(code), "body"))
+                })
             }
         }
 
@@ -509,13 +686,16 @@ mod tests {
             async fn close(&self) -> Result<(), downloader::Error> {
                 Ok(())
             }
-            async fn fetch(
+            fn fetch(
                 &self,
                 request: net::Request,
-            ) -> Result<net::Response, downloader::Error> {
-                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
-                let code = self.codes[attempt];
-                Ok(net::Response::new(request, net::StatusCode(code), "body"))
+            ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+            {
+                futures_util::stream::once(async move {
+                    let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                    let code = self.codes[attempt];
+                    Ok(net::Response::new(request, net::StatusCode(code), "body"))
+                })
             }
         }
 
@@ -607,12 +787,15 @@ mod tests {
             async fn close(&self) -> Result<(), downloader::Error> {
                 Ok(())
             }
-            async fn fetch(
+            fn fetch(
                 &self,
                 request: net::Request,
-            ) -> Result<net::Response, downloader::Error> {
-                let request = request.with_val("topic", "untrusted");
-                Ok(net::Response::new(request, net::StatusCode(200), "ok"))
+            ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+            {
+                futures_util::stream::once(async move {
+                    let request = request.with_val("topic", "untrusted");
+                    Ok(net::Response::new(request, net::StatusCode(200), "ok"))
+                })
             }
         }
 
@@ -675,8 +858,12 @@ mod tests {
             async fn close(&self) -> Result<(), downloader::Error> {
                 Ok(())
             }
-            async fn fetch(&self, _: net::Request) -> Result<net::Response, downloader::Error> {
-                Err(downloader::Error::Timeout)
+            fn fetch(
+                &self,
+                _: net::Request,
+            ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send
+            {
+                futures_util::stream::once(async move { Err(downloader::Error::Timeout) })
             }
         }
         let request = claimed("https://example.com")

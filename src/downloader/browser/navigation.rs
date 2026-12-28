@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use thirtyfour::cdp::CdpSession;
 use thirtyfour::prelude::{By, ElementQueryable, WebDriver};
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use super::{SELECTOR_POLL_INTERVAL, cookies, driver_error};
@@ -40,7 +41,8 @@ pub(super) async fn fetch(
     driver: &WebDriver,
     request: net::Request,
     timeout: Duration,
-) -> Result<net::Response, downloader::Error> {
+    frames: &mpsc::Sender<super::Frame>,
+) -> Result<Option<net::Response>, downloader::Error> {
     let url = Url::parse(&request.url)
         .map_err(|error| downloader::Error::InvalidRedirect(error.to_string()))?;
     let headers = headers(driver, &request).await?;
@@ -71,44 +73,83 @@ pub(super) async fn fetch(
 
     // Keep servicing paused navigations while WebDriver waits for the page and its frames.
     let mut document = Document::default();
-    let (body, final_url) = {
-        let mut page = std::pin::pin!(render(driver, &request, timeout));
-        loop {
-            tokio::select! {
-                biased;
-                event = events.next() => {
-                    let event = event.ok_or_else(|| driver_error("browser event stream ended"))?;
-                    let data = &event.params;
-                    let main = data["frameId"] == frame;
-                    if event.method == "Fetch.requestPaused" {
-                        // Subresources share the main frame ID but are not navigations.
-                        if data["resourceType"].as_str().is_some_and(|kind| blocked.contains(&kind)) {
-                            block(&cdp, &data["requestId"]).await?;
-                            continue;
-                        }
-                        let check = if main {
-                            validate_target(&request, &url, overrides.is_some(), &data["request"]["url"])
-                        } else {
-                            Ok(())
-                        };
-                        resume(&cdp, &data["requestId"], check).await?;
-                    } else if main && data["type"] == "Document" {
-                        match event.method.as_str() {
-                            "Network.requestWillBeSent" => {
-                                if data["redirectResponse"].is_object()
-                                    && let Some(target) = data["request"]["url"].as_str() {
-                                    document.redirects.push(target.to_owned());
-                                }
-                                document.status = None;
+    let mut demand = None;
+    let mut previous_height = None;
+    let mut stable = 0;
+    let mut rounds = 0;
+    let last = loop {
+        let page = {
+            let mut page = std::pin::pin!(render(driver, &request, timeout, demand.take()));
+            loop {
+                tokio::select! {
+                    biased;
+                    event = events.next() => {
+                        let event = event.ok_or_else(|| driver_error("browser event stream ended"))?;
+                        let data = &event.params;
+                        let main = data["frameId"] == frame;
+                        if event.method == "Fetch.requestPaused" {
+                            // Subresources share the main frame ID but are not navigations.
+                            if data["resourceType"].as_str().is_some_and(|kind| blocked.contains(&kind)) {
+                                block(&cdp, &data["requestId"]).await?;
+                                continue;
                             }
-                            "Network.responseReceived" => document.received(&data["response"])?,
-                            _ => {}
+                            let check = if main {
+                                validate_target(&request, &url, overrides.is_some(), &data["request"]["url"])
+                            } else {
+                                Ok(())
+                            };
+                            resume(&cdp, &data["requestId"], check).await?;
+                        } else if main && data["type"] == "Document" {
+                            match event.method.as_str() {
+                                "Network.requestWillBeSent" => {
+                                    if data["redirectResponse"].is_object()
+                                        && let Some(target) = data["request"]["url"].as_str() {
+                                        document.redirects.push(target.to_owned());
+                                    }
+                                    document.status = None;
+                                }
+                                "Network.responseReceived" => document.received(&data["response"])?,
+                                _ => {}
+                            }
                         }
                     }
+                    result = &mut page => break result?,
                 }
-                result = &mut page => break result?,
             }
+        };
+        let Some((body, final_url)) = page else {
+            break None;
+        };
+        let status = document
+            .status
+            .ok_or_else(|| driver_error("missing main document response"))?;
+        let mut response = net::Response::new(request.clone(), net::StatusCode(status), body);
+        response.url = final_url.to_string();
+        response.cookies = cookies::response(&cdp, &final_url).await?;
+        response.headers = document.headers.clone();
+        response.redirects = document.redirects.clone();
+
+        let Some(scroll) = &request.scroll else {
+            break Some(response);
+        };
+        if scroll.key.is_none() {
+            let height = document_height(driver).await?;
+            if previous_height.is_some_and(|previous| height <= previous) {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            previous_height = Some(height);
         }
+        if rounds >= scroll.max_rounds || stable >= scroll.stable_rounds {
+            break Some(response);
+        }
+        let (next, ready) = oneshot::channel();
+        if frames.send((response, next)).await.is_err() {
+            break None;
+        }
+        demand = Some(ready);
+        rounds += 1;
     };
 
     cdp.send_raw("Fetch.disable", json!({}))
@@ -117,19 +158,10 @@ pub(super) async fn fetch(
     cdp.send_raw("Network.setExtraHTTPHeaders", json!({"headers":{}}))
         .await
         .map_err(driver_error)?;
-    let cookies = cookies::response(&cdp, &final_url).await?;
     if let Some(overrides) = overrides {
         overrides.restore(&cdp, &url).await?;
     }
-    let status = document
-        .status
-        .ok_or_else(|| driver_error("missing main document response"))?;
-    let mut response = net::Response::new(request, net::StatusCode(status), body);
-    response.url = final_url.to_string();
-    response.cookies = cookies;
-    response.headers = document.headers;
-    response.redirects = document.redirects;
-    Ok(response)
+    Ok(last)
 }
 
 fn blocked_types(request: &net::Request) -> Vec<&'static str> {
@@ -216,22 +248,34 @@ async fn render(
     driver: &WebDriver,
     request: &net::Request,
     timeout: Duration,
-) -> Result<(Vec<u8>, Url), downloader::Error> {
-    driver.goto(&request.url).await.map_err(driver_error)?;
-    if !request.wait_selector.is_empty() {
+    resume: Option<oneshot::Receiver<()>>,
+) -> Result<Option<(Vec<u8>, Url)>, downloader::Error> {
+    if let Some(resume) = resume {
+        // A dropped consumer (e.g. stable business keys) ends the visit cleanly.
+        if resume.await.is_err() {
+            return Ok(None);
+        }
+        let Some(scroll) = &request.scroll else {
+            return Ok(None);
+        };
         driver
-            .query(By::Css(request.wait_selector.as_str()))
-            .wait(timeout, SELECTOR_POLL_INTERVAL)
-            .first()
+            .execute(
+                "window.scrollTo(0, document.documentElement.scrollHeight);",
+                Vec::new(),
+            )
             .await
             .map_err(driver_error)?;
-    }
-
-    if let Some(scroll) = request.scroll.as_ref() {
-        scroll
-            .validate()
-            .map_err(|error| downloader::Error::InvalidConfig(error.to_string()))?;
-        scroll_to_end(driver, scroll).await?;
+        tokio::time::sleep(Duration::from_millis(scroll.wait_ms)).await;
+    } else {
+        driver.goto(&request.url).await.map_err(driver_error)?;
+        if !request.wait_selector.is_empty() {
+            driver
+                .query(By::Css(request.wait_selector.as_str()))
+                .wait(timeout, SELECTOR_POLL_INTERVAL)
+                .first()
+                .await
+                .map_err(driver_error)?;
+        }
     }
 
     let limit = request.max_body_bytes.unwrap_or(64 * 1024 * 1024);
@@ -260,36 +304,7 @@ async fn render(
         return Err(downloader::Error::DisallowedRedirect(final_url.to_string()));
     }
 
-    Ok((body, final_url))
-}
-
-async fn scroll_to_end(driver: &WebDriver, config: &net::Scroll) -> Result<(), downloader::Error> {
-    let mut previous_height = document_height(driver).await?;
-    let mut stable_rounds = 0;
-
-    for _ in 0..config.max_rounds {
-        driver
-            .execute(
-                "window.scrollTo(0, document.documentElement.scrollHeight);",
-                Vec::new(),
-            )
-            .await
-            .map_err(driver_error)?;
-        tokio::time::sleep(Duration::from_millis(config.wait_ms)).await;
-
-        let current_height = document_height(driver).await?;
-        if current_height <= previous_height {
-            stable_rounds += 1;
-            if stable_rounds >= config.stable_rounds {
-                break;
-            }
-        } else {
-            stable_rounds = 0;
-            previous_height = current_height;
-        }
-    }
-
-    Ok(())
+    Ok(Some((body, final_url)))
 }
 
 async fn document_height(driver: &WebDriver) -> Result<u64, downloader::Error> {

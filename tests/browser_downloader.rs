@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, mpsc};
@@ -43,15 +44,8 @@ fn local_page() -> (String, thread::JoinHandle<()>) {
 }
 
 fn scroll_page() -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let handle = thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let mut request = [0_u8; 4096];
-        let _ = stream.read(&mut request);
-        let body = r#"<!doctype html>
+    serve_page(
+        r#"<!doctype html>
 <html><body><div style="height: 2000px"></div>
 <script>
 window.addEventListener('scroll', () => {
@@ -62,7 +56,19 @@ window.addEventListener('scroll', () => {
     document.body.appendChild(node);
   }
 });
-</script></body></html>"#;
+</script></body></html>"#,
+    )
+}
+
+fn serve_page(body: &'static str) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut request = [0_u8; 4096];
+        let _ = stream.read(&mut request);
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -347,7 +353,13 @@ async fn browser_returns_rendered_dom_when_enabled() {
         .unwrap()
         .with_mode(Mode::Browser)
         .with_wait_selector("#app");
-    let response = browser.fetch(request).await.unwrap();
+    let response = browser
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
 
     assert_eq!(response.status.0, 200);
     assert!(
@@ -360,7 +372,10 @@ async fn browser_returns_rendered_dom_when_enabled() {
     browser.close().await.unwrap();
     let error = browser
         .fetch(Request::new(url).unwrap().with_mode(Mode::Browser))
+        .boxed()
+        .next()
         .await
+        .unwrap()
         .unwrap_err();
     assert!(matches!(
         error,
@@ -383,15 +398,91 @@ async fn browser_scrolls_until_the_page_stops_growing() {
         .unwrap()
         .with_mode(Mode::Browser)
         .with_scroll(Scroll {
+            key: None,
             max_rounds: 4,
             wait_ms: 100,
             stable_rounds: 2,
         });
-    let response = browser.fetch(request).await.unwrap();
-
-    assert!(String::from_utf8_lossy(response.body()).contains("loaded-after-scroll"));
+    let mut pages = browser.fetch(request).boxed();
+    let initial = pages.next().await.unwrap().unwrap();
+    assert!(initial.css().unwrap().find("#loaded").unwrap().is_none());
+    // The first scroll grows the page. Both stable renders are still delivered.
+    for _ in 0..3 {
+        let response = pages.next().await.unwrap().unwrap();
+        assert_eq!(
+            response
+                .css()
+                .unwrap()
+                .find("#loaded")
+                .unwrap()
+                .unwrap()
+                .text(),
+            "loaded-after-scroll"
+        );
+    }
+    assert!(pages.next().await.is_none());
+    drop(pages);
     browser.close().await.unwrap();
     server.join().unwrap();
+}
+
+#[tokio::test]
+async fn browser_preview_stops_on_seen_keys_not_height_or_unrelated_dom_changes() {
+    if std::env::var_os("BROWSER_TESTS").is_none() {
+        return;
+    }
+    // Reuse a single DOM node at fixed document height. The counter changes every round.
+    let (url, server) = serve_page(
+        r#"<!doctype html>
+<body style="height:3000px"><article>A</article><span>0</span>
+<script>
+let round = 0;
+const rows = ['A', 'B', 'A', 'C', 'B', 'A', 'too far'];
+window.addEventListener('scroll', () => {
+  if (window.scrollY === 0) return;
+  document.querySelector('article').textContent = rows[++round];
+  document.querySelector('span').textContent = round;
+  window.scrollTo(0, 0);
+});
+</script></body>"#,
+    );
+    let config = halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: feeds
+  start:
+    - node: index
+      url: https://example.org
+      download_mode: browser
+      scroll: {key: "$binds.ids", wait_ms: 150, stable_rounds: 2, max_rounds: 8}
+graph:
+  nodes:
+    index:
+      fields:
+        code: {extractors: [{kind: css, expr: "article::text"}]}
+        round: {extractors: [{kind: css, expr: "span::text"}]}
+      binds:
+        ids: {kind: pipeline, from: "$fields.code", transforms: [{kind: trim}]}
+  edges: []
+"#,
+    )
+    .unwrap();
+    let mut start = config
+        .initial_requests("feeds", config.next_trace_id(), Default::default())
+        .unwrap()
+        .pop()
+        .unwrap();
+    start.url = url;
+    let preview = engine::Engine::new()
+        .with_rules(config)
+        .with_downloader(browser())
+        .preview(start)
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+    assert_eq!(preview.fields["round"], "5");
+    assert_eq!(preview.binds["ids"], "A");
 }
 
 #[tokio::test]
@@ -442,13 +533,13 @@ async fn browser_reuses_session_cookies_between_requests() {
     let mut first = Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
     first.task_id = "cookie-task".to_string();
     first.trace_id = "cookie-trace".to_string();
-    let first_response = browser.fetch(first).await.unwrap();
+    let first_response = browser.fetch(first).boxed().next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(first_response.body()).contains("cookie-set"));
 
     let mut second = Request::new(url).unwrap().with_mode(Mode::Browser);
     second.task_id = "cookie-task".to_string();
     second.trace_id = "cookie-trace".to_string();
-    let response = browser.fetch(second).await.unwrap();
+    let response = browser.fetch(second).boxed().next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(response.body()).contains("cookie-reused"));
 
     browser.close().await.unwrap();
@@ -470,13 +561,13 @@ async fn browser_request_cookie_does_not_persist_in_session() {
         .with_mode(Mode::Browser)
         .with_cookie("request_only", "one")
         .unwrap();
-    browser.fetch(first).await.unwrap();
+    browser.fetch(first).boxed().next().await.unwrap().unwrap();
 
     let mut second = Request::new(url.replacen("/cookie", "/cookie2", 1))
         .unwrap()
         .with_mode(Mode::Browser);
     second.headers.try_set("Cache-Control", "no-cache").unwrap();
-    browser.fetch(second).await.unwrap();
+    browser.fetch(second).boxed().next().await.unwrap().unwrap();
 
     browser.close().await.unwrap();
     stop.send(()).unwrap();
@@ -507,13 +598,26 @@ async fn explicit_cookie_temporarily_overrides_an_existing_session_cookie() {
     let start = Request::new(url.replace("/cookie", "/session"))
         .unwrap()
         .with_mode(Mode::Browser);
-    browser.fetch(start).await.unwrap();
+    browser.fetch(start).boxed().next().await.unwrap().unwrap();
     let page = || Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
+    let temporary = page()
+        .with_cookie("saved", "temporary")
+        .unwrap()
+        .with_scroll(Scroll {
+            wait_ms: 10_000,
+            ..Scroll::default()
+        });
+    let mut pages = browser.fetch(temporary).boxed();
+    pages.next().await.unwrap().unwrap();
+    // Stop on the initial render. No next scroll or wait should be started.
+    drop(pages);
     browser
-        .fetch(page().with_cookie("saved", "temporary").unwrap())
+        .fetch(page().with_timeout(3000))
+        .boxed()
+        .next()
         .await
+        .unwrap()
         .unwrap();
-    browser.fetch(page()).await.unwrap();
     browser.close().await.unwrap();
     stop.send(()).unwrap();
     server.join().unwrap();
@@ -554,7 +658,7 @@ async fn resource_filters_are_scoped_to_one_navigation_in_a_shared_session() {
         page.clone().with_block_resources([Resource::Image]),
         page,
     ] {
-        let response = browser.fetch(request).await;
+        let response = browser.fetch(request).boxed().next().await.unwrap();
         let paths: Vec<_> = requests
             .lock()
             .unwrap()
@@ -621,7 +725,13 @@ async fn main_document_owns_the_redirects_headers_status_and_rendered_dom() {
         .unwrap()
         .with_mode(Mode::Browser)
         .with_timeout(15_000);
-    let response = browser.fetch(request).await.unwrap();
+    let response = browser
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     browser.close().await.unwrap();
     stop.send(()).unwrap();
     server.join().unwrap();
@@ -638,6 +748,39 @@ async fn main_document_owns_the_redirects_headers_status_and_rendered_dom() {
 }
 
 #[tokio::test]
+async fn dropping_a_queued_stream_prevents_late_navigation() {
+    if std::env::var_os("BROWSER_TESTS").is_none() {
+        return;
+    }
+    let (url, requests, stop, server) = test_pages();
+    let browser = browser().with_max_sessions(1).unwrap();
+    browser.open().await.unwrap();
+    let page = || Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
+    // Hold the session between renders. The second visit cannot navigate yet.
+    let mut active = browser.fetch(page().with_scroll(Scroll::default())).boxed();
+    active.next().await.unwrap().unwrap();
+    let mut queued = browser.fetch(page()).boxed();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), queued.next())
+            .await
+            .is_err()
+    );
+    drop(queued);
+    drop(active);
+    browser.fetch(page()).boxed().next().await.unwrap().unwrap();
+    browser.close().await.unwrap();
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    let visits = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with("GET /cookie"))
+        .count();
+    assert_eq!(visits, 2, "cancelled stream must not start a third visit");
+}
+
+#[tokio::test]
 async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_replaced() {
     if std::env::var_os("BROWSER_TESTS").is_none() {
         return;
@@ -646,7 +789,7 @@ async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_
     let browser = browser().with_max_sessions(1).unwrap();
     browser.open().await.unwrap();
     let page = || Request::new(url.clone()).unwrap().with_mode(Mode::Browser);
-    browser.fetch(page()).await.unwrap();
+    browser.fetch(page()).boxed().next().await.unwrap().unwrap();
     let active = page().with_wait_selector("#missing").with_timeout(1_500);
     let next = async {
         while requests
@@ -659,10 +802,15 @@ async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        browser.fetch(page().with_timeout(100)).await
+        browser
+            .fetch(page().with_timeout(100))
+            .boxed()
+            .next()
+            .await
+            .unwrap()
     };
     let (first, second) = tokio::join!(
-        browser.fetch(active),
+        async { browser.fetch(active).boxed().next().await.unwrap() },
         tokio::time::timeout(Duration::from_secs(1), next)
     );
     assert!(matches!(
@@ -673,7 +821,18 @@ async fn queued_timeout_does_not_cancel_the_active_page_and_a_failed_session_is_
         second.unwrap(),
         Err(halo::harbor::downloader::Error::Timeout)
     ));
-    assert_eq!(browser.fetch(page()).await.unwrap().status.0, 200);
+    assert_eq!(
+        browser
+            .fetch(page())
+            .boxed()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .0,
+        200
+    );
     browser.close().await.unwrap();
     stop.send(()).unwrap();
     server.join().unwrap();
@@ -693,7 +852,13 @@ async fn browser_does_not_forward_request_cookie_to_cross_origin_redirect() {
         .with_mode(Mode::Browser)
         .with_cookie("session", "secret")
         .unwrap();
-    let error = browser.fetch(request).await.unwrap_err();
+    let error = browser
+        .fetch(request)
+        .boxed()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
 
     assert!(matches!(
         error,

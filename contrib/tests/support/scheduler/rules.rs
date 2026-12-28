@@ -307,14 +307,19 @@ impl downloader::Download for Download {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        if request.node_key() == "page" {
-            assert_eq!(request.url, "https://example.com/rules/list?page=2");
-            assert_eq!(request.vals["page"], 2);
-        }
-        self.fetched.fetch_add(1, Ordering::SeqCst);
-        let mut response = net::Response::new(request, net::StatusCode(200), Vec::new());
-        response.reason = Some("OK".to_string());
-        Ok(response)
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            if request.node_key() == "page" {
+                assert_eq!(request.url, "https://example.com/rules/list?page=2");
+                assert_eq!(request.vals["page"], 2);
+            }
+            self.fetched.fetch_add(1, Ordering::SeqCst);
+            let mut response = net::Response::new(request, net::StatusCode(200), Vec::new());
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }

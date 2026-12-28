@@ -268,8 +268,11 @@ impl downloader::Download for StatusDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        Ok(response(request, self.status))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move { Ok(response(request, self.status)) })
     }
 }
 
@@ -287,12 +290,17 @@ impl downloader::Download for FlakyDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-        if attempt <= self.failures {
-            return Err(downloader::Error::Timeout);
-        }
-        Ok(response(request, 200))
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt <= self.failures {
+                return Err(downloader::Error::Timeout);
+            }
+            Ok(response(request, 200))
+        })
     }
 }
 

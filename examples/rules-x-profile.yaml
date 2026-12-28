@@ -12,6 +12,7 @@ spider:
       wait_selector: "article"
       timeout: 60000
       scroll:
+        key: "$binds.post_urls"
         max_rounds: 3
         wait_ms: 500
         stable_rounds: 2
@@ -24,6 +25,7 @@ spider:
       wait_selector: "article"
       timeout: 60000
       scroll:
+        key: "$binds.post_urls"
         max_rounds: 3
         wait_ms: 500
         stable_rounds: 2
@@ -36,6 +38,7 @@ spider:
       wait_selector: "article"
       timeout: 60000
       scroll:
+        key: "$binds.post_urls"
         max_rounds: 3
         wait_ms: 500
         stable_rounds: 2
@@ -96,6 +99,12 @@ graph:
         download_mode: browser
         wait_selector: "article"
         timeout: 60000
+        middlewares:
+          - hook: before_scheduler
+            name: dedup
+            args:
+              key: ["$vals.account", "$request.url"]
+              ttl: -1
         vals:
           account:
             from: "$vals.account"

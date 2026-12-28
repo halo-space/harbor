@@ -350,6 +350,7 @@ mod tests {
         });
         assert_changed(&base, "scroll", |snapshot| {
             snapshot.scroll = Some(net::Scroll {
+                key: None,
                 max_rounds: 3,
                 wait_ms: 100,
                 stable_rounds: 1,

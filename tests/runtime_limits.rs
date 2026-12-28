@@ -181,14 +181,19 @@ impl downloader::Download for SlowDownload {
         Ok(())
     }
 
-    async fn fetch(&self, request: net::Request) -> Result<net::Response, downloader::Error> {
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_active.fetch_max(active, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
-        response.reason = Some("OK".to_string());
-        Ok(response)
+    fn fetch(
+        &self,
+        request: net::Request,
+    ) -> impl futures_util::Stream<Item = Result<net::Response, downloader::Error>> + Send {
+        futures_util::stream::once(async move {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let mut response = net::Response::new(request, net::StatusCode(200), Bytes::new());
+            response.reason = Some("OK".to_string());
+            Ok(response)
+        })
     }
 }
 

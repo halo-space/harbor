@@ -111,6 +111,7 @@ mod tests {
                 stats.clone(),
                 submitted.clone(),
                 attempt,
+                0,
                 async {
                     let context = sender.context().unwrap();
                     let mut child = article("child");
@@ -145,6 +146,7 @@ mod tests {
             &response,
             stats.clone(),
             Some(Arc::default()),
+            0,
             0,
             async {
                 let context = sender.context().unwrap();
@@ -183,6 +185,7 @@ mod tests {
                 Arc::default(),
                 submitted.clone(),
                 attempt,
+                0,
                 async {
                     let context = sender.context().unwrap();
                     handle(
@@ -302,6 +305,7 @@ mod tests {
                     stats.clone(),
                     submitted.clone(),
                     attempt,
+                    0,
                     async {
                         let context = sender.context().unwrap();
                         handle(

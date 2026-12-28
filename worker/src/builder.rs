@@ -197,8 +197,13 @@ mod tests {
             Ok(())
         }
 
-        async fn fetch(&self, request: Request) -> Result<Response, downloader::Error> {
-            Ok(Response::new(request, net::StatusCode(200), "article"))
+        fn fetch(
+            &self,
+            request: Request,
+        ) -> impl futures_util::Stream<Item = Result<Response, downloader::Error>> + Send {
+            futures_util::stream::once(async move {
+                Ok(Response::new(request, net::StatusCode(200), "article"))
+            })
         }
     }
 
