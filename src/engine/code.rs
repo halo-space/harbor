@@ -21,6 +21,13 @@ impl<S> super::init::Init<S> for Init
 where
     S: scheduler::Scheduler + scheduler::Init + 'static,
 {
+    #[cfg(feature = "runtime-tracing")]
+    fn identity(&self) -> Option<(&str, &str)> {
+        self.trace
+            .as_ref()
+            .map(|(task, trace)| (task.as_str(), trace.as_str()))
+    }
+
     fn validate(&self) -> Result<(), crate::Error> {
         if let Some(config) = &self.attachment {
             if self.trace.is_none() {

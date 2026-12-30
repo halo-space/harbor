@@ -10,6 +10,12 @@ pub(super) async fn initial(
 ) -> Result<(Vec<net::Request>, middleware::dedup::Batch), crate::Error> {
     let skipped = stats::Delta::default();
     let batch = batch(requests, Some(&skipped), None, registry).await?;
+    #[cfg(feature = "runtime-tracing")]
+    let batch = {
+        let (mut requests, dedup) = batch;
+        crate::trace::data::enqueue(&mut requests, "");
+        (requests, dedup)
+    };
     snapshot.skipped = skipped.into_counters();
     Ok(batch)
 }
@@ -63,6 +69,8 @@ async fn apply(
     let mut accepted = Vec::with_capacity(requests.len());
     for request in requests {
         let node = request.node_key().to_string();
+        #[cfg(feature = "runtime-tracing")]
+        let request_id = request.id.clone();
         let output = explicit.map(|ids| (request.id.clone(), ids.get(&request.id).copied()));
         match dedup
             .check(registry.before_scheduler(request))
@@ -71,6 +79,11 @@ async fn apply(
         {
             middleware::registry::Output::Continue(request) => accepted.push(request),
             middleware::registry::Output::Skip { middleware } => {
+                #[cfg(feature = "runtime-tracing")]
+                crate::trace::data::event(
+                    "request.skip",
+                    [("id", request_id), ("middleware", middleware.clone())],
+                );
                 if let Some(stats) = stats {
                     stats.skip_request(node, middleware, output);
                 }

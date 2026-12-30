@@ -24,7 +24,7 @@ graph:
       fields:
         user_id:
           default: ""
-          extractors:
+          selectors:
             - kind: json
               expr: "$.data.id"
       binds:
@@ -37,12 +37,12 @@ graph:
       fields:
         posts:
           default: []
-          extractors:
+          selectors:
             - kind: json
               expr: "$.data[*]"
         next_token:
           default: ""
-          extractors:
+          selectors:
             - kind: json
               expr: "$.meta.next_token"
       binds:

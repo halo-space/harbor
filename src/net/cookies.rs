@@ -119,6 +119,13 @@ impl Cookies {
         Records(&self.store)
     }
 
+    #[cfg(feature = "runtime-tracing")]
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.store
+            .iter_any()
+            .map(|cookie| (cookie.name(), cookie.value()))
+    }
+
     fn matching<'a>(&'a self, url: &Url) -> Vec<&'a Cookie<'static>> {
         let mut cookies = self.store.matches(url);
         cookies.sort_by(|left, right| {

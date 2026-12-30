@@ -13,6 +13,8 @@ pub struct Snapshot {
     pub id: String,
     pub task_id: String,
     pub trace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<u64>,
     pub node: String,
     pub protocol: net::Protocol,
     pub url: String,
@@ -93,6 +95,7 @@ impl TryFrom<net::Request> for Snapshot {
             id: request.id,
             task_id: request.task_id,
             trace_id: request.trace_id,
+            parent_span_id: request.parent_span_id,
             node,
             protocol: request.protocol,
             url: request.url,
@@ -265,6 +268,7 @@ impl Snapshot {
         request.assign_id(self.id);
         request.task_id = self.task_id;
         request.trace_id = self.trace_id;
+        request.parent_span_id = self.parent_span_id;
         request.protocol = self.protocol;
         request.url = self.url;
         request.method = self.method;
@@ -305,6 +309,7 @@ mod tests {
         let mut request = net::Request::new(url).unwrap();
         request.task_id = "task-1".to_string();
         request.trace_id = "trace-1".to_string();
+        request.parent_span_id = Some(u64::MAX);
         request
     }
 
@@ -384,6 +389,7 @@ graph:
         assert_eq!(restored.id, "req-1");
         assert_eq!(restored.task_id, "task-1");
         assert_eq!(restored.trace_id, "trace-1");
+        assert_eq!(restored.parent_span_id, Some(u64::MAX));
         assert_eq!(restored.node_key(), "detail");
         assert_eq!(restored.priority, 7);
         assert_eq!(restored.timeout, Some(3_000));

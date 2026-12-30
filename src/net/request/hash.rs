@@ -67,6 +67,7 @@ impl<'a> View<'a> {
             id,
             task_id,
             trace_id,
+            parent_span_id: _, // Observability does not change the identity of a replayed output.
             node,
             protocol,
             url,
@@ -271,6 +272,14 @@ mod tests {
         let mut changed = base.clone();
         change(&mut changed);
         assert_ne!(expected, changed.hash().unwrap(), "{field} was not hashed");
+    }
+
+    #[test]
+    fn changing_the_parent_span_does_not_change_the_request() {
+        let mut request = snapshot(net::Body::Empty);
+        let expected = request.hash().unwrap();
+        request.parent_span_id = Some(u64::MAX);
+        assert_eq!(request.hash().unwrap(), expected);
     }
 
     #[test]

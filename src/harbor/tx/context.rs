@@ -46,6 +46,9 @@ impl Context {
             trace: Trace {
                 task_id: request.task_id.clone(),
                 trace_id: request.trace_id.clone(),
+                parent_span_id: request.parent_span_id,
+                #[cfg(feature = "runtime-tracing")]
+                runtime: crate::trace::current_context(),
                 vals: response.vals.clone(),
             },
             id: request.id.clone(),
@@ -76,17 +79,25 @@ impl Context {
         Self::trace_with_vals(task_id, trace_id, HashMap::new())
     }
 
+    #[cfg(test)]
     pub(crate) fn trace_with_vals(
         task_id: impl Into<String>,
         trace_id: impl Into<String>,
         vals: HashMap<String, serde_json::Value>,
     ) -> Self {
+        Self::from_trace(Trace {
+            task_id: task_id.into(),
+            trace_id: trace_id.into(),
+            parent_span_id: None,
+            #[cfg(feature = "runtime-tracing")]
+            runtime: None,
+            vals,
+        })
+    }
+
+    pub(super) fn from_trace(trace: Trace) -> Self {
         Self {
-            trace: Trace {
-                task_id: task_id.into(),
-                trace_id: trace_id.into(),
-                vals,
-            },
+            trace,
             id: String::new(),
             output_parent: None,
             version: 0,

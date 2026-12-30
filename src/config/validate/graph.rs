@@ -129,9 +129,6 @@ pub(super) fn check(config: &graph::Config, item_configured: bool) -> Result<(),
 fn check_literal_url(source: &str, value: &serde_json::Value) -> Result<(), config::Error> {
     let valid = match value {
         serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .all(|value| value.as_str().is_some_and(|value| !value.is_empty())),
         serde_json::Value::Null => true,
         _ => false,
     };
@@ -139,7 +136,7 @@ fn check_literal_url(source: &str, value: &serde_json::Value) -> Result<(), conf
         Ok(())
     } else {
         Err(config::Error::Message(format!(
-            "request edge from {source} url literal must be a string, string array, or null"
+            "request edge from {source} url literal must be a string or null; use each for multiple requests"
         )))
     }
 }

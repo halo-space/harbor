@@ -261,10 +261,10 @@ graph:
   nodes:
     index:
       fields:
-        urls: {extractors: [{kind: css, expr: "a::attr(href)"}]}
+        urls: {selectors: [{kind: css, expr: "a::attr(href)"}]}
     detail:
       fields:
-        ids: {extractors: [{kind: css, expr: "div::attr(id)"}]}
+        ids: {selectors: [{kind: css, expr: "div::attr(id)"}]}
       binds:
         keys: {kind: pipeline, from: "$fields.ids", transforms: [{kind: trim}]}
   edges:
@@ -373,6 +373,27 @@ graph:
     }
 
     #[test]
+    fn fields_accept_only_the_selectors_key() {
+        let yaml = RULES.replace(
+            "binds: {}",
+            "fields: {title: {selectors: [{kind: css, expr: 'h1::text'}]}}",
+        );
+        let config = Config::from_yaml(&yaml).unwrap();
+        let field = &config.graph.nodes["index"].fields["title"];
+        assert_eq!(field.selectors[0].expr(), "h1::text");
+        let encoded = serde_json::to_value(field).unwrap();
+        assert_eq!(encoded["selectors"][0]["kind"], "css");
+        assert!(encoded.get("extractors").is_none());
+
+        let old = yaml.replace("selectors:", "extractors:");
+        let error = Config::from_yaml(&old).unwrap_err().to_string();
+        assert!(
+            error.contains("unknown field") && error.contains("extractors"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn invalid_css_options_are_rejected_during_loading() {
         let rules = r#"
 spider:
@@ -383,7 +404,7 @@ graph:
     index:
       fields:
           title:
-            extractors:
+            selectors:
               - kind: css
                 expr: h1.title::text
                 args:
@@ -410,7 +431,7 @@ graph:
     index:
       fields:
           title:
-            extractors:
+            selectors:
               - kind: css
                 expr: "h1["
   edges: []
@@ -421,7 +442,7 @@ graph:
     }
 
     #[test]
-    fn ai_extractor_only_accepts_a_prompt() {
+    fn ai_selector_only_accepts_a_prompt() {
         let rules = r#"
 spider:
   name: ai
@@ -431,7 +452,7 @@ graph:
     index:
       fields:
           article:
-            extractors:
+            selectors:
               - kind: ai
                 expr: 提取文章并返回 JSON
   edges: []
@@ -472,7 +493,7 @@ graph:
     }
 
     #[test]
-    fn ai_extractor_prompt_cannot_be_empty() {
+    fn ai_selector_prompt_cannot_be_empty() {
         let rules = r#"
 spider:
   name: ai
@@ -482,19 +503,19 @@ graph:
     index:
       fields:
           article:
-            extractors:
+            selectors:
               - kind: ai
                 expr: "  "
   edges: []
 "#;
 
         let error = Config::from_yaml(rules).unwrap_err();
-        assert!(error.to_string().contains("extractor expr is empty"));
+        assert!(error.to_string().contains("selector expr is empty"));
     }
 
     #[cfg(feature = "ai")]
     #[test]
-    fn extractors_survive_snapshot_round_trip() {
+    fn selectors_survive_snapshot_round_trip() {
         let rules = r#"
 spider:
   name: selectors
@@ -504,18 +525,18 @@ graph:
     index:
       fields:
           title:
-            extractors:
+            selectors:
               - kind: css
                 expr: h1.title::text
                 args:
                   healing:
                     min: 0.7
           article:
-            extractors:
+            selectors:
               - kind: ai
                 expr: 提取文章并返回 JSON
           codes:
-            extractors:
+            selectors:
               - kind: json
                 expr: $.data.diff[*].f12
   edges: []
@@ -528,7 +549,7 @@ graph:
                 .is_none()
         );
         assert_eq!(
-            encoded["dsl"]["graph"]["nodes"]["index"]["fields"]["article"]["extractors"][0],
+            encoded["dsl"]["graph"]["nodes"]["index"]["fields"]["article"]["selectors"][0],
             serde_json::json!({
                 "kind": "ai",
                 "expr": "提取文章并返回 JSON",
@@ -540,18 +561,18 @@ graph:
             .unwrap();
         let fields = &restored.graph.nodes["index"].fields;
 
-        let graph::rules::Extractor::Css { args, .. } = &fields["title"].extractors[0] else {
-            panic!("title extractor must remain CSS");
+        let graph::rules::Selector::Css { args, .. } = &fields["title"].selectors[0] else {
+            panic!("title selector must remain CSS");
         };
         assert_eq!(args.healing().unwrap().min(), 0.7);
 
-        let graph::rules::Extractor::Ai { expr } = &fields["article"].extractors[0] else {
-            panic!("article extractor must remain AI");
+        let graph::rules::Selector::Ai { expr, .. } = &fields["article"].selectors[0] else {
+            panic!("article selector must remain AI");
         };
         assert_eq!(expr, "提取文章并返回 JSON");
 
-        let graph::rules::Extractor::Json { expr } = &fields["codes"].extractors[0] else {
-            panic!("codes extractor must remain JSON");
+        let graph::rules::Selector::Json { expr, .. } = &fields["codes"].selectors[0] else {
+            panic!("codes selector must remain JSON");
         };
         assert_eq!(expr, "$.data.diff[*].f12");
     }
@@ -570,7 +591,7 @@ graph:
       fields:
         title:
           required: {flag}
-          extractors: [{{kind: css, expr: "h1::text"}}]
+          selectors: [{{kind: css, expr: "h1::text"}}]
 "#
             );
             let error = Config::from_yaml(&rules).unwrap_err().to_string();
@@ -582,7 +603,7 @@ graph:
     }
 
     #[test]
-    fn json_extractor_is_validated_during_loading() {
+    fn json_selector_is_validated_during_loading() {
         let rules = r#"
 spider:
   name: market
@@ -594,15 +615,15 @@ graph:
     index:
       fields:
           quotes:
-            extractors:
+            selectors:
               - kind: json
                 expr: $.data.diff[*]
           stock_codes:
-            extractors:
+            selectors:
               - kind: json
                 expr: $.data.diff[*].f12
           total:
-            extractors:
+            selectors:
               - kind: json
                 expr: $.data.total
   edges:
@@ -632,7 +653,7 @@ item:
 
         let empty = rules.replace("$.data.diff[*].f12", "\"  \"");
         let error = Config::from_yaml(&empty).unwrap_err();
-        assert!(error.to_string().contains("extractor expr is empty"));
+        assert!(error.to_string().contains("selector expr is empty"));
 
         let unknown = rules.replace(
             "                expr: $.data.diff[*].f12",

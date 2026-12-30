@@ -88,14 +88,14 @@ impl<S, D, P, O> Engine<S, D, P, O> {
     }
 
     /// Selects Request span sampling for this Worker. Sampling is off by default.
-    /// The application installs and flushes the process-wide fastrace reporter.
+    /// Use an OTLP endpoint or install a process-wide fastrace reporter in the application.
     #[cfg(feature = "runtime-tracing")]
     pub fn with_tracing(mut self, tracing: harbor::trace::Tracing) -> Self {
         self.tracing = tracing;
         self
     }
 
-    /// Supplies the provider for AI extractors in dynamically loaded rules.
+    /// Supplies the provider for AI selectors in dynamically loaded rules.
     #[cfg(feature = "ai")]
     pub fn with_ai(mut self, provider: harbor::ai::OpenAI) -> Self {
         self.engine = self.engine.with_ai(provider);

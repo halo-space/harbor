@@ -1,5 +1,5 @@
-# One-time historical Task. Run this configuration once to collect historical net values; keep it
-# separate from the daily Task so a daily schedule never replays the complete history.
+# 独立的一次性任务。排名列表会翻页；
+# 净值页只处理浏览器当前已渲染的表格，不代表翻完该基金所有历史页。
 spider:
   name: eastmoney_fund_history
   allowed_domains:
@@ -20,137 +20,121 @@ graph:
   nodes:
     ranking:
       fields:
-        fund_codes:
+        # 一条带引号的基金记录作为一行，保留空列，不按列拼数组。
+        funds:
           default: []
-          extractors:
+          selectors:
             - kind: regex
-              expr: "([0-9]{6}),"
+              expr: '"([0-9]{6},[^"]*)"'
+
+        # $item 是 each 取出的当前行字符串，基金代码保留前导零。
+        fund_code:
+          selectors:
+            - {kind: regex, from: $item, expr: '^([0-9]{6}),'}
+
       binds:
-        p_page:
+        # 页面级：每个列表响应只算一次，不依赖当前基金。
+        next_page:
           kind: pipeline
-          from: "$vals.page"
+          from: $vals.page
           transforms:
-            - kind: add
-              value: 1
-        fund_codes:
-          kind: pipeline
-          from: "$fields.fund_codes"
-        p_next_url:
+            - {kind: add, value: 1}
+        next_url:
           kind: template
           template: "https://fund.eastmoney.com/data/rankhandler.aspx?op=ph&dt=kf&ft=all&rs=&gs=0&sc=1nzf&st=desc&sd=2025-11-07&ed=2026-11-07&qdii=&tabSubtype=,,,,,&pi={page}&pn=50&dx=1"
           vars:
-            page:
-              from: "$binds.p_page"
-        history_urls:
+            page: {from: $binds.next_page}
+
+        # 行级：模板依赖当前行的 fund_code，每次只生成一个 URL。
+        history_url:
           kind: template
           template: "https://fundf10.eastmoney.com/jjjz_{fund_code}.html"
           vars:
-            fund_code:
-              from: "$binds.fund_codes"
+            fund_code: {from: $fields.fund_code}
 
     history:
       fields:
-        nav_dates:
+        nav_rows:
           default: []
-          extractors:
-            - kind: css
-              expr: "#jztable table.lsjz tbody tr td:nth-child(1)::text"
+          selectors:
+            - {kind: css, expr: "#jztable table.lsjz tbody tr"}
+        nav_date:
+          default: ""
+          selectors:
+            - {kind: css, from: $item, expr: "td:nth-child(1)::text"}
         unit_nav:
-          default: []
-          extractors:
-            - kind: css
-              expr: "#jztable table.lsjz tbody tr td:nth-child(2)::text"
+          default: ""
+          selectors:
+            - {kind: css, from: $item, expr: "td:nth-child(2)::text"}
         cumulative_nav:
-          default: []
-          extractors:
-            - kind: css
-              expr: "#jztable table.lsjz tbody tr td:nth-child(3)::text"
+          default: ""
+          selectors:
+            - {kind: css, from: $item, expr: "td:nth-child(3)::text"}
         daily_growth:
-          default: []
-          extractors:
-            - kind: css
-              expr: "#jztable table.lsjz tbody tr td:nth-child(4)::text"
+          default: ""
+          selectors:
+            - {kind: css, from: $item, expr: "td:nth-child(4)::text"}
+
+      # 按当前表格行去掉单元格两端的缩进和换行。
       binds:
-        nav_dates:
-          kind: pipeline
-          from: "$fields.nav_dates"
-        unit_nav:
-          kind: pipeline
-          from: "$fields.unit_nav"
-        cumulative_nav:
-          kind: pipeline
-          from: "$fields.cumulative_nav"
-        daily_growth:
-          kind: pipeline
-          from: "$fields.daily_growth"
+        nav_date: {kind: pipeline, from: $fields.nav_date, transforms: [{kind: trim}]}
+        unit_nav: {kind: pipeline, from: $fields.unit_nav, transforms: [{kind: trim}]}
+        cumulative_nav: {kind: pipeline, from: $fields.cumulative_nav, transforms: [{kind: trim}]}
+        daily_growth: {kind: pipeline, from: $fields.daily_growth, transforms: [{kind: trim}]}
 
   edges:
+    # 翻页没有 each。沿用原示例：非空页继续，空页停止。
     - from: ranking
       kind: request
-      when:
-        from: "$fields.fund_codes"
-        op: present
+      when: {from: $fields.funds, op: present}
       request:
         node: ranking
-        url:
-          from: "$binds.p_next_url"
+        url: {from: $binds.next_url}
         method: GET
         download_mode: http
         headers:
           Referer: "https://fund.eastmoney.com/data/fundranking.html"
         vals:
-          page:
-            from: "$binds.p_page"
+          page: {from: $binds.next_page}
 
+    # 每只基金生成一个历史净值页请求。
     - from: ranking
       kind: request
+      each: $fields.funds
+      when: {from: $fields.fund_code, op: present}
       request:
         node: history
-        url:
-          from: "$binds.history_urls"
+        url: {from: $binds.history_url}
         method: GET
         download_mode: browser
         wait_selector: "#jztable table.lsjz"
         middlewares:
           - name: dedup
             hook: before_scheduler
-            args:
-              key: ["$request.url"]
-              ttl: -1
+            args: {key: ["$request.url"], ttl: -1}
         vals:
-          fund_code:
-            from: "$binds.fund_codes"
-          source:
-            value: "history"
+          fund_code: {from: $fields.fund_code}
+          source: {value: history}
 
+    # 一个净值日期对应一条 Item，缺列不影响下一行。
     - from: history
       kind: item
+      each: $fields.nav_rows
+      when: {from: $binds.nav_date, op: present}
       vals:
-        fund_code:
-          from: "$vals.fund_code"
-        source:
-          from: "$vals.source"
-        nav_dates:
-          from: "$binds.nav_dates"
-        unit_nav:
-          from: "$binds.unit_nav"
-        cumulative_nav:
-          from: "$binds.cumulative_nav"
-        daily_growth:
-          from: "$binds.daily_growth"
+        fund_code: {from: $vals.fund_code}
+        source: {from: $vals.source}
+        nav_date: {from: $binds.nav_date}
+        unit_nav: {from: $binds.unit_nav}
+        cumulative_nav: {from: $binds.cumulative_nav}
+        daily_growth: {from: $binds.daily_growth}
 
 item:
   schema:
     fields:
-      fund_code:
-        type: string
-      source:
-        type: string
-      nav_dates:
-        type: array
-      unit_nav:
-        type: array
-      cumulative_nav:
-        type: array
-      daily_growth:
-        type: array
+      source: {type: string}
+      fund_code: {type: string}
+      nav_date: {type: string}
+      unit_nav: {type: string}
+      cumulative_nav: {type: string}
+      daily_growth: {type: string}

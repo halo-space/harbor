@@ -26,9 +26,15 @@ pub struct Preview {
 
 #[derive(Debug, serde::Serialize)]
 pub struct Match {
-    /// Zero-based position in the field's extractors.
+    /// Source of the row, for example `$fields.funds`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub each: Option<String>,
+    /// One-based input position before conditions and filtering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    /// Zero-based position in the field's selectors.
     pub index: usize,
-    pub extractor: &'static str,
+    pub selector: &'static str,
     pub expr: String,
     /// exact, healing, miss, or error (see Preview.errors).
     pub kind: &'static str,
@@ -41,18 +47,20 @@ pub struct Match {
 }
 
 impl Match {
-    pub(super) fn new(index: usize, extractor: &graph::rules::Extractor) -> Self {
-        use graph::rules::Extractor;
+    pub(super) fn new(index: usize, selector: &graph::rules::Selector) -> Self {
+        use graph::rules::Selector;
         Self {
+            each: None,
+            row: None,
             index,
-            extractor: match extractor {
-                Extractor::Css { .. } => "css",
-                Extractor::XPath { .. } => "xpath",
-                Extractor::Json { .. } => "json",
-                Extractor::Regex { .. } => "regex",
-                Extractor::Ai { .. } => "ai",
+            selector: match selector {
+                Selector::Css { .. } => "css",
+                Selector::XPath { .. } => "xpath",
+                Selector::Json { .. } => "json",
+                Selector::Regex { .. } => "regex",
+                Selector::Ai { .. } => "ai",
             },
-            expr: extractor.expr().to_owned(),
+            expr: selector.expr().to_owned(),
             kind: "miss",
             count: 0,
             score: None,
@@ -76,8 +84,12 @@ pub struct Edge {
 #[derive(Debug)]
 pub struct Error {
     pub stage: &'static str,
+    /// Source expression of the current edge, including an unresolved `each`.
+    pub each: Option<String>,
+    /// One-based input position. Not the selector, edge or output index.
+    pub row: Option<usize>,
     pub field: Option<String>,
-    /// Index in the field's extractors, graph.edges, or items for the relevant stage.
+    /// Index in the field's selectors, graph.edges, or items for the relevant stage.
     pub index: Option<usize>,
     pub depends: Option<String>,
     pub message: String,
@@ -87,11 +99,19 @@ impl Error {
     pub(super) fn new(stage: &'static str, error: impl std::fmt::Display) -> Self {
         Self {
             stage,
+            each: None,
+            row: None,
             message: error.to_string(),
             field: None,
             index: None,
             depends: None,
         }
+    }
+
+    pub(super) fn with_row(mut self, each: Option<&str>, row: Option<usize>) -> Self {
+        self.each = each.map(str::to_owned);
+        self.row = row;
+        self
     }
 
     pub(super) fn at(

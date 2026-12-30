@@ -11,82 +11,152 @@ use sha2::{Digest as _, Sha256};
 const MAX_IDENTITY_BYTES: usize = 128;
 
 #[cfg(feature = "runtime-tracing")]
-pub(crate) type RuntimeContext = SpanContext;
+#[derive(Clone)]
+pub(crate) struct RuntimeContext {
+    pub(crate) parent: SpanContext,
+    data: super::data::Data,
+}
+
 #[cfg(not(feature = "runtime-tracing"))]
 pub(crate) type RuntimeContext = ();
 
-/// Selects which Request executions produce runtime traces.
-///
-/// This value configures only span creation. The application remains responsible
-/// for installing and flushing the process-global `fastrace` reporter.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Samples whole task runs. Downstream workers honor the decision in the Request.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tracing {
-    ratio: f64,
+    ratio: Option<f64>,
+    #[cfg(feature = "runtime-tracing")]
+    endpoint: Option<String>,
+    #[cfg(feature = "runtime-tracing")]
+    service: Option<String>,
+    #[cfg(feature = "runtime-tracing")]
+    sensitive: std::collections::BTreeSet<String>,
 }
 
 impl Tracing {
-    /// Traces every Request executed by this Runtime.
     pub const fn all() -> Self {
-        Self { ratio: 1.0 }
+        Self {
+            ratio: Some(1.0),
+            #[cfg(feature = "runtime-tracing")]
+            endpoint: None,
+            #[cfg(feature = "runtime-tracing")]
+            service: None,
+            #[cfg(feature = "runtime-tracing")]
+            sensitive: std::collections::BTreeSet::new(),
+        }
     }
 
-    /// Deterministically samples Request executions using a ratio in `0.0..=1.0`.
+    /// Selects new traces at initialization, not individual Request executions.
     pub fn sample(ratio: f64) -> Result<Self, crate::Error> {
         if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
             return Err(crate::Error::message(
                 "tracing sample ratio must be between 0.0 and 1.0",
             ));
         }
-        Ok(Self { ratio })
+        let mut tracing = Self::all();
+        tracing.ratio = Some(ratio);
+        Ok(tracing)
     }
 
     #[cfg(any(feature = "runtime-tracing", test))]
-    fn samples(&self, request: &crate::net::Request, worker_id: &str) -> bool {
-        if self.ratio == 0.0 {
-            return false;
-        }
-        if self.ratio == 1.0 {
-            return true;
-        }
-
-        let mut hash = Sha256::new();
-        hash.update((request.id.len() as u64).to_be_bytes());
-        hash.update(request.id.as_bytes());
-        hash.update(request.version.to_be_bytes());
-        hash.update((worker_id.len() as u64).to_be_bytes());
-        hash.update(worker_id.as_bytes());
-        let digest = hash.finalize();
+    fn samples(&self, trace_id: &str) -> bool {
+        let digest = Sha256::digest(trace_id.as_bytes());
         let sample = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix")) >> 11;
-        let threshold = (self.ratio * ((1_u64 << 53) as f64)) as u64;
-        sample < threshold
+        sample < (self.ratio.unwrap_or(0.0) * ((1_u64 << 53) as f64)) as u64
+    }
+}
+
+#[cfg(feature = "runtime-tracing")]
+impl Tracing {
+    /// Opt into a process-wide OTLP reporter. Omit this to use an application reporter.
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = Some(endpoint.into());
+        self
     }
 
-    #[cfg(feature = "runtime-tracing")]
-    pub(crate) fn request_span(&self, request: &crate::net::Request, worker_id: &str) -> Span {
-        if !self.samples(request, worker_id) {
+    pub fn with_service_name(mut self, service: impl Into<String>) -> Self {
+        self.service = Some(service.into());
+        self
+    }
+
+    /// Additional case-insensitive names. Built-in protections cannot be removed.
+    pub fn with_sensitive_fields(
+        mut self,
+        fields: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.sensitive
+            .extend(fields.into_iter().map(|s| s.as_ref().to_lowercase()));
+        self
+    }
+
+    pub(crate) fn open(&self) {
+        if let Some(endpoint) = &self.endpoint {
+            super::reporter::install(endpoint, self.service.as_deref().unwrap_or("harbor"));
+        }
+    }
+
+    pub(crate) async fn flush(&self) {
+        if self.endpoint.is_some() {
+            let _ = tokio::task::spawn_blocking(fastrace::flush).await;
+        }
+    }
+
+    fn context(id: &str, parent: u64) -> SpanContext {
+        use fastrace::collector::{SpanId, TraceId};
+        let digest = Sha256::digest(id.as_bytes());
+        let id = u128::from_be_bytes(digest[..16].try_into().expect("SHA-256 prefix"));
+        SpanContext::new(TraceId(id.max(1)), SpanId(parent))
+    }
+
+    pub(crate) fn root(&self, task: &str, trace: &str) -> Span {
+        if !self.samples(trace) {
             return Span::noop();
         }
+        Span::root("crawler.init", Self::context(trace, 0)).with_properties(|| {
+            [
+                ("crawler.task_id", bounded_identity(task)),
+                ("crawler.trace_id", bounded_identity(trace)),
+            ]
+        })
+    }
 
+    pub(crate) fn scope<F: Future>(
+        &self,
+        span: Span,
+        future: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        super::data::scope(&self.sensitive, span, future)
+    }
+
+    pub(crate) fn request_span(&self, request: &crate::net::Request, worker_id: &str) -> Span {
+        let Some(parent) = request
+            .parent_span_id
+            .filter(|&p| p != 0 && self.ratio.is_some())
+        else {
+            return Span::noop();
+        };
         let mode = match request.mode {
             crate::net::Mode::Http => "http",
             crate::net::Mode::Browser => "browser",
         };
-        Span::root("crawler.request", SpanContext::random()).with_properties(|| {
-            [
-                ("crawler.task_id", bounded_identity(&request.task_id)),
-                ("crawler.trace_id", bounded_identity(&request.trace_id)),
-                ("crawler.request_id", bounded_identity(&request.id)),
-                ("crawler.node", bounded_identity(request.node_key())),
-                ("crawler.version", request.version.to_string()),
-                ("crawler.worker_id", bounded_identity(worker_id)),
-                ("crawler.mode", mode.to_string()),
-            ]
-        })
+        Span::root("crawler.request", Self::context(&request.trace_id, parent)).with_properties(
+            || {
+                [
+                    ("crawler.task_id", bounded_identity(&request.task_id)),
+                    ("crawler.trace_id", bounded_identity(&request.trace_id)),
+                    ("crawler.request_id", bounded_identity(&request.id)),
+                    ("crawler.node", bounded_identity(request.node_key())),
+                    ("crawler.version", request.version.to_string()),
+                    ("crawler.requeue_count", request.requeue_count.to_string()),
+                    ("crawler.worker_id", bounded_identity(worker_id)),
+                    ("crawler.mode", mode.to_string()),
+                ]
+            },
+        )
     }
 }
 
 #[cfg(any(feature = "runtime-tracing", test))]
-fn bounded_identity(value: &str) -> String {
+pub(super) fn bounded_identity(value: &str) -> String {
     if value.len() <= MAX_IDENTITY_BYTES && !value.chars().any(char::is_control) {
         return value.to_string();
     }
@@ -101,16 +171,13 @@ fn bounded_identity(value: &str) -> String {
     encoded
 }
 
-impl Default for Tracing {
-    fn default() -> Self {
-        Self { ratio: 0.0 }
-    }
-}
-
 pub(crate) fn current_context() -> Option<RuntimeContext> {
     #[cfg(feature = "runtime-tracing")]
     {
-        SpanContext::current_local_parent()
+        Some(RuntimeContext {
+            parent: SpanContext::current_local_parent()?,
+            data: super::data::current()?,
+        })
     }
     #[cfg(not(feature = "runtime-tracing"))]
     {
@@ -186,16 +253,53 @@ where
     F: Future<Output = Result<T, E>>,
     C: FnOnce(&E) -> &'static str,
 {
-    let span = parent.map_or_else(Span::noop, |parent| Span::root(name, parent));
+    let span = parent
+        .as_ref()
+        .map_or_else(Span::noop, |ctx| Span::root(name, ctx.parent));
     let span = span.with_property(|| ("output.count", count.to_string()));
-    Box::pin(
-        async move {
-            let result = future.await;
-            record_result(&result, error_class);
-            result
-        }
-        .in_span(span),
+    super::data::resume(
+        parent.map(|ctx| ctx.data),
+        Box::pin(
+            async move {
+                let result = future.await;
+                record_result(&result, error_class);
+                result
+            }
+            .in_span(span),
+        ),
     )
+}
+
+// End-of-stream is a probe, not another HTTP request or rendered page.
+pub(crate) async fn fetch<T, E>(
+    _attempt: usize,
+    future: impl Future<Output = Result<Option<T>, E>>,
+) -> Result<Option<T>, E> {
+    #[cfg(not(feature = "runtime-tracing"))]
+    {
+        future.await
+    }
+    #[cfg(feature = "runtime-tracing")]
+    {
+        let Some(ctx) = current_context() else {
+            return future.await;
+        };
+        let span = Span::root("downloader.fetch", ctx.parent)
+            .with_property(|| ("retry.attempt", _attempt.to_string()));
+        let mut future = std::pin::pin!(future);
+        let result = std::future::poll_fn(|cx| {
+            let _guard = span.set_local_parent();
+            future.as_mut().poll(cx)
+        })
+        .await;
+        if matches!(result, Ok(None)) {
+            span.cancel();
+        } else {
+            let _guard = span.set_local_parent();
+            record_result(&result, |_| "download");
+        }
+        result
+    }
 }
 
 pub(crate) fn record_result<T, E>(
@@ -286,8 +390,8 @@ mod tests {
 
     #[test]
     fn sample_ratio_is_validated() {
-        assert_eq!(Tracing::default().ratio, 0.0);
-        assert_eq!(Tracing::all().ratio, 1.0);
+        assert_eq!(Tracing::default().ratio, None);
+        assert_eq!(Tracing::all().ratio, Some(1.0));
         assert!(Tracing::sample(0.0).is_ok());
         assert!(Tracing::sample(1.0).is_ok());
         assert!(Tracing::sample(-0.1).is_err());
@@ -299,30 +403,20 @@ mod tests {
     #[test]
     fn sampling_is_deterministic() {
         let tracing = Tracing::sample(0.5).unwrap();
-        let mut outcomes = Vec::new();
-        for id in 0..64 {
-            let request = crate::net::Request::new("https://example.com")
-                .unwrap()
-                .with_id(format!("request-{id}"));
-            outcomes.push(tracing.samples(&request, "worker-1"));
-        }
-
-        assert!(outcomes.iter().any(|sampled| *sampled));
-        assert!(outcomes.iter().any(|sampled| !sampled));
+        let outcomes: Vec<_> = (0..64)
+            .map(|id| tracing.samples(&format!("trace-{id}")))
+            .collect();
+        assert!(outcomes.contains(&true));
+        assert!(outcomes.contains(&false));
         for (id, expected) in outcomes.into_iter().enumerate() {
-            let request = crate::net::Request::new("https://example.com")
-                .unwrap()
-                .with_id(format!("request-{id}"));
-            assert_eq!(tracing.samples(&request, "worker-1"), expected);
+            assert_eq!(tracing.samples(&format!("trace-{id}")), expected);
         }
     }
 
     #[test]
     fn sampling_honors_exact_boundaries() {
-        let request = crate::net::Request::new("https://example.com").unwrap();
-
-        assert!(!Tracing::sample(0.0).unwrap().samples(&request, "worker-1"));
-        assert!(Tracing::all().samples(&request, "worker-1"));
+        assert!(!Tracing::sample(0.0).unwrap().samples("trace"));
+        assert!(Tracing::all().samples("trace"));
     }
 
     #[test]
@@ -342,15 +436,24 @@ mod tests {
 
     #[cfg(feature = "runtime-tracing")]
     #[test]
-    fn sampled_requests_receive_independent_runtime_traces() {
-        let first = crate::net::Request::new("https://example.com/one").unwrap();
-        let second = crate::net::Request::new("https://example.com/two").unwrap();
-        let first = Tracing::all().request_span(&first, "worker-1");
-        let second = Tracing::all().request_span(&second, "worker-1");
+    fn workers_inherit_the_decision_even_after_init_has_ended() {
+        let init = Tracing::all().root("task", "trace");
+        let parent = SpanContext::from_span(&init).unwrap();
+        drop(init);
+        let mut request = crate::net::Request::new("https://example.com").unwrap();
+        request.trace_id = "trace".into();
+        assert!(SpanContext::from_span(&Tracing::all().request_span(&request, "A")).is_none());
+        request.parent_span_id = Some(parent.span_id.0);
+        let worker = Tracing::sample(0.0).unwrap();
+        let first = worker.request_span(&request, "B");
+        request.version += 1;
+        let second = Tracing::all().request_span(&request, "C");
         let first = SpanContext::from_span(&first).unwrap();
         let second = SpanContext::from_span(&second).unwrap();
-
-        assert_ne!(first.trace_id, second.trace_id);
+        assert_eq!(first.trace_id, parent.trace_id);
+        assert_eq!(second.trace_id, parent.trace_id);
+        assert_ne!(first.span_id, second.span_id);
+        assert_ne!(Tracing::context("other", 0).trace_id, parent.trace_id);
     }
 
     #[cfg(feature = "runtime-tracing")]

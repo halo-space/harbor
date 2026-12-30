@@ -4,33 +4,41 @@ use serde_json::Value;
 
 use crate::graph::edge::{Condition, ConditionOp, Predicate};
 
-use super::value::{self, Context};
+use super::{Preview, eval::Eval, value};
 
-pub(super) fn matches(
+pub(super) async fn matches(
     condition: Option<&Condition>,
-    context: &Context<'_>,
+    eval: &mut Eval<'_>,
+    row: Option<value::Row<'_>>,
+    preview: Option<&mut Preview>,
 ) -> Result<bool, crate::Error> {
     let Some(condition) = condition else {
         return Ok(true);
     };
 
     match condition {
-        Condition::Predicate(predicate) => predicate_matches(predicate, context),
-        Condition::All(group) => group_matches(&group.all, true, context),
-        Condition::Any(group) => group_matches(&group.any, false, context),
+        Condition::Predicate(predicate) => predicate_matches(predicate, eval, row, preview).await,
+        Condition::All(group) => {
+            Box::pin(group_matches(&group.all, true, eval, row, preview)).await
+        }
+        Condition::Any(group) => {
+            Box::pin(group_matches(&group.any, false, eval, row, preview)).await
+        }
     }
 }
 
-fn group_matches(
+async fn group_matches(
     group: &[Condition],
     all: bool,
-    context: &Context<'_>,
+    eval: &mut Eval<'_>,
+    row: Option<value::Row<'_>>,
+    mut preview: Option<&mut Preview>,
 ) -> Result<bool, crate::Error> {
     // A failed dependency is not false: a later false (all) or true (any)
     // can still decide the group without it.
     let mut unresolved = None;
     for condition in group {
-        match matches(Some(condition), context) {
+        match matches(Some(condition), eval, row, preview.as_deref_mut()).await {
             Ok(value) if value != all => return Ok(value),
             Ok(_) => {}
             Err(error @ crate::Error::Graph(crate::error::graph::Error::Dependency(_))) => {
@@ -42,8 +50,15 @@ fn group_matches(
     unresolved.map_or(Ok(all), Err)
 }
 
-fn predicate_matches(predicate: &Predicate, context: &Context<'_>) -> Result<bool, crate::Error> {
-    let left = value::resolve_optional_path(&predicate.from, context)?;
+async fn predicate_matches(
+    predicate: &Predicate,
+    eval: &mut Eval<'_>,
+    row: Option<value::Row<'_>>,
+    mut preview: Option<&mut Preview>,
+) -> Result<bool, crate::Error> {
+    eval.require(&predicate.from, row, preview.as_deref_mut())
+        .await?;
+    let left = value::resolve_optional_path(&predicate.from, &eval.context(row))?;
     match predicate.op {
         ConditionOp::Present => return Ok(left.is_some_and(|value| !value::is_empty(&value))),
         ConditionOp::Absent => return Ok(left.is_none_or(|value| value::is_empty(&value))),
@@ -53,13 +68,13 @@ fn predicate_matches(predicate: &Predicate, context: &Context<'_>) -> Result<boo
     let Some(left) = left else {
         return Ok(false);
     };
-    let Some(right) = predicate
-        .value
-        .as_ref()
-        .map(|value| value::resolve_optional(value, context))
-        .transpose()?
-        .flatten()
-    else {
+    let Some(reference) = &predicate.value else {
+        return Ok(false);
+    };
+    if let Some(path) = &reference.from {
+        eval.require(path, row, preview).await?;
+    }
+    let Some(right) = value::resolve_optional(reference, &eval.context(row))? else {
         return Ok(false);
     };
 
@@ -108,7 +123,28 @@ mod tests {
     use indexmap::IndexMap;
     use serde_json::json;
 
+    use super::value::Context;
     use super::*;
+
+    async fn matches(
+        condition: Option<&Condition>,
+        context: &Context<'_>,
+    ) -> Result<bool, crate::Error> {
+        let node = crate::graph::node::Config::default();
+        let soup = std::sync::OnceLock::new();
+        let plan = super::super::plan::Plan::default();
+        let mut eval = Eval::new(
+            &node,
+            context.request,
+            context.response,
+            &plan,
+            &soup,
+            false,
+        );
+        eval.fields.values = context.fields.clone();
+        eval.binds = context.binds.clone();
+        super::matches(condition, &mut eval, None, None).await
+    }
 
     fn context<'a>(
         request: &'a crate::net::Request,
@@ -126,8 +162,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn present_accepts_false_and_zero_but_rejects_empty_values() {
+    #[tokio::test]
+    async fn present_accepts_false_and_zero_but_rejects_empty_values() {
         let request = crate::net::Request::new("https://example.com").unwrap();
         let response =
             crate::net::Response::new(request.clone(), crate::net::StatusCode(200), String::new());
@@ -145,6 +181,7 @@ mod tests {
                     Some(&condition),
                     &context(&request, &response, &fields, &binds)
                 )
+                .await
                 .unwrap()
             );
         }
@@ -161,13 +198,14 @@ mod tests {
                     Some(&condition),
                     &context(&request, &response, &fields, &binds)
                 )
+                .await
                 .unwrap()
             );
         }
     }
 
-    #[test]
-    fn comparisons_preserve_integer_precision_and_numeric_order() {
+    #[tokio::test]
+    async fn comparisons_preserve_integer_precision_and_numeric_order() {
         let request = crate::net::Request::new("https://example.com").unwrap();
         let response =
             crate::net::Response::new(request.clone(), crate::net::StatusCode(200), String::new());
@@ -201,6 +239,7 @@ mod tests {
                         Some(&condition),
                         &context(&request, &response, &fields, &binds)
                     )
+                    .await
                     .unwrap(),
                     expected,
                     "{high} {op} {low}"
@@ -209,12 +248,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn comparisons_are_strict_and_groups_short_circuit() {
+    #[tokio::test]
+    async fn comparisons_are_strict_and_groups_short_circuit() {
         let request = crate::net::Request::new("https://example.com").unwrap();
         let response =
             crate::net::Response::new(request.clone(), crate::net::StatusCode(200), String::new());
         let fields = IndexMap::from([
+            (String::from("missing"), Value::Null),
             (String::from("has_more"), json!(true)),
             (String::from("page"), json!(2)),
         ]);
@@ -228,13 +268,13 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert!(matches(Some(&all), &context).unwrap());
+        assert!(matches(Some(&all), &context).await.unwrap());
 
         let wrong_type: Condition = serde_json::from_value(json!({
             "from": "$fields.page", "op": "eq", "value": "2"
         }))
         .unwrap();
-        assert!(!matches(Some(&wrong_type), &context).unwrap());
+        assert!(!matches(Some(&wrong_type), &context).await.unwrap());
 
         let any: Condition = serde_json::from_value(json!({
             "any": [
@@ -243,6 +283,6 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert!(matches(Some(&any), &context).unwrap());
+        assert!(matches(Some(&any), &context).await.unwrap());
     }
 }

@@ -123,7 +123,7 @@ graph:
     index:
       fields:
           link:
-            extractors:
+            selectors:
               - {kind: css, expr: "a::attr(href)"}
     detail: {}
   edges:

@@ -278,7 +278,7 @@ graph:
     index:
       fields:
           article:
-            extractors:
+            selectors:
               - kind: ai
                 expr: extract the article as JSON
   edges: []

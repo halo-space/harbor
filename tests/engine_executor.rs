@@ -447,6 +447,16 @@ impl Middleware for LifecycleMiddleware {
         Ok(Next::Continue(item))
     }
 
+    async fn error_selector(
+        &self,
+        _response: &net::Response,
+        _error: &str,
+        _spec: &Spec,
+    ) -> Result<(), middleware::Error> {
+        self.calls.lock().unwrap().push("error_selector");
+        Ok(())
+    }
+
     async fn error_parse(
         &self,
         _response: &net::Response,
@@ -524,7 +534,7 @@ graph:
     index:
       fields:
           article:
-            extractors:
+            selectors:
               - kind: ai
                 expr: extract the article as JSON
   edges: []
@@ -571,7 +581,7 @@ async fn rules_ai_without_a_provider_returns_a_startup_error() {
     assert!(
         error
             .to_string()
-            .contains("Rules config uses an AI extractor but Engine has no AI provider")
+            .contains("Rules config uses an AI selector but Engine has no AI provider")
     );
 }
 
@@ -640,6 +650,200 @@ async fn rules_declarative_parser_uses_engine_openai() {
     let requests = provider.finish();
     assert_eq!(requests.len(), 1);
     requests.iter().for_each(assert_ai_request);
+}
+
+#[cfg(feature = "ai")]
+fn selector_retry_rules() -> halo::harbor::config::Config {
+    halo::harbor::config::Config::from_yaml(
+        r#"
+spider:
+  name: retrying-rules
+  start:
+    - node: index
+      url: https://example.com/article
+      middlewares:
+        - {name: retry, hook: error_selector, args: {count: 1, backoff: [0]}}
+        - {name: retry, hook: error_parse, args: {count: 1, backoff: [0]}}
+        - {name: lifecycle, hook: before_download}
+        - {name: lifecycle, hook: error_selector}
+        - {name: lifecycle, hook: error_parse}
+graph:
+  nodes:
+    index:
+      fields:
+        raw: {selectors: [{kind: ai, expr: "read article"}]}
+        article: {selectors: [{kind: ai, from: $fields.raw, expr: "extract title"}]}
+        title: {selectors: [{kind: json, from: $fields.article, expr: "$.title"}]}
+  edges:
+    - from: index
+      kind: item
+      fn: publish
+      vals: {title: {from: $fields.title}}
+item:
+  schema:
+    fields:
+      title: {type: string, rules: [required]}
+"#,
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "ai")]
+#[tokio::test]
+async fn selector_retry_does_not_repeat_dependencies_or_spend_the_parse_budget() {
+    let _guard = ai_test_lock().lock().await;
+    // The first publish fails after both fields succeed. The second parse has fresh budgets.
+    let provider = ai::Server::start([
+        r#"{"text":"first"}"#,
+        "invalid",
+        r#"{"title":"A"}"#,
+        r#"{"text":"second"}"#,
+        "invalid",
+        r#"{"title":"B"}"#,
+    ]);
+    let openai = halo::harbor::ai::OpenAI::new(provider.base_url(), "test", "test-model").unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut engine = engine::Engine::new()
+        .with_ai(openai)
+        .with_rules(selector_retry_rules())
+        .with_middleware(
+            "lifecycle",
+            LifecycleMiddleware {
+                calls: calls.clone(),
+            },
+        )
+        .with_spider(RetryingRulesSpider::new(attempts.clone()))
+        .with_downloader(TestDownload)
+        .build();
+    engine.idle().await.unwrap();
+
+    assert_eq!(
+        engine.scheduler().done_len(),
+        1,
+        "{:?}",
+        engine.scheduler().errors()
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(*calls.lock().unwrap(), ["before_download"]);
+    let requests = provider.finish();
+    assert_eq!(requests.len(), 6);
+    for (batch, text) in requests.as_chunks::<3>().0.iter().zip(["first", "second"]) {
+        let prompt = |i: usize| batch[i].body["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt(0).contains("read article"));
+        assert!(prompt(1).contains("extract title") && prompt(1).contains(text));
+        assert_eq!(prompt(1), prompt(2));
+    }
+}
+
+#[cfg(feature = "ai")]
+#[tokio::test]
+async fn exhausted_selector_notifies_once_without_replaying_the_response() {
+    let _guard = ai_test_lock().lock().await;
+    let provider = ai::Server::start([r#"{"text":"one"}"#, "invalid", "invalid"]);
+    let openai = halo::harbor::ai::OpenAI::new(provider.base_url(), "test", "test-model").unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut engine = engine::Engine::new()
+        .with_ai(openai)
+        .with_rules(selector_retry_rules())
+        .with_middleware(
+            "lifecycle",
+            LifecycleMiddleware {
+                calls: calls.clone(),
+            },
+        )
+        .with_spider(RetryingRulesSpider::new(attempts.clone()))
+        .with_downloader(TestDownload)
+        .build();
+    engine.idle().await.unwrap();
+
+    assert_eq!(engine.scheduler().failed_len(), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["before_download", "error_selector"]
+    );
+    let errors = engine.scheduler().errors().join("\n");
+    assert!(errors.contains("field=article selectors[0]"), "{errors}");
+    assert_eq!(provider.finish().len(), 3);
+}
+
+#[tokio::test]
+async fn exhausted_selector_reports_the_original_row_only_for_row_fields() {
+    #[derive(Clone, Default)]
+    struct Errors(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl Middleware for Errors {
+        async fn error_selector(
+            &self,
+            _: &net::Response,
+            error: &str,
+            _: &Spec,
+        ) -> Result<(), middleware::Error> {
+            self.0.lock().unwrap().push(error.to_owned());
+            Ok(())
+        }
+    }
+
+    let yaml = r#"
+spider:
+  name: prices
+  start:
+    - node: index
+      url: https://example.org/list
+      middlewares:
+        - {name: retry, hook: error_selector, args: {count: 1, backoff: [0]}}
+        - {name: capture, hook: error_selector}
+graph:
+  nodes:
+    index:
+      fields:
+        rows:
+          default:
+            - {enabled: false, html: "<span>1</span>"}
+            - {enabled: true, html: "<span>private-row-value</span>"}
+        shared: {default: "<span>private-page-value</span>"}
+        price:
+          selectors:
+            - {kind: css, from: INPUT, expr: "b::text"}
+            - {kind: xpath, from: INPUT, expr: "number(//span)"}
+    detail: {}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      when: {from: $item.enabled, op: eq, value: true}
+      request: {node: detail, url: /detail, vals: {price: {from: $fields.price}}}
+"#;
+    for (input, location) in [
+        ("$item.html", "each=$fields.rows row=2 "),
+        ("$fields.shared", ""),
+    ] {
+        let config =
+            halo::harbor::config::Config::from_yaml(&yaml.replace("INPUT", input)).unwrap();
+        let errors = Errors::default();
+        let mut engine = engine::Engine::new()
+            .with_rules(config)
+            .with_middleware("capture", errors.clone())
+            .with_spider(RulesSpider::new())
+            .with_downloader(TestDownload)
+            .build();
+        engine.idle().await.unwrap();
+        let messages = errors.0.lock().unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let message = &messages[0];
+        assert!(
+            message.contains(&format!("{location}field=price selectors[1] failed:")),
+            "{message}"
+        );
+        assert_eq!(message.contains("each="), !location.is_empty());
+        assert_eq!(message.contains("row="), !location.is_empty());
+        assert!(!message.contains("private-"), "{message}");
+        assert_eq!(engine.scheduler().failed_len(), 1);
+        assert!(engine.scheduler().errors().join("\n").contains(message));
+    }
 }
 
 #[cfg(feature = "ai")]
@@ -842,7 +1046,7 @@ graph:
   nodes:
     index:
       fields:
-        codes: {extractors: [{kind: css, expr: "b::text"}]}
+        codes: {selectors: [{kind: css, expr: "b::text"}]}
   edges:
     - from: index
       kind: item
@@ -992,7 +1196,7 @@ graph:
     search:
       fields:
         title:
-          extractors:
+          selectors:
             - kind: json
               expr: "$.data.items[0].title"
   edges:
@@ -1110,19 +1314,19 @@ graph:
   nodes:
     list:
       fields:
-        links: {extractors: [{kind: json, expr: "$[*].url"}]}
-        codes: {extractors: [{kind: json, expr: "$[*].code"}]}
-        titles: {extractors: [{kind: json, expr: "$[*].title"}]}
+        rows: {selectors: [{kind: json, expr: "$"}]}
+        title: {default: "", selectors: [{kind: json, from: $item, expr: "$.title"}]}
     detail: {}
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       request:
         node: detail
-        url: {from: $fields.links}
+        url: {from: $item.url}
         vals:
-          code: {from: $fields.codes}
-          title: {from: $fields.titles}
+          code: {from: $item.code}
+          title: {from: $fields.title}
     - from: detail
       kind: item
       vals:
@@ -1182,14 +1386,15 @@ graph:
     list:
       fields:
         links:
-          extractors: [{kind: css, expr: "a.detail::attr(href)"}]
+          selectors: [{kind: css, expr: "a.detail::attr(href)"}]
     detail: {}
   edges:
     - from: list
       kind: request
+      each: $fields.links
       request:
         node: detail
-        url: {from: $fields.links}
+        url: {from: $item}
         allow_url_pattern: ['^https://example\.com/books/']
     - from: list
       kind: item
@@ -1233,16 +1438,18 @@ graph:
   nodes:
     list:
       fields:
+          rows:
+            selectors: [{kind: css, expr: "a.detail"}]
           links:
-            extractors:
-              - {kind: css, expr: "a.detail::attr(href)"}
+            selectors: [{kind: css, from: $item, expr: "a::attr(href)"}]
           titles:
-            extractors:
-              - {kind: css, expr: "a.detail::text"}
+            default: ""
+            selectors: [{kind: css, from: $item, expr: "a::text"}]
           codes:
-            extractors: [{kind: css, expr: "a.detail::attr(data-code)"}]
+            default: ""
+            selectors: [{kind: css, from: $item, expr: "a::attr(data-code)"}]
           category:
-            extractors: [{kind: css, expr: "h1::text"}]
+            selectors: [{kind: css, expr: "h1::text"}]
       binds:
         codes:
           kind: pipeline
@@ -1256,7 +1463,7 @@ graph:
     detail:
       fields:
           title:
-            extractors:
+            selectors:
               - {kind: css, expr: "h1::text"}
       binds:
         title:
@@ -1267,6 +1474,7 @@ graph:
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       when:
         from: $binds.urls
         op: present
@@ -1356,10 +1564,10 @@ graph:
     list:
       fields:
         title:
-          extractors: [{kind: css, expr: "h1.missing"}]
+          selectors: [{kind: css, expr: "h1.missing"}]
           default: Page title
         rows:
-          extractors: [{kind: css, expr: "a.missing"}]
+          selectors: [{kind: css, expr: "a.missing"}]
           default: [{text: One}, {text: One}, {text: x}, {text: ""}, {text: null}, {}, {text: Two}]
       middlewares:
         - {hook: before_item, name: dedup, args: {key: ["$item.title"]}}
@@ -1540,7 +1748,7 @@ graph:
     list:
       fields:
         rows:
-          extractors: [{kind: css, expr: "a.missing"}]
+          selectors: [{kind: css, expr: "a.missing"}]
           default: [{text: One}, {}, {text: Two}]
   edges:
     - from: list
@@ -1627,7 +1835,7 @@ graph:
     detail:
       fields:
           title:
-            extractors:
+            selectors:
               - {kind: css, expr: "h1::text"}
       binds:
         title:
@@ -1797,7 +2005,7 @@ graph:
     detail:
       fields:
           title:
-            extractors:
+            selectors:
               - {kind: css, expr: "h1::text"}
       binds:
         title:
@@ -2062,7 +2270,7 @@ graph:
         images:
           kind: image
           download: true
-          extractors:
+          selectors:
             - {{kind: css, expr: "img"}}
       binds: {{}}
   edges:
@@ -2102,7 +2310,7 @@ graph:
       fields:
           images:
             kind: image
-            extractors:
+            selectors:
               - {kind: css, expr: "img"}
       binds: {}
   edges:
@@ -2339,10 +2547,10 @@ graph:
       fields:
         title:
           default: ""
-          extractors: [{kind: css, expr: "h1::text"}]
+          selectors: [{kind: css, expr: "h1::text"}]
         category:
           default: "books"
-          extractors: [{kind: css, expr: "h2::text"}]
+          selectors: [{kind: css, expr: "h2::text"}]
   edges:
     - {from: index, kind: item}
 item:
@@ -2411,7 +2619,7 @@ graph:
     page:
       fields:
           next:
-            extractors:
+            selectors:
               - {kind: css, expr: "a.next::attr(href)"}
       binds:
         next_url:
@@ -2459,7 +2667,7 @@ graph:
       fields:
         title:
           default: ""
-          extractors: [{kind: json, expr: "$[0].title"}]
+          selectors: [{kind: json, expr: "$[0].title"}]
   edges: []
 "#,
     )

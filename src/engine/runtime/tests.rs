@@ -98,7 +98,7 @@ graph: {nodes: {index: {}}}
         .await
         .unwrap();
     let (_stop, stopped) = oneshot::channel();
-    runtime.load.take().unwrap()(scheduler.clone(), stopped)
+    runtime.load.take().unwrap()(scheduler.clone(), stopped, Default::default())
         .await
         .unwrap();
     assert_eq!(scheduler.trace_len(), 3);
@@ -206,7 +206,7 @@ item:
     let mut runtime = engine().with_load(Queue::new([invalid, skipped])).build();
     let (_stop, stopped) = oneshot::channel();
     let scheduler = runtime.scheduler.clone();
-    runtime.load.take().unwrap()(scheduler.clone(), stopped)
+    runtime.load.take().unwrap()(scheduler.clone(), stopped, Default::default())
         .await
         .unwrap();
     assert_eq!(scheduler.trace_ids(), ["skipped"]);
@@ -260,7 +260,7 @@ graph:
     index:
       fields:
         title:
-          extractors: [{kind: ai, expr: "extract title"}]
+          selectors: [{kind: ai, expr: "extract title"}]
   edges: []
 "#,
         )
@@ -276,7 +276,9 @@ graph:
     let (_stop, stopped) = oneshot::channel();
     let scheduler = runtime.scheduler.clone();
     let load = runtime.load.take().unwrap();
-    load(scheduler.clone(), stopped).await.unwrap();
+    load(scheduler.clone(), stopped, Default::default())
+        .await
+        .unwrap();
     assert_eq!(scheduler.trace_ids(), ["explicit", "fallback"]);
     let requests = scheduler.next_requests(2).await.unwrap();
     assert_eq!(requests.len(), 2);
@@ -909,7 +911,7 @@ async fn loader_panic_stops_the_actor_and_closes_the_downloader() {
         events,
         registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
-        load: Some(Box::new(|_, _| {
+        load: Some(Box::new(|_, _, _| {
             tokio::spawn(async { panic!("load failed") })
         })),
     });
@@ -1063,7 +1065,7 @@ async fn unsupported_mode_stops_load_and_drains_the_active_claim_before_release(
         events,
         registry: Arc::new(middleware::Registry::new()),
         middlewares: Vec::new(),
-        load: Some(Box::new(move |_, stop| {
+        load: Some(Box::new(move |_, stop, _| {
             tokio::spawn(async move {
                 stop.await.unwrap();
                 stopped.send(()).unwrap();

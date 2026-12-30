@@ -1,5 +1,3 @@
-#[cfg(feature = "runtime-tracing")]
-use fastrace::future::FutureExt as _;
 use kameo::actor::ActorRef;
 use kameo::message::{Context, Message};
 use tokio::time::Instant;
@@ -34,7 +32,7 @@ pub(super) fn spawn<S, D, E, O>(
         .tracing
         .request_span(&request, &request.leased_by);
     #[cfg(not(feature = "runtime-tracing"))]
-    let _ = engine.config.tracing;
+    let _ = &engine.config.tracing;
     let id = task::Id::new();
     let done_id = id.clone();
     let future = async move {
@@ -57,7 +55,7 @@ pub(super) fn spawn<S, D, E, O>(
             .await;
     };
     #[cfg(feature = "runtime-tracing")]
-    let handle = tokio::spawn(future.in_span(span));
+    let handle = tokio::spawn(engine.config.tracing.scope(span, future));
     #[cfg(not(feature = "runtime-tracing"))]
     let handle = tokio::spawn(future);
     engine.requests.insert(id, handle);

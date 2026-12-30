@@ -15,7 +15,7 @@
 - Browser Downloader 使用 `thirtyfour` 驱动 Chrome/Chromium，支持渲染 DOM、Session Cookie 复用和 CSS 等待。
 - 内置 CSS、CSS Healing、XPath、RFC 9535 JSONPath 和显式的 OpenAI-compatible JSON 对象提取。CSS 与 XPath 共用 HTML DOM。
 - Item 使用独立 Store 合同，默认实现为本地 JSONL。
-- 可选 `fastrace` 运行期追踪为每条 Request 建立独立链路，不改变业务 `trace_id` 或爬虫控制流。
+- 可选 `fastrace` 运行期追踪按任务运行采样，跨 Worker 查看响应正文、解析、子请求及 Item 写入结果。见[使用手册](docs/usage.zh-CN.md#运行期追踪)。
 
 ## 快速开始
 

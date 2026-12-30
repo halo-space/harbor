@@ -1,50 +1,20 @@
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 
 use super::value::{self, Context};
 use crate::graph::rules::{Bind, Transform, ValueRef};
 use crate::utils::template::{self, Part};
-use crate::{graph, net};
 
-/// 使用加载配置时排好的依赖顺序，同一页的每个 bind 只计算一次。
-pub(super) fn evaluate(
-    node: &graph::node::Config,
-    request: &net::Request,
-    response: &net::Response,
-    fields: &IndexMap<String, Value>,
-    url_templates: &HashSet<&str>,
-) -> Result<IndexMap<String, Value>, crate::Error> {
-    let mut bind = IndexMap::new();
-    for (name, spec) in &node.binds {
-        let context = Context {
-            request,
-            response,
-            fields,
-            binds: &bind,
-            preview: None,
-            item: None,
-        };
-        let value = compute(spec, &context, url_templates.contains(name.as_str()))?;
-        bind.insert(name.clone(), value);
-    }
-    Ok(bind)
-}
-
-pub(super) fn compute(
-    spec: &Bind,
-    context: &Context<'_>,
-    is_url: bool,
-) -> Result<Value, crate::Error> {
+pub(super) fn compute(spec: &Bind, context: &Context<'_>) -> Result<(Value, bool), crate::Error> {
     match spec {
         Bind::Pipeline { from, transforms } => {
             let mut value = value::resolve_path(from, context)?;
             for transform in transforms {
                 value = apply(value, transform, context)?;
             }
-            Ok(value)
+            Ok((value, false))
         }
-        Bind::Template { template, vars } => render(template, vars, context, is_url),
+        Bind::Template { template, vars } => render(template, vars, context),
     }
 }
 
@@ -130,67 +100,34 @@ pub(super) fn render(
     template: &str,
     vars: &IndexMap<String, ValueRef>,
     context: &Context<'_>,
-    is_url: bool,
-) -> Result<Value, crate::Error> {
+) -> Result<(Value, bool), crate::Error> {
     let parts = template::parse(template)
         .map_err(|error| crate::Error::message(format!("invalid template: {error}")))?;
-    let mut values = HashMap::with_capacity(vars.len());
-    let mut array_len = None;
-    for &part in &parts {
-        let Part::Variable(name) = part else { continue };
-        if values.contains_key(name) {
-            continue;
-        }
-        let value_ref = vars.get(name).ok_or_else(|| {
-            crate::Error::message(format!("template contains undeclared variable: {name}"))
-        })?;
-        let value = value::resolve(value_ref, context)?;
-        if value.is_null() {
-            return Ok(Value::Null);
-        }
-        if value.is_object() {
-            return Err(crate::Error::message(format!(
-                "template variable {name} must be scalar or array"
-            )));
-        }
-        if let Some(items) = value.as_array() {
-            let len = *array_len.get_or_insert(items.len());
-            if items.len() != len {
-                return Err(crate::Error::message(format!(
-                    "template variable {name} has {} values but another variable has {len}",
-                    items.len()
-                )));
-            }
-        }
-        values.insert(name, value);
-    }
-
-    let render_row = |index: usize| -> Result<Value, crate::Error> {
-        let mut rendered = String::with_capacity(template.len());
-        for &part in &parts {
-            match part {
-                Part::Text(text) => rendered.push_str(text),
-                Part::Variable(name) => {
-                    let value = &values[name];
-                    let row = value.as_array().map_or(value, |rows| &rows[index]);
-                    if is_url && value::blank(row) {
-                        // Keep the slot so URL filtering preserves the original vals and idx.
-                        return Ok(Value::Null);
-                    }
-                    rendered.push_str(&value::scalar(row)?);
+    let mut rendered = String::with_capacity(template.len());
+    // A blank variable prevents navigation but must not rewrite the same text in an Item.
+    let mut incomplete = false;
+    for part in parts {
+        match part {
+            Part::Text(text) => rendered.push_str(text),
+            Part::Variable(name) => {
+                let source = vars.get(name).ok_or_else(|| {
+                    crate::Error::message(format!("template contains undeclared variable: {name}"))
+                })?;
+                let value = value::resolve(source, context)?;
+                if value.is_null() {
+                    return Ok((Value::Null, true));
                 }
+                incomplete |= value::blank(&value);
+                if value.is_array() || value.is_object() {
+                    return Err(crate::Error::message(format!(
+                        "template variable {name} must be scalar; use each on the edge and select a field from $item"
+                    )));
+                }
+                rendered.push_str(&value::scalar(&value)?);
             }
         }
-        Ok(Value::String(rendered))
-    };
-
-    match array_len {
-        Some(len) => (0..len)
-            .map(render_row)
-            .collect::<Result<_, _>>()
-            .map(Value::Array),
-        None => render_row(0),
     }
+    Ok((Value::String(rendered), incomplete))
 }
 
 fn resolve_argument(value: &Value, context: &Context<'_>) -> Result<Value, crate::Error> {
@@ -206,6 +143,7 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::*;
+    use crate::net;
 
     #[test]
     fn add_supports_literal_and_reference_integers() {

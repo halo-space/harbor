@@ -43,9 +43,14 @@ async fn download(
     registry: &middleware::Registry,
     feedback: &mut Option<Feedback>,
     attempt: usize,
+    _index: usize,
 ) -> Result<Option<middleware::registry::Output<net::Response>>, crate::Error> {
     let fetch = async {
         crate::trace::record_http_method(&request.method);
+        #[cfg(feature = "runtime-tracing")]
+        if _index == 0 {
+            crate::trace::data::request(request);
+        }
         let Some(result) = responses.next().await else {
             return Ok(None);
         };
@@ -55,6 +60,8 @@ async fn download(
         }
         let response = result?;
         crate::trace::record_http_status(response.status);
+        #[cfg(feature = "runtime-tracing")]
+        crate::trace::data::response(&response, _index + 1);
         if response.vals.get("topic") != request.vals.get("topic") {
             return Err(downloader::Error::InvalidConfig(
                 "downloader must preserve vals.topic".to_string(),
@@ -62,9 +69,7 @@ async fn download(
         }
         Ok(Some(response))
     };
-    let Some(response) =
-        crate::trace::operation("downloader.fetch", Some(attempt), fetch, |_| "download").await?
-    else {
+    let Some(response) = crate::trace::fetch(attempt, fetch).await? else {
         return Ok(None);
     };
     let after_download = async {
@@ -119,7 +124,9 @@ where
         .await;
         let mut request = match result? {
             middleware::registry::Output::Continue(request) => request,
-            middleware::registry::Output::Skip { .. } => {
+            middleware::registry::Output::Skip { middleware: _name } => {
+                #[cfg(feature = "runtime-tracing")]
+                crate::trace::data::event("request.skip", [("middleware", _name)]);
                 stats.filter(claimed.node_key(), 1);
                 return Ok(());
             }
@@ -129,6 +136,8 @@ where
         let allowed_domains = executor.allowed_domains(&request).await?;
         request.set_allowed_domains(allowed_domains);
         if !is_allowed(&request) {
+            #[cfg(feature = "runtime-tracing")]
+            crate::trace::data::event("request.skip", [("reason", "allowed_domains".into())]);
             stats.filter(claimed.node_key(), 1);
             return Ok(());
         }
@@ -147,11 +156,20 @@ where
                     &registry,
                     &mut feedback,
                     download_attempt + 1,
+                    index,
                 )
                 .await
                 {
                     Ok(Some(middleware::registry::Output::Continue(response))) => response,
-                    Ok(Some(middleware::registry::Output::Skip { .. })) => {
+                    Ok(Some(middleware::registry::Output::Skip { middleware: _name })) => {
+                        #[cfg(feature = "runtime-tracing")]
+                        crate::trace::data::event(
+                            "response.skip",
+                            [
+                                ("middleware", _name),
+                                ("response.index", (index + 1).to_string()),
+                            ],
+                        );
                         index += 1;
                         continue;
                     }
@@ -200,6 +218,14 @@ where
         };
         if let Some(delay) = download_retry.download_delay(download_attempt, &error) {
             download_attempt += 1;
+            #[cfg(feature = "runtime-tracing")]
+            crate::trace::data::event(
+                "download.retry",
+                [
+                    ("delay_ms", delay.as_millis().to_string()),
+                    ("attempt", download_attempt.to_string()),
+                ],
+            );
             tracing::warn!(request_id = %claimed.id, attempt = download_attempt,
                 delay_ms = delay.as_millis(), %error, "retrying download");
             tokio::time::sleep(delay).await;
@@ -246,11 +272,20 @@ async fn parse(
     .await?
     {
         middleware::registry::Output::Continue(response) => response,
-        middleware::registry::Output::Skip { .. } => return Ok(None),
+        middleware::registry::Output::Skip { middleware: _name } => {
+            #[cfg(feature = "runtime-tracing")]
+            crate::trace::data::event(
+                "response.skip",
+                [
+                    ("middleware", _name),
+                    ("response.index", (index + 1).to_string()),
+                ],
+            );
+            return Ok(None);
+        }
     };
 
-    let parse_retry = registry
-        .retry_policy(&response.middlewares, "error_parse")
+    let parse_retry = middleware::Registry::retry_policy(&response.middlewares, "error_parse")
         .map_err(crate::Error::Middleware)?;
     let submitted = parse_retry.delay(0).map(|_| Arc::default());
     let mut parse_attempt = 0;
@@ -265,7 +300,13 @@ async fn parse(
                 submitted.clone(),
                 parse_attempt,
                 index,
-                async { executor.parse(request.clone(), response.clone()).await },
+                async {
+                    #[cfg(feature = "runtime-tracing")]
+                    fastrace::prelude::LocalSpan::add_property(|| {
+                        ("response.index", (index + 1).to_string())
+                    });
+                    executor.parse(request.clone(), response.clone()).await
+                },
             ),
             crate::trace::error_class,
         )
@@ -283,6 +324,22 @@ async fn parse(
                 return Err(crate::Error::message(
                     SpiderError::EngineStopped.to_string(),
                 ));
+            }
+            Err(error @ crate::Error::Graph(crate::error::graph::Error::Selector { .. })) => {
+                // The selector has already used its budget. Do not replay the entire response.
+                let message = error.to_string();
+                if let Err(callback_error) = crate::trace::operation(
+                    "middleware.error_selector",
+                    None,
+                    registry.error_selector(&response, &message),
+                    |_| "middleware",
+                )
+                .await
+                {
+                    tracing::error!(request_id = %claimed.id, %callback_error,
+                        "failed to run selector error middleware");
+                }
+                return Err(error);
             }
             Err(error) if is_parse_error(&error) => {
                 if let Some(delay) = parse_retry.delay(parse_attempt) {

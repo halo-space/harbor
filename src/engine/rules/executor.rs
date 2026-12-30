@@ -1,87 +1,60 @@
-use std::sync::Arc;
+use indexmap::IndexMap;
+use std::sync::{Arc, OnceLock};
 
-use crate::{config, harbor, net};
+use self::value::Context;
+use super::preview::{Edge, Error, Preview};
+use crate::{config, graph, harbor, item, net};
 
 mod bind;
 mod build;
 mod condition;
+mod eval;
 mod field;
+mod plan;
 mod preview;
 mod value;
 
 pub(super) use preview::inspect;
 
-/// 解释执行当前 Rules node，并把产物送回统一 Spider/Tx 链路。
-pub(crate) async fn execute<P>(
+struct Batch<I> {
+    report: Edge,
+    requests: Vec<net::Request>,
+    items: Vec<I>,
+    // Only preview needs the original positions after filtering and before middleware.
+    rows: Vec<usize>,
+    invalid: usize,
+}
+
+type Batches<I> = IndexMap<usize, Batch<I>>;
+
+pub(crate) async fn execute<P: harbor::Spider>(
     spider: &P,
-    schemas: Arc<crate::item::schema::Store>,
+    schemas: Arc<item::schema::Store>,
     config: &config::Config,
     request: &net::Request,
     response: &net::Response,
-) -> Result<Vec<serde_json::Value>, crate::Error>
-where
-    P: harbor::Spider,
-{
-    let node_key = request.node_key();
-    let node =
-        config.graph.nodes.get(node_key).ok_or_else(|| {
-            crate::Error::message(format!("rules node does not exist: {node_key}"))
-        })?;
-
-    let edges = config
-        .graph
-        .edges
-        .iter()
-        .filter(|edge| edge.from == node_key);
-    let (url_fields, url_templates) =
-        field::url_sources(node, edges.clone().filter_map(|edge| edge.request.as_ref()));
-    let fields = field::parse(&node.fields, response, &url_fields).await?;
-    let bind = bind::evaluate(node, request, response, &fields, &url_templates)?;
-    let context = value::Context {
-        request,
-        response,
-        fields: &fields,
-        binds: &bind,
-        preview: None,
-        item: None,
-    };
-
-    let keys = scroll_keys(request, &fields, &bind)?;
+) -> Result<Vec<serde_json::Value>, crate::Error> {
+    let (batches, keys) = collect::<P::Item>(config, request, response, &schemas, None).await?;
     let mut requests = Vec::new();
+    let mut handler = None;
     let mut filtered = Vec::new();
     let mut invalid = 0;
-    let mut handler = None;
-    for edge in edges {
-        if !condition::matches(edge.when.as_ref(), &context)? {
-            continue;
+    for (index, batch) in batches {
+        if batch.report.filtered > 0
+            && let Some(node) = batch.report.node
+        {
+            filtered.push((node, batch.report.filtered));
         }
-        match edge.kind {
-            crate::graph::edge::Kind::Request => {
-                let (batch, count) = build::requests(config, edge, &context)?;
-                requests.extend(batch);
-                if count > 0
-                    && let Some(spec) = &edge.request
-                {
-                    filtered.push((spec.node.as_str(), count));
-                }
-            }
-            crate::graph::edge::Kind::Item => {
-                let item = config.item.as_ref().ok_or_else(|| {
-                    crate::Error::message("item edge requires top-level item config")
-                })?;
-                if handler.is_some() {
-                    return Err(crate::Error::message(format!(
-                        "rules node {node_key} has more than one item edge"
-                    )));
-                }
-                let (items, count) =
-                    build::items::<P::Item>(node, item, edge, &context, &schemas).await?;
-                invalid = count;
-                handler = Some((edge.function.as_deref().unwrap_or("item"), items));
-            }
+        requests.extend(batch.requests);
+        invalid += batch.invalid;
+        if !batch.items.is_empty() {
+            let name = config.graph.edges[index]
+                .function
+                .as_deref()
+                .unwrap_or("item");
+            handler = Some((name, batch.items));
         }
     }
-
     if !requests.is_empty() {
         spider.tx().request(requests).await?;
     }
@@ -101,8 +74,8 @@ where
         && let Some(stats) = context.stats()
     {
         for (target, count) in filtered {
-            stats.total(target, count);
-            stats.filter(target, count);
+            stats.total(&target, count);
+            stats.filter(&target, count);
         }
         if invalid != 0 {
             stats.total("items", invalid);
@@ -110,6 +83,254 @@ where
         }
     }
     Ok(keys)
+}
+
+async fn collect<I: item::Item>(
+    config: &config::Config,
+    request: &net::Request,
+    response: &net::Response,
+    schemas: &item::schema::Store,
+    mut preview: Option<&mut Preview>,
+) -> Result<(Batches<I>, Vec<serde_json::Value>), crate::Error> {
+    let name = request.node_key();
+    let node = config
+        .graph
+        .nodes
+        .get(name)
+        .ok_or_else(|| crate::Error::message(format!("rules node does not exist: {name}")))?;
+    let edges = config
+        .graph
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge.from == name);
+    let plan = plan::Plan::new(config, request)?;
+    let mut batches = Batches::new();
+    let mut items = None;
+    for (index, edge) in edges {
+        if edge.kind == graph::edge::Kind::Item {
+            let spec = config
+                .item
+                .as_ref()
+                .ok_or_else(|| crate::Error::message("item edge requires top-level item config"))?;
+            items = Some(build::Items::new(node, spec, schemas)?);
+        }
+        let report = Edge {
+            index,
+            kind: edge.kind,
+            node: edge.request.as_ref().map(|r| r.node.clone()),
+            matched: Some(false),
+            count: 0,
+            filtered: 0,
+        };
+        batches.insert(
+            index,
+            Batch {
+                report,
+                requests: Vec::new(),
+                items: Vec::new(),
+                rows: Vec::new(),
+                invalid: 0,
+            },
+        );
+    }
+    let soup = OnceLock::new();
+    let mut eval = eval::Eval::new(node, request, response, &plan, &soup, preview.is_some());
+    if preview.is_none() {
+        eval.fields.retry =
+            crate::middleware::Registry::retry_policy(&response.middlewares, "error_selector")?;
+    }
+    for path in &plan.page {
+        eval.require(path, None, preview.as_deref_mut()).await?;
+    }
+
+    // The batch indexes preserve declaration order across non-adjacent edges.
+    for (&each, branches) in &plan.groups {
+        let source = match each
+            .map(|path| value::resolve_path(path, &eval.context(None)))
+            .transpose()
+        {
+            Ok(source) => source,
+            Err(err) => {
+                let Some(out) = preview.as_deref_mut() else {
+                    return Err(err);
+                };
+                for branch in branches {
+                    let index = branch.index;
+                    batches[&index].report.matched = None;
+                    let mut issue = Error::new("edges", &err).with_row(each, None);
+                    issue.index = Some(index);
+                    if let crate::Error::Graph(graph::Error::Dependency(path)) = &err {
+                        issue.depends = Some(path.clone());
+                    }
+                    out.errors.push(issue);
+                }
+                continue;
+            }
+        };
+        let rows = each.zip(source.as_ref().map(value::each));
+        for i in 0..rows.map_or(1, |(_, rows)| rows.len()) {
+            let row = rows.map(|(each, rows)| value::Row {
+                each,
+                index: i + 1,
+                item: &rows[i],
+                paths: &plan.paths,
+            });
+            for branch in branches {
+                let index = branch.index;
+                let batch = &mut batches[&index];
+                let result = batch
+                    .emit(
+                        config,
+                        branch,
+                        &mut eval,
+                        row,
+                        items.as_ref(),
+                        preview.as_deref_mut(),
+                    )
+                    .await;
+                if let Err(err) = result {
+                    let Some(out) = preview.as_deref_mut() else {
+                        return Err(err);
+                    };
+                    if batch.report.matched != Some(true) {
+                        batch.report.matched = None;
+                    }
+                    out.errors.push(
+                        Error::at("edges", None, Some(index), err)
+                            .with_row(each, row.map(|r| r.index)),
+                    );
+                }
+            }
+            if row.is_some() {
+                eval.clear_row();
+            }
+        }
+    }
+    let keys = if let Some(out) = preview {
+        out.fields = eval.fields.values;
+        out.binds = eval.binds;
+        Vec::new()
+    } else {
+        scroll_keys(request, &eval.fields.values, &eval.binds)?
+    };
+    Ok((batches, keys))
+}
+
+impl<I: item::Item> Batch<I> {
+    async fn emit(
+        &mut self,
+        config: &config::Config,
+        branch: &plan::Branch,
+        eval: &mut eval::Eval<'_>,
+        row: Option<value::Row<'_>>,
+        items: Option<&build::Items<'_>>,
+        mut preview: Option<&mut Preview>,
+    ) -> Result<(), crate::Error> {
+        let edge = &config.graph.edges[branch.index];
+        let matched =
+            condition::matches(edge.when.as_ref(), eval, row, preview.as_deref_mut()).await?;
+        #[cfg(feature = "runtime-tracing")]
+        crate::trace::data::event(
+            "when",
+            [
+                ("edge", branch.index.to_string()),
+                ("row", row.map(|r| r.index.to_string()).unwrap_or_default()),
+                ("matched", matched.to_string()),
+            ],
+        );
+        if !matched {
+            return Ok(());
+        }
+        self.report.matched = Some(true);
+        let target = if let Some(spec) = &edge.request {
+            if let Some(path) = edge.url_input() {
+                eval.require(path, row, preview.as_deref_mut()).await?;
+                if eval.incomplete_url(path) {
+                    #[cfg(feature = "runtime-tracing")]
+                    crate::trace::data::event(
+                        "request.skip",
+                        [
+                            ("reason", "incomplete_url".into()),
+                            ("edge", branch.index.to_string()),
+                        ],
+                    );
+                    return Ok(());
+                }
+            }
+            let Some(request) = build::target(spec, &eval.context(row))? else {
+                #[cfg(feature = "runtime-tracing")]
+                crate::trace::data::event(
+                    "request.skip",
+                    [
+                        ("reason", "empty_url".into()),
+                        ("edge", branch.index.to_string()),
+                    ],
+                );
+                return Ok(());
+            };
+            if !spec.allows(&request.url) {
+                #[cfg(feature = "runtime-tracing")]
+                crate::trace::data::event(
+                    "request.skip",
+                    [
+                        ("reason", "allow_url_pattern".into()),
+                        ("edge", branch.index.to_string()),
+                    ],
+                );
+                self.report.filtered += 1;
+                return Ok(());
+            }
+            Some((spec, request))
+        } else {
+            None
+        };
+        for path in &branch.outputs {
+            eval.require(path, row, preview.as_deref_mut()).await?;
+        }
+        let context = &eval.context(row);
+        if let Some((spec, request)) = target {
+            let request = build::request(request, config, spec, context)?;
+            if preview.is_some()
+                && let Some(row) = row
+            {
+                self.rows.push(row.index);
+            }
+            self.requests.push(request);
+        } else if let Some(out) = preview {
+            // Preview keeps incomplete rows without deserializing the user's Rust type.
+            let fields = &config.graph.nodes[&edge.from].fields;
+            let item = config.item.as_ref().expect("checked item edge");
+            let values = build::item_with(fields, item, edge, context, |field, err| {
+                out.errors.push(
+                    Error::at("items", Some(field), Some(self.items.len()), err)
+                        .with_row(edge.each.as_deref(), context.item.map(|r| r.index)),
+                );
+                Ok(())
+            })?;
+            self.items.push(I::from_values(values)?);
+            if let Some(row) = context.item {
+                self.rows.push(row.index);
+            }
+        } else if let Some(item) = items
+            .expect("checked item edge")
+            .make(edge, context)
+            .await?
+        {
+            self.items.push(item);
+        } else {
+            self.invalid += 1;
+            #[cfg(feature = "runtime-tracing")]
+            crate::trace::data::event(
+                "item.skip",
+                [
+                    ("reason", "validate".into()),
+                    ("edge", branch.index.to_string()),
+                ],
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn scroll_keys(
@@ -162,6 +383,267 @@ mod tests {
         response
     }
 
+    async fn run(config: &config::Config, page: &net::Response) -> Batches<item::Map> {
+        let request = page
+            .request
+            .clone()
+            .with_node(config.graph.edges[0].from.clone());
+        collect(config, &request, page, &item::schema::Store::new(), None)
+            .await
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn skipped_details_do_not_parse_their_output_or_block_items_and_pagination() {
+        let config = config::Config::from_yaml(
+            r#"
+spider:
+  name: funds
+  start: [{node: index, url: https://example.com/list}]
+graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        enabled: {selectors: [{kind: json, from: $item, expr: "$.enabled"}]}
+        detail: {selectors: [{kind: json, from: $item.meta, expr: "$.path"}]}
+        next: {selectors: [{kind: json, expr: "$.next"}]}
+      binds:
+        url: {kind: template, template: "/{path}", vars: {path: {from: $binds.path}}}
+        path: {kind: pipeline, from: $fields.detail, transforms: [{kind: trim}]}
+        code: {kind: pipeline, from: $item.code}
+    detail: {}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      when:
+        all:
+          - {from: $fields.enabled, op: eq, value: true}
+          - {from: $binds.code, op: eq, value: {from: $item.code}}
+      request: {node: detail, url: {from: $binds.url}}
+    - from: index
+      kind: item
+      each: $fields.rows
+      vals: {title: {from: $item.title}}
+    - from: index
+      kind: request
+      when: {from: $fields.next, op: present}
+      request: {node: index, url: {from: $fields.next}}
+item:
+  schema:
+    fields:
+      code: {type: string}
+      title: {type: string}
+"#,
+        )
+        .unwrap();
+        let page = response(
+            r#"{"rows":[
+          {"code":"001","title":"基金A","enabled":true,"meta":{"path":"a"}},
+          {"code":"002","title":"基金B","enabled":false,"meta":{"path":{"bad":true}}},
+          {"code":"003","title":"基金C","enabled":true,"meta":{"path":"c"}}
+        ],"next":"/page2"}"#,
+        );
+        let output = run(&config, &page).await;
+        let details = &output[&0].requests;
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0].url, "https://example.com/a");
+        assert_eq!(details[1].url, "https://example.com/c");
+        assert_eq!(details[1].vals["idx"], 3);
+        assert_eq!(output[&1].items.len(), 3);
+        assert_eq!(output[&1].items[1].fields()["code"], "002");
+        assert_eq!(output[&1].items[1].fields()["title"], "基金B");
+        assert_eq!(output[&2].requests[0].url, "https://example.com/page2");
+
+        let invalid =
+            response(r#"{"rows":[{"enabled":true,"code":"002","meta":{"path":{"bad":true}}}]}"#);
+        assert!(
+            collect::<item::Map>(
+                &config,
+                &invalid.request,
+                &invalid,
+                &item::schema::Store::new(),
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "ai")]
+    #[tokio::test]
+    async fn shared_ai_is_lazy_and_scoped_to_one_response_or_one_row() {
+        use crate::ai::{
+            OpenAI,
+            server::{Reply, start_with},
+        };
+        let yaml = r#"
+spider:
+  name: articles
+  start: [{node: index, url: https://example.com/}]
+graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: css, expr: article}]}
+        title:
+          selectors:
+            - {kind: css, from: $item, expr: "h1::text"}
+            - {kind: json, from: $fields.article, expr: "$.title"}
+        author:
+          selectors:
+            - {kind: css, from: $item, expr: "b::text"}
+            - {kind: json, from: $fields.article, expr: "$.author"}
+        page: {default: context}
+        article: {selectors: [{kind: ai, from: $item.text, expr: "extract title and author"}]}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      when: {from: $item.text, op: ne, value: skip}
+      request:
+        node: index
+        url: /a
+        vals: {title: {from: $fields.title}, author: {from: $fields.author}}
+    - from: index
+      kind: request
+      each: $fields.rows
+      when: {from: $item.text, op: ne, value: skip}
+      request: {node: index, url: /b, vals: {title: {from: $fields.title}}}
+"#;
+        for (source, count) in [("$item.text", 2), ("$fields.page", 1)] {
+            let yaml = yaml.replacen("$item.text", source, 1);
+            let spec = config::Config::from_yaml(&yaml).unwrap();
+            let server = start_with(vec![
+                Reply::completion(Some(r#"{"title":"Second","author":"Amy"}"#)),
+                Reply::completion(Some(r#"{"title":"Third","author":"Sam"}"#)),
+            ]);
+            let client = Arc::new(OpenAI::new(server.base_url(), "test", "test-model").unwrap());
+            let mut first =
+                response("<article>skip</article><article><h1>One</h1><b>Bob</b></article>");
+            first.attach_ai(Some(client.clone()));
+            let output = run(&spec, &first).await;
+            assert_eq!(output[&0].requests.len(), 1);
+            assert_eq!(output[&1].requests.len(), 1);
+            assert_eq!(output[&0].requests[0].vals["idx"], 2);
+            assert_eq!(output[&0].requests[0].vals["title"], "One");
+            assert_eq!(server.request_count(), 0);
+
+            let mut page = response(
+                "<article><h1>One</h1><b>Bob</b></article><article>second</article><article>skip</article><article>third</article>",
+            );
+            page.attach_ai(Some(client));
+            let output = run(&spec, &page).await;
+            assert_eq!(server.request_count(), count);
+            assert_eq!(output[&1].requests[2].vals["idx"], 4);
+            assert_eq!(output[&0].requests[1].vals["title"], "Second");
+            assert_eq!(output[&0].requests[1].vals["author"], "Amy");
+            assert_eq!(
+                output[&1].requests[2].vals["title"],
+                if count == 2 { "Third" } else { "Second" }
+            );
+        }
+    }
+
+    #[cfg(feature = "ai")]
+    #[tokio::test]
+    async fn selector_retry_is_per_row_and_fallback_and_disabled_in_preview() {
+        use crate::ai::{
+            OpenAI,
+            server::{Reply, start_with},
+        };
+        let config = config::Config::from_yaml(
+            r#"
+spider:
+  name: funds
+  start: [{node: index, url: https://example.com/}]
+graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        article:
+          selectors:
+            - {kind: ai, from: $item.title, expr: "first choice"}
+            - {kind: ai, from: $item.title, expr: "second choice"}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      request: {node: index, url: /detail, vals: {article: {from: $fields.article}}}
+"#,
+        )
+        .unwrap();
+        // The first choice recovers with an empty object. Only the fallback may run next.
+        let replies = [
+            "invalid",
+            "{}",
+            "invalid",
+            r#"{"code":"001"}"#,
+            "invalid",
+            "{}",
+            "invalid",
+            r#"{"code":"002"}"#,
+            "invalid",
+            r#"{"code":"unexpected"}"#,
+        ];
+        let server = start_with(
+            replies
+                .into_iter()
+                .map(|s| Reply::completion(Some(s)))
+                .collect(),
+        );
+        let mut page = response(r#"{"rows":[{"title":"A"},{"title":"B"}]}"#);
+        page.request = page.request.with_node("index");
+        page.middlewares.push(
+            crate::middleware::Spec::new("retry")
+                .hook("error_selector")
+                .args(serde_json::json!({"count": 1, "backoff": [0]})),
+        );
+        page.attach_ai(Some(Arc::new(
+            OpenAI::new(server.base_url(), "test", "test-model").unwrap(),
+        )));
+        let output = run(&config, &page).await;
+        assert_eq!(output[&0].requests[0].vals["article"]["code"], "001");
+        assert_eq!(output[&0].requests[1].vals["article"]["code"], "002");
+        assert_eq!(server.request_count(), 8);
+        for _ in 0..2 {
+            for expr in [
+                "first choice",
+                "first choice",
+                "second choice",
+                "second choice",
+            ] {
+                let request = server.request(std::time::Duration::from_secs(1)).unwrap();
+                assert!(request.contains(expr));
+            }
+        }
+        let mut preview = Preview::default();
+        page.body = r#"{"rows":[{"title":"C"}]}"#.into();
+        collect::<item::Map>(
+            &config,
+            &page.request,
+            &page,
+            &item::schema::Store::new(),
+            Some(&mut preview),
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.request_count(), 9);
+        assert_eq!(preview.matches["article"][0].kind, "error");
+        assert_eq!(preview.matches["article"][0].row, Some(1));
+    }
+
+    fn valid_links(value: &Value) -> Vec<(usize, &str)> {
+        value::each(value)
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, link)| build::url(link).unwrap().map(|url| (idx, url)))
+            .collect()
+    }
+
     #[test]
     fn url_edges_reject_wrong_types_even_between_valid_links() {
         use serde_json::json;
@@ -172,10 +654,10 @@ mod tests {
             json!({"url": "/two"}),
             json!([["/two"]]),
         ] {
-            assert!(build::extract_urls(&invalid).is_err());
+            assert!(build::url(&invalid).is_err());
             let input = json!(["/one", invalid, "/three"]);
-            let error = build::extract_urls(&input).unwrap_err();
-            assert!(error.to_string().contains("row 2 must be a string or null"));
+            let error = build::url(&input).unwrap_err();
+            assert!(error.to_string().contains("use each"));
         }
     }
 
@@ -193,7 +675,7 @@ mod tests {
                 "app:open"
             ]),
         ] {
-            assert!(build::extract_urls(&links).unwrap().is_empty());
+            assert!(valid_links(&links).is_empty());
         }
         let links = json!([
             "http://example.com/a",
@@ -205,7 +687,7 @@ mod tests {
             "?at=12:34"
         ]);
         assert_eq!(
-            build::extract_urls(&links).unwrap(),
+            valid_links(&links),
             [
                 (0, "http://example.com/a"),
                 (2, "https://example.com/b"),
@@ -228,13 +710,10 @@ mod tests {
             json!([]),
             json!([null, "", " "]),
         ] {
-            assert!(build::extract_urls(&empty).unwrap().is_empty());
+            assert!(valid_links(&empty).is_empty());
         }
         let input = json!([null, "/two", " ", "", "/five"]);
-        assert_eq!(
-            build::extract_urls(&input).unwrap(),
-            [(1, "/two"), (4, "/five")]
-        );
+        assert_eq!(valid_links(&input), [(1, "/two"), (4, "/five")]);
     }
 
     #[tokio::test]
@@ -248,9 +727,10 @@ graph:
   nodes:
     list:
       fields:
-        links: {extractors: [{kind: json, expr: "$.rows[*].url"}]}
-        codes: {extractors: [{kind: json, expr: "$.rows[*].code"}]}
-        next: {extractors: [{kind: json, expr: "$.next_url"}]}
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        links: {selectors: [{kind: json, from: $item, expr: "$.url"}]}
+        codes: {selectors: [{kind: json, from: $item, expr: "$.code"}]}
+        next: {selectors: [{kind: json, expr: "$.next_url"}]}
       binds:
         urls:
           kind: pipeline
@@ -264,6 +744,7 @@ graph:
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       request:
         node: detail
         url: {from: $binds.urls}
@@ -271,6 +752,7 @@ graph:
         headers: {X-Row: "{idx}:{vals.code}"}
     - from: list
       kind: request
+      each: $fields.rows
       request: {node: detail, url: {from: $binds.pages}}
     - from: list
       kind: request
@@ -278,29 +760,15 @@ graph:
 "#,
         )
         .unwrap();
-        let node = &config.graph.nodes["list"];
-        let (sources, templates) = field::url_sources(
-            node,
-            config.graph.edges.iter().filter_map(|e| e.request.as_ref()),
-        );
         for count in [0, 1, 3] {
             let rows: Vec<_> = (1..=count)
                 .map(|n| serde_json::json!({"code": format!("{n:03}"), "url": format!("/{n:03}")}))
                 .collect();
             let page =
                 response(&serde_json::json!({"rows": rows, "next_url": "/next"}).to_string());
-            let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-            let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
-            let context = Context {
-                request: &page.request,
-                response: &page,
-                fields: &fields,
-                binds: &binds,
-                preview: None,
-                item: None,
-            };
-            for (edge_index, edge) in config.graph.edges[..2].iter().enumerate() {
-                let (requests, _) = build::requests(&config, edge, &context).unwrap();
+            let result = run(&config, &page).await;
+            for edge_index in 0..2 {
+                let requests = &result[&edge_index].requests;
                 assert_eq!(requests.len(), count);
                 for (i, request) in requests.iter().enumerate() {
                     let idx = i + 1;
@@ -315,7 +783,7 @@ graph:
                     }
                 }
             }
-            let (next, _) = build::requests(&config, &config.graph.edges[2], &context).unwrap();
+            let next = &result[&2].requests;
             assert_eq!(next.len(), 1);
             assert!(!next[0].vals.contains_key("idx"));
         }
@@ -332,8 +800,9 @@ graph:
   nodes:
     list:
       fields:
-        codes: {extractors: [{kind: json, expr: "$.rows[*].code"}]}
-        titles: {extractors: [{kind: json, expr: "$.rows[*].title"}]}
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        codes: {selectors: [{kind: json, from: $item, expr: "$.code"}]}
+        titles: {selectors: [{kind: json, from: $item, expr: "$.title"}]}
       binds:
         detail:
           kind: template
@@ -351,6 +820,7 @@ graph:
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       request:
         node: detail
         url: {from: $binds.urls}
@@ -359,9 +829,6 @@ graph:
 "#,
         )
         .unwrap();
-        let node = &config.graph.nodes["list"];
-        let edge = &config.graph.edges[0];
-        let (sources, templates) = field::url_sources(node, edge.request.iter());
         let page = response(
             r#"{"rows":[
             {"code":"001","title":"A"},
@@ -369,18 +836,7 @@ graph:
             {"code":"003","title":"C"}
         ]}"#,
         );
-        let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-        let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
-        assert_eq!(binds["label"][1], "B ()");
-        let context = Context {
-            request: &page.request,
-            response: &page,
-            fields: &fields,
-            binds: &binds,
-            preview: None,
-            item: None,
-        };
-        let (requests, _) = build::requests(&config, edge, &context).unwrap();
+        let requests = run(&config, &page).await.swap_remove(&0).unwrap().requests;
         assert_eq!(requests.len(), 2);
         for (request, (idx, title)) in requests.iter().zip([(1, "A"), (3, "C")]) {
             assert_eq!(
@@ -407,9 +863,10 @@ graph:
   nodes:
     list:
       fields:
-        links: {extractors: [{kind: json, expr: "$.rows[*].url"}]}
-        idx: {extractors: [{kind: json, expr: "$.rows[*].field_idx"}]}
-        topic: {extractors: [{kind: json, expr: "$.rows[*].field_topic"}]}
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        links: {selectors: [{kind: json, from: $item, expr: "$.url"}]}
+        idx: {selectors: [{kind: json, from: $item, expr: "$.field_idx"}]}
+        topic: {selectors: [{kind: json, from: $item, expr: "$.field_topic"}]}
       binds:
         urls: {kind: pipeline, from: $fields.links}
         idx: {kind: pipeline, from: $fields.idx}
@@ -418,6 +875,7 @@ graph:
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       request:
         node: detail
         url: {from: $binds.urls}
@@ -426,9 +884,6 @@ graph:
 "#,
         )
         .unwrap();
-        let node = &config.graph.nodes["list"];
-        let edge = &config.graph.edges[0];
-        let (sources, templates) = field::url_sources(node, edge.request.iter());
         let mut page = response(
             r#"{"rows":[
                 {"url":"/one","field_idx":"field-one","field_topic":"field-topic"}
@@ -436,17 +891,7 @@ graph:
         );
         page.vals
             .insert("topic".to_string(), Value::from("request-topic"));
-        let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-        let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
-        let context = Context {
-            request: &page.request,
-            response: &page,
-            fields: &fields,
-            binds: &binds,
-            preview: None,
-            item: None,
-        };
-        let (requests, _) = build::requests(&config, edge, &context).unwrap();
+        let requests = run(&config, &page).await.swap_remove(&0).unwrap().requests;
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].headers.get("X-Values").unwrap(),
@@ -466,22 +911,23 @@ graph:
     list:
       fields:
         links:
-          extractors:
+          selectors:
             - {kind: css, expr: "a.detail::attr(href)"}
             - {kind: regex, expr: "link=(/[a-z]+)"}
-        host: {extractors: [{kind: css, expr: "span::text"}]}
-        next: {extractors: [{kind: css, expr: "a.next::attr(href)"}]}
+        host: {selectors: [{kind: css, expr: "span::text"}]}
+        next: {selectors: [{kind: css, expr: "a.next::attr(href)"}]}
       binds:
         pages:
           kind: template
           template: "https://{host}{link}"
           vars:
             host: {from: $fields.host}
-            link: {from: $fields.links}
+            link: {from: $item}
     detail: {}
   edges:
     - from: list
       kind: request
+      each: $fields.links
       request:
         node: detail
         url: {from: $binds.pages}
@@ -492,11 +938,6 @@ graph:
 "#,
         )
         .unwrap();
-        let node = &config.graph.nodes["list"];
-        let (sources, templates) = field::url_sources(
-            node,
-            config.graph.edges.iter().filter_map(|e| e.request.as_ref()),
-        );
         for (html, count) in [
             ("<a class='detail' href='/book'>Book</a>", 1),
             ("link=/book", 1),
@@ -505,22 +946,13 @@ graph:
             let page = response(&format!(
                 "<span>example.com</span>{html}<a class='next' href='/next'>Next</a>"
             ));
-            let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-            let binds = bind::evaluate(node, &page.request, &page, &fields, &templates).unwrap();
-            let context = Context {
-                request: &page.request,
-                response: &page,
-                fields: &fields,
-                binds: &binds,
-                preview: None,
-                item: None,
-            };
-            let (detail, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+            let result = run(&config, &page).await;
+            let detail = &result[&0].requests;
             assert_eq!(detail.len(), count);
             assert_eq!(detail[0].url, "https://example.com/book");
             assert_eq!(detail[0].vals["idx"], 1);
             assert_eq!(detail[0].headers.get("X-Row").unwrap(), "1");
-            let (next, _) = build::requests(&config, &config.graph.edges[1], &context).unwrap();
+            let next = &result[&1].requests;
             assert_eq!(next.len(), 1);
             assert!(!next[0].vals.contains_key("idx"));
         }
@@ -537,22 +969,19 @@ graph:
   nodes:
     list:
       fields:
-        links:
-          extractors: [{kind: json, expr: "$.rows[1:4].url"}]
-        titles:
-          extractors: [{kind: json, expr: "$.rows[1:4].info.title"}]
-        nicknames:
-          default: []
-          extractors: [{kind: json, expr: "$.rows[1:4].nickname"}]
+        rows: {selectors: [{kind: json, expr: "$.rows[1:4]"}]}
+        titles: {default: "", selectors: [{kind: json, from: $item, expr: "$.info.title"}]}
+        nicknames: {default: "", selectors: [{kind: json, from: $item, expr: "$.nickname"}]}
         section:
-          extractors: [{kind: json, expr: "$.section"}]
+          selectors: [{kind: json, expr: "$.section"}]
     detail: {}
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       request:
         node: detail
-        url: {from: $fields.links}
+        url: {from: $item.url}
         vals:
           title: {from: $fields.titles}
           nickname: {from: $fields.nicknames}
@@ -568,21 +997,7 @@ graph:
             {"url":"/three"}
         ]}"#,
         );
-        let node = &config.graph.nodes["list"];
-        let (sources, _) = field::url_sources(
-            node,
-            config.graph.edges.iter().filter_map(|e| e.request.as_ref()),
-        );
-        let fields = field::parse(&node.fields, &page, &sources).await.unwrap();
-        let context = Context {
-            request: &page.request,
-            response: &page,
-            fields: &fields,
-            binds: &IndexMap::new(),
-            preview: None,
-            item: None,
-        };
-        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let requests = run(&config, &page).await.swap_remove(&0).unwrap().requests;
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].vals["title"], "First");
         assert_eq!(requests[1].url, "https://example.com/three");
@@ -603,14 +1018,16 @@ graph:
   nodes:
     list:
       fields:
+        rows: {selectors: [{kind: json, expr: "$.data"}]}
         urls:
-          extractors: [{kind: json, expr: "$.data[*].url"}]
+          selectors: [{kind: json, from: $item, expr: "$.url"}]
         codes:
-          extractors: [{kind: json, expr: "$.data[*].code"}]
+          selectors: [{kind: json, from: $item, expr: "$.code"}]
     detail: {}
   edges:
     - from: list
       kind: request
+      each: $fields.rows
       when: {from: $fields.urls, op: present}
       request:
         node: detail
@@ -626,8 +1043,6 @@ graph:
 "#,
         )
         .unwrap();
-        let node = &config.graph.nodes["list"];
-        let edge = &config.graph.edges[0];
         let response = response(
             r#"{"data":[
             {"code":"000001","url":"/000001.html"},
@@ -639,21 +1054,9 @@ graph:
             {"code":"000007","url":"//example.com/000007.html?tab=nav#other"}
         ]}"#,
         );
-        let (sources, _) = field::url_sources(node, edge.request.iter());
-        let fields = field::parse(&node.fields, &response, &sources)
-            .await
-            .unwrap();
-        let context = Context {
-            request: &response.request,
-            response: &response,
-            fields: &fields,
-            binds: &IndexMap::new(),
-            preview: None,
-            item: None,
-        };
-        assert!(condition::matches(edge.when.as_ref(), &context).unwrap());
-        assert_eq!(fields["urls"][3], "mailto:editor@example.com");
-        let (requests, filtered) = build::requests(&config, edge, &context).unwrap();
+        let batch = run(&config, &response).await.swap_remove(&0).unwrap();
+        let requests = batch.requests;
+        let filtered = batch.report.filtered;
         assert_eq!(filtered, 2);
         assert_eq!(requests.len(), 3);
         for (request, idx) in requests.iter().zip([1, 2, 6]) {
@@ -673,69 +1076,45 @@ graph:
         }
     }
 
-    #[test]
-    fn request_array_aligns_vals_and_broadcasts_scalars() {
-        let config = Arc::new(
-            config::Config::from_yaml(
-                r#"
-spider:
-  name: books
-  start: [{node: index, url: https://example.com/books}]
+    #[tokio::test]
+    async fn each_broadcasts_page_values_without_zipping_array_params() {
+        let config = config::Config::from_yaml(
+            r#"
+spider: {name: books, start: [{node: index, url: https://example.com/books}]}
 graph:
   nodes:
     index:
       fields:
-          links: {}
-          titles: {}
+        books: {selectors: [{kind: json, expr: "$"}]}
     detail: {}
   edges:
     - from: index
       kind: request
+      each: $fields.books
       request:
         node: detail
-        url: {from: $fields.links}
+        url: {from: $item.url}
         vals:
-          title: {from: $fields.titles}
+          title: {from: $item.title}
           source: {from: $response.url}
+          tags: {value: ["a","b","c"]}
 "#,
-            )
-            .unwrap(),
-        );
-        let request = net::Request::new("https://example.com/books").unwrap();
-        let response = response("");
-        let fields = IndexMap::from([
-            (
-                "links".to_string(),
-                serde_json::json!(["https://example.com/one", "https://example.com/two"]),
-            ),
-            ("titles".to_string(), serde_json::json!(["One", "Two"])),
-        ]);
-        let bind = IndexMap::new();
-        let context = Context {
-            request: &request,
-            response: &response,
-            fields: &fields,
-            binds: &bind,
-            preview: None,
-            item: None,
-        };
-
-        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
-
+        )
+        .unwrap();
+        let page = response(r#"[{"url":"/a","title":"One"},{"url":"/b","title":"Two"}]"#);
+        let result = run(&config, &page).await;
+        let requests = &result[&0].requests;
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].vals["idx"], Value::from(1));
-        assert_eq!(requests[0].vals["title"], Value::from("One"));
-        assert_eq!(
-            requests[0].vals["source"],
-            Value::from(response.url.clone())
-        );
-        assert_eq!(requests[1].vals["idx"], Value::from(2));
-        assert_eq!(requests[1].vals["title"], Value::from("Two"));
-        assert_eq!(requests[1].vals["source"], Value::from(response.url));
+        for (i, title) in ["One", "Two"].iter().enumerate() {
+            assert_eq!(requests[i].vals["idx"], i + 1);
+            assert_eq!(requests[i].vals["title"], *title);
+            assert_eq!(requests[i].vals["source"], page.url);
+            assert_eq!(requests[i].vals["tags"], serde_json::json!(["a", "b", "c"]));
+        }
     }
 
-    #[test]
-    fn rules_descendants_receive_independent_cookie_snapshots() {
+    #[tokio::test]
+    async fn rules_descendants_receive_independent_cookie_snapshots() {
         let config = Arc::new(
             config::Config::from_yaml(
                 r#"
@@ -746,40 +1125,23 @@ graph:
   nodes:
     index:
       fields:
-          links: {}
+          links: {selectors: [{kind: json, expr: "$"}]}
     detail: {}
   edges:
     - from: index
       kind: request
+      each: $fields.links
       request:
         node: detail
-        url: {from: $fields.links}
+        url: {from: $item}
 "#,
             )
             .unwrap(),
         );
-        let request = net::Request::new("https://example.com/books").unwrap();
-        let mut response = response("");
-        let response_url = url::Url::parse(&response.url).unwrap();
-        response
-            .cookies
-            .insert(&response_url, "sid", "shared")
-            .unwrap();
-        let fields = IndexMap::from([(
-            "links".to_string(),
-            serde_json::json!(["https://example.com/one", "https://example.com/two"]),
-        )]);
-        let bind = IndexMap::new();
-        let context = Context {
-            request: &request,
-            response: &response,
-            fields: &fields,
-            binds: &bind,
-            preview: None,
-            item: None,
-        };
-
-        let (mut requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let mut page = response(r#"["/one","/two"]"#);
+        let response_url = url::Url::parse(&page.url).unwrap();
+        page.cookies.insert(&response_url, "sid", "shared").unwrap();
+        let mut requests = run(&config, &page).await.swap_remove(&0).unwrap().requests;
         let first_url = url::Url::parse(&requests[0].url).unwrap();
         let second_url = url::Url::parse(&requests[1].url).unwrap();
         assert_eq!(requests[0].cookies.get(&first_url, "sid"), Some("shared"));
@@ -793,8 +1155,8 @@ graph:
         assert_eq!(requests[1].cookies.get(&second_url, "sid"), Some("shared"));
     }
 
-    #[test]
-    fn request_array_renders_target_templates_after_alignment() {
+    #[tokio::test]
+    async fn each_renders_target_templates_with_explicit_paths() {
         let config = Arc::new(
             config::Config::from_yaml(
                 r#"
@@ -805,17 +1167,19 @@ graph:
   nodes:
     index:
       fields:
-          links: {}
-          title: {}
+          books: {selectors: [{kind: json, expr: "$"}]}
+          title: {default: ["One", "Two"]}
+          label: {default: ["A", "B"]}
       binds:
-        title: {kind: pipeline, from: $fields.title}
+        title: {kind: pipeline, from: $fields.label}
     detail: {}
   edges:
     - from: index
       kind: request
+      each: $fields.books
       request:
         node: detail
-        url: {from: $fields.links}
+        url: {from: $item.url}
         headers:
           X-Row: "{idx}:{vals.title}"
         cookies: {title: "{vals.title}"}
@@ -828,32 +1192,13 @@ graph:
             all: "{fields.title}"
             bound: "{binds.title}"
         vals:
-          title: {from: $fields.title}
+          title: {from: $item.title}
 "#,
             )
             .unwrap(),
         );
-        let request = net::Request::new("https://example.com/books").unwrap();
-        let response = response("");
-        let fields = IndexMap::from([
-            (
-                "links".to_string(),
-                serde_json::json!(["https://example.com/one", "https://example.com/two"]),
-            ),
-            ("title".to_string(), serde_json::json!(["One", "Two"])),
-        ]);
-        let bind = IndexMap::from([("title".to_string(), serde_json::json!(["A", "B"]))]);
-        let context = Context {
-            request: &request,
-            response: &response,
-            fields: &fields,
-            binds: &bind,
-            preview: None,
-            item: None,
-        };
-
-        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
-
+        let page = response(r#"[{"url":"/a","title":"One"},{"url":"/b","title":"Two"}]"#);
+        let requests = run(&config, &page).await.swap_remove(&0).unwrap().requests;
         assert_eq!(requests[0].headers.get("X-Row").unwrap(), "1:One");
         assert_eq!(requests[1].headers.get("X-Row").unwrap(), "2:Two");
         assert_eq!(requests.len(), 2);
@@ -871,59 +1216,38 @@ graph:
         }
     }
 
-    #[test]
-    fn request_array_rejects_misaligned_vals() {
-        let config = Arc::new(
-            config::Config::from_yaml(
-                r#"
-spider:
-  name: books
-  start: [{node: index, url: https://example.com/books}]
+    #[tokio::test]
+    async fn rejects_implicit_array_expansion() {
+        let yaml = r#"
+spider: {name: books, start: [{node: index, url: https://example.com/books}]}
 graph:
   nodes:
     index:
-      fields:
-          links: {}
-          titles: {}
+      fields: {links: {default: ["/a","/b"]}}
     detail: {}
   edges:
     - from: index
       kind: request
-      request:
-        node: detail
-        url: {from: $fields.links}
-        vals:
-          title: {from: $fields.titles}
-"#,
-            )
-            .unwrap(),
-        );
-        let request = net::Request::new("https://example.com/books").unwrap();
-        let response = response("");
-        let fields = IndexMap::from([
-            (
-                "links".to_string(),
-                serde_json::json!(["https://example.com/one", null]),
-            ),
-            ("titles".to_string(), serde_json::json!(["One"])),
-        ]);
-        let bind = IndexMap::new();
-        let context = Context {
-            request: &request,
-            response: &response,
-            fields: &fields,
-            binds: &bind,
-            preview: None,
-            item: None,
-        };
-
-        let error = build::requests(&config, &config.graph.edges[0], &context).unwrap_err();
-
+      request: {node: detail, url: {from: $fields.links}}
+"#;
+        let literal = yaml.replace("{from: $fields.links}", "{value: [/a, /b]}");
         assert!(
-            error
+            config::Config::from_yaml(&literal)
+                .unwrap_err()
                 .to_string()
-                .contains("title has 1 values but url has 2")
+                .contains("each")
         );
+        let config = config::Config::from_yaml(yaml).unwrap();
+        let page = response("");
+        let result = collect::<item::Map>(
+            &config,
+            &page.request,
+            &page,
+            &item::schema::Store::new(),
+            None,
+        )
+        .await;
+        assert!(result.err().unwrap().to_string().contains("use each"));
     }
 
     #[test]
@@ -963,10 +1287,11 @@ graph:
             item: None,
         };
 
-        let (requests, _) = build::requests(&config, &config.graph.edges[0], &context).unwrap();
+        let spec = config.graph.edges[0].request.as_ref().unwrap();
+        let target = build::target(spec, &context).unwrap().unwrap();
+        let request = build::request(target, &config, spec, &context).unwrap();
 
-        assert_eq!(requests.len(), 1);
-        assert!(!requests[0].vals.contains_key("idx"));
+        assert!(!request.vals.contains_key("idx"));
     }
 
     #[test]
@@ -984,7 +1309,6 @@ item: {schema: {fields: {login: {type: string}}}}
 "#;
         crate::config::Config::from_yaml(yaml).unwrap();
         for invalid in [
-            "$item",
             "$item.",
             "$item.user[",
             "$item.*",
@@ -1016,7 +1340,7 @@ item: {schema: {fields: {login: {type: string}}}}
             r#"
 spider: {name: books, start: [{node: index, url: https://example.com/}]}
 graph:
-  nodes: {index: {fields: {rows: {default: []}}}}
+  nodes: {index: {fields: {rows: {selectors: [{kind: json, expr: "$"}]}}}}
   edges:
     - from: index
       kind: item
@@ -1026,30 +1350,16 @@ item: {schema: {fields: {title: {type: string, rules: [required]}}}}
 "#,
         )
         .unwrap();
-        let fields = IndexMap::from([(
-            "rows".into(),
-            serde_json::json!([
-                {"title":"Harbor"}, {"title":""}
-            ]),
-        )]);
-        let context = Context {
-            request: &net::Request::new("https://example.com/").unwrap(),
-            response: &response(""),
-            fields: &fields,
-            binds: &IndexMap::new(),
-            preview: None,
-            item: None,
-        };
+        let page = response(r#"[{"title":"Harbor"},{"title":""}]"#);
         let store = Arc::new(crate::item::schema::Store::new());
-        let (mut items, invalid) = build::items::<crate::item::Map>(
-            &config.graph.nodes["index"],
-            config.item.as_ref().unwrap(),
-            &config.graph.edges[0],
-            &context,
-            &store,
-        )
-        .await
-        .unwrap();
+        let batch = collect::<item::Map>(&config, &page.request, &page, &store, None)
+            .await
+            .unwrap()
+            .0
+            .swap_remove(&0)
+            .unwrap();
+        let mut items = batch.items;
+        let invalid = batch.invalid;
         assert_eq!((items.len(), invalid), (2, 0));
         let key = items[0].schema().unwrap();
         let pending = Arc::downgrade(items[0].state().prepared.as_ref().unwrap());
@@ -1083,7 +1393,7 @@ item: {schema: {fields: {title: {type: string, rules: [required]}}}}
             r#"
 spider: {name: versions, start: [{node: index, url: https://example.com/}]}
 graph:
-  nodes: {index: {fields: {rows: {default: []}, login: {default: page}}}}
+  nodes: {index: {fields: {rows: {selectors: [{kind: json, expr: "$"}]}, login: {default: page}}}}
   edges:
     - from: index
       kind: item
@@ -1108,34 +1418,16 @@ item:
             serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
         restored.validate().unwrap();
         let config = restored.dsl.unwrap();
-        let fields = IndexMap::from([
-            ("login".to_string(), Value::from("page")),
-            (
-                "rows".to_string(),
-                serde_json::json!([
+        let page = response(
+            r#"[
                     {"published_by": {"login": "first"}, "published_by.login": "literal", "authors": [{"name":"one"}, {"name":"two"}], "stats":{"count":0}},
                     {"published_by": {"login": null}, "authors": [], "published_by.login": "second"},
                     {"published_by": {}, "authors": [{"name":""}]}
-                ]),
-            ),
-        ]);
-        let context = Context {
-            request: &net::Request::new("https://example.com/").unwrap(),
-            response: &response(""),
-            fields: &fields,
-            binds: &IndexMap::new(),
-            preview: None,
-            item: None,
-        };
-        let (items, invalid) = build::items::<crate::item::Map>(
-            &config.graph.nodes["index"],
-            config.item.as_ref().unwrap(),
-            &config.graph.edges[0],
-            &context,
-            &crate::item::schema::Store::new(),
-        )
-        .await
-        .unwrap();
+                ]"#,
+        );
+        let batch = run(&config, &page).await.swap_remove(&0).unwrap();
+        let items = batch.items;
+        let invalid = batch.invalid;
         assert_eq!(invalid, 0);
         assert_eq!(
             serde_json::to_value(items).unwrap(),
@@ -1258,12 +1550,12 @@ item:
     }
 
     #[tokio::test]
-    async fn extractor_fallback_uses_the_first_non_empty_result() {
+    async fn selector_fallback_uses_the_first_non_empty_result() {
         let parse =
             serde_json::from_value::<crate::graph::rules::FieldsConfig>(serde_json::json!({
                 "fields": {
                     "title": {
-                        "extractors": [
+                        "selectors": [
                             {"kind": "css", "expr": "h2::text"},
                             {"kind": "css", "expr": "h1::text"}
                         ]
@@ -1275,7 +1567,7 @@ item:
         let fields = field::parse(
             &parse.fields,
             &response("<h1>Rust Book</h1>"),
-            &IndexMap::new(),
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1284,12 +1576,12 @@ item:
     }
 
     #[tokio::test]
-    async fn extractor_errors_are_not_treated_as_empty_results() {
+    async fn selector_errors_are_not_treated_as_empty_results() {
         let parse =
             serde_json::from_value::<crate::graph::rules::FieldsConfig>(serde_json::json!({
                 "fields": {
                     "title": {
-                        "extractors": [
+                        "selectors": [
                             {"kind": "css", "expr": "h1["},
                             {"kind": "css", "expr": "h1::text"}
                         ]
@@ -1301,18 +1593,23 @@ item:
         let error = field::parse(
             &parse.fields,
             &response("<h1>Rust Book</h1>"),
-            &IndexMap::new(),
+            &Default::default(),
         )
         .await
         .unwrap_err();
 
-        assert!(matches!(error, crate::Error::Selector(_)));
+        assert!(matches!(error,
+            crate::Error::Graph(crate::error::graph::Error::Selector {
+                each: None, row: None, field, index: 0, source
+            })
+                if field == "title" && matches!(*source, crate::Error::Selector(_))
+        ));
     }
 
     #[tokio::test]
     async fn each_handles_empty_single_and_multiple_matches_without_a_field_default() {
         let spec = serde_json::from_value::<crate::graph::rules::FieldsConfig>(serde_json::json!({
-            "fields": {"rows": {"extractors": [{"kind": "css", "expr": "li"}]}}
+            "fields": {"rows": {"selectors": [{"kind": "css", "expr": "li"}]}}
         }))
         .unwrap();
         for (html, expected) in [
@@ -1320,7 +1617,7 @@ item:
             ("<li>A</li>", vec!["A"]),
             ("<li>A</li><li>B</li>", vec!["A", "B"]),
         ] {
-            let fields = field::parse(&spec.fields, &response(html), &IndexMap::new())
+            let fields = field::parse(&spec.fields, &response(html), &Default::default())
                 .await
                 .unwrap();
             let rows = super::value::each(&fields["rows"]);
@@ -1338,10 +1635,10 @@ item:
             serde_json::from_value::<crate::graph::rules::FieldsConfig>(serde_json::json!({
                 "fields": {
                     "images": {
-                        "extractors": [{"kind": "css", "expr": "img"}]
+                        "selectors": [{"kind": "css", "expr": "img"}]
                     },
                     "title": {
-                        "extractors": [{"kind": "css", "expr": "h1::text"}]
+                        "selectors": [{"kind": "css", "expr": "h1::text"}]
                     }
                 }
             }))
@@ -1349,7 +1646,7 @@ item:
         let response =
             response(r#"<h1>Book</h1><img src="/a.jpg" alt="A"><img src="/b.jpg" alt="B">"#);
 
-        let fields = field::parse(&parse.fields, &response, &IndexMap::new())
+        let fields = field::parse(&parse.fields, &response, &Default::default())
             .await
             .unwrap();
 
@@ -1383,46 +1680,39 @@ item:
         }))
         .unwrap();
 
-        let rendered = bind::render("{slug}-v{edition}", &vars, &context, false).unwrap();
+        let (rendered, _) = bind::render("{slug}-v{edition}", &vars, &context).unwrap();
 
         assert_eq!(rendered, Value::String("rust-book-v2".to_string()));
     }
 
     #[test]
-    fn template_expands_array_values_for_batched_requests() {
-        let request = net::Request::new("https://example.com/books").unwrap();
-        let response = response("");
-        let fields =
-            IndexMap::from([("code".to_string(), serde_json::json!(["002910", "003000"]))]);
-        let bind = IndexMap::new();
+    fn templates_reject_collections_instead_of_expanding_them() {
+        let page = response("");
+        let fields = IndexMap::new();
+        let binds = IndexMap::new();
         let context = Context {
-            request: &request,
-            response: &response,
+            request: &page.request,
+            response: &page,
             fields: &fields,
-            binds: &bind,
+            binds: &binds,
             preview: None,
             item: None,
         };
-        let vars = serde_json::from_value::<IndexMap<String, ValueRef>>(serde_json::json!({
-            "code": {"from": "$fields.code"}
-        }))
-        .unwrap();
-
-        let rendered = bind::render(
-            "https://example.com/detail/{code}.html",
-            &vars,
-            &context,
-            true,
-        )
-        .unwrap();
-
-        assert_eq!(
-            rendered,
-            serde_json::json!([
-                "https://example.com/detail/002910.html",
-                "https://example.com/detail/003000.html"
-            ])
-        );
+        for value in [
+            serde_json::json!([]),
+            serde_json::json!([{"code":"001"}]),
+            serde_json::json!([{"code":"001"}, {"code":"003"}]),
+            serde_json::json!({"code":"001"}),
+        ] {
+            let vars =
+                serde_json::from_value(serde_json::json!({"code": {"value": value}})).unwrap();
+            let err = bind::render("/detail/{code}", &vars, &context).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("code") && message.contains("each"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -1447,26 +1737,14 @@ item:
                 "unused": {"value": ""}
             }))
             .unwrap();
-            bind::render("/{market}/{code}", &vars, &context, true)
+            bind::render("/{market}/{code}", &vars, &context).unwrap()
         };
-        let urls = render(
-            json!(["001", null, "  ", 0, false]),
-            json!(["", "x", "x", "x", "x"]),
-        )
-        .unwrap();
-        assert_eq!(
-            build::extract_urls(&urls).unwrap(),
-            [(3, "/x/0"), (4, "/x/false")]
-        );
-        for urls in [
-            render(json!(""), json!("x")).unwrap(),
-            render(json!(["001", "002"]), json!(" \t")).unwrap(),
-            render(json!(["", null, "   "]), json!("x")).unwrap(),
-        ] {
-            assert!(build::extract_urls(&urls).unwrap().is_empty());
+        assert_eq!(render(json!(0), json!("x")), (json!("/x/0"), false));
+        assert_eq!(render(json!(false), json!("x")), (json!("/x/false"), false));
+        for blank in [Value::Null, json!(""), json!(" \t")] {
+            assert!(render(blank.clone(), json!("x")).1);
+            assert!(render(json!("001"), blank).1);
         }
-        assert!(render(json!(["001"]), json!(["x", "y"])).is_err());
-        assert!(render(json!([{"code": 1}]), json!("x")).is_err());
     }
 
     #[test]
@@ -1489,7 +1767,7 @@ item:
         }))
         .unwrap();
 
-        let rendered = bind::render("{first}-{second}", &vars, &context, false).unwrap();
+        let (rendered, _) = bind::render("{first}-{second}", &vars, &context).unwrap();
 
         assert_eq!(rendered, Value::String("{second}-value".to_string()));
     }

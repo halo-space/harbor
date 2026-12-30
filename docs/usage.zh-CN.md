@@ -135,7 +135,7 @@ cargo run -p examples --features redis --bin submit
 
 默认 Rules Worker 省略 Item edge 的 `fn` 即调用 `item`。`fn: save` 需要通过
 `.with_spider(...)` 注入注册了 `save` 的 Spider，见 [报纸示例](../examples/src/bin/rules.rs)。
-AI 提取器使用 `worker::Engine::new(config).with_ai(openai)` 注入提供方。
+AI 选择器使用 `worker::Engine::new(config).with_ai(openai)` 注入提供方。
 不同解析能力的 Worker 请使用独立的配置队列和 Request 队列，抓取模式只区分 HTTP 和 Browser。
 核心 Engine 的配置来源二选一：传入固定 DSL 用 `.with_rules(rules)`，从队列读取用 `.with_load(load)`。
 选定静态规则后没有 `with_load` 入口。先设置 `with_load` 再调用 `with_rules`，会在启动时、
@@ -161,28 +161,47 @@ Memory 只在当前进程内保留队列，重启进程不能恢复。不要用�
 不再读取配置，仍会继续领取 Request。返回 `Ok(Some(message))` 时消息已消费，校验或初始化
 失败不会自动回队列。收到停止信号后，Worker 停止读取新配置，等待已取得的配置完成初始化。
 
-需要查看请求各阶段耗时时，在 `worker` 依赖上启用 `features = ["runtime-tracing"]`，并添加
-`fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }`。
-沿用上例的 `scheduler` 和 `load`，在应用入口替换启动 Worker 的部分：
+### 运行期追踪
+
+Worker 启用 `worker/runtime-tracing`，单机运行启用 `halo/runtime-tracing`。
+沿用上例的 `scheduler` 和 `load`，在 Rust 入口配置一次，不用改任务 YAML：
 
 ```rust
 use halo::harbor::trace::Tracing;
 
-// 整个进程只安装一次 Reporter；下面将链路记录输出到标准错误。
-fastrace::set_reporter(fastrace::collector::ConsoleReporter, Default::default());
-let result = Engine::new(Config { concurrency: 8, ..Config::default() })
+// 按整轮任务采样约 10%，全量使用 Tracing::all()。
+let tracing = Tracing::sample(0.1)?
+    .with_endpoint("http://127.0.0.1:4317") // OTLP/gRPC
+    .with_service_name("harbor-worker")
+    .with_sensitive_fields(["session_ticket", "app_secret"]); // 追加业务敏感字段
+
+Engine::new(Config { concurrency: 8, ..Config::default() })
     .with_scheduler(scheduler)
     .with_load(load)
-    .with_tracing(Tracing::sample(0.1)?) // 约 10% 的请求；全量使用 Tracing::all()。
+    .with_tracing(tracing)
     .run()
-    .await;
-// 即使 Worker 返回错误，也先刷新已完成的链路。
-fastrace::flush();
-result?;
+    .await?;
 ```
 
-只启用 feature 不会采样。省略 `with_tracing` 或使用 `Tracing::sample(0.0)?` 即关闭采样。
-采样不改变普通日志、业务 `trace_id`、统计或请求执行结果，无需配置 DSL。
+使用 OTLP/HTTP 时填写完整地址，如 `http://127.0.0.1:4318/v1/traces`。同进程共用首个
+服务地址和服务名。应用已自行安装 `fastrace` Reporter 时不要设置 `with_endpoint`，
+由应用退出前调用 `fastrace::flush()`。单机模式在 `.build()` 后调用 `.with_tracing(tracing)`。
+
+- 省略 `with_tracing` 不记录本机执行。`Tracing::sample(0.0)?` 不采样新任务，但仍记录
+  其他 Worker 已采样的请求。所有参与的 Worker 都启用追踪才能看到完整链路。
+- 用 `crawler.trace_id` 或 `crawler.task_id` 搜索。`crawler.init` 只覆盖初始化和首批输出，
+  后续请求通过 `parent_span_id` 关联。重领创建新的 `crawler.request`，用 `crawler.version`
+  和 `crawler.worker_id` 区分。整轮观测耗时为已上报 Span 最晚结束减最早开始，不代表任务终态。
+- `downloader.fetch` 记录正文和 `response.index`。Browser 首屏与每次滚动分别记录 DOM，
+  解析重试不会重复记录。按原始字节数判断，超过 1 MiB 只展示脱敏后前 2 KiB，
+  查看 `response.body_bytes`、`response.truncated` 或 `response.omitted`。
+- 在 `executor.parse` 查看 `fields`、`binds`、`when` 事件，沿 `scheduler.push` 查看子请求，
+  沿 `item_store.submit` 查看 Item 和写入结果。未命中或过滤的分支不会产生子请求。
+- 密码和短凭据隐藏，Cookie 只显示名称，长 Token/API Key 仅保留首尾各 4 个字符。
+  无法安全处理的正文只展示元信息。避免在任务标识、URL 路径和自由文本中放入秘密，
+  使用受限的追踪服务，并在服务端配置访问权限、接收大小和保留期。
+
+### 自定义任务来源
 
 例如，应用已有 Tokio 通道时，可以用它传递任务配置，并用 Memory 调度 Request：
 
@@ -260,6 +279,30 @@ middlewares:
 或在该实例上写 `skip: true` 可关闭抓取重试。未列入名单的异常状态（如 404）或重试耗尽的响应
 在 `after_download.validate` 处失败，不进入解析。最终失败只记一次节点 `download`。
 `before_parse` 留给业务内容判断；主动返回 `Next::Skip` 才按内容过滤记入 `filter`。
+
+在起始请求或后续请求的 `middlewares` 中，分别配置字段选择器和整次解析的重试次数：
+
+```yaml
+middlewares:
+  # 只重试报错的选择器，最多 2 次，依次等待 100、300 毫秒。
+  - name: retry
+    hook: error_selector
+    args: {count: 2, backoff: [100, 300]}
+  # 后续解析报错时，等待 500 毫秒后重新解析当前 Response 一次。
+  - name: retry
+    hook: error_parse
+    args: {count: 1, backoff: [500]}
+```
+
+两项默认都不重试，次数互不占用。`with_retry(...)` 或未指定 `hook` 的 `retry`
+为各阶段设置相同参数，但分别计数。单节点调试不自动重试。
+
+- `error_selector` 按行、按选择器计数。只重试执行异常，不重复计算已成功的依赖字段。
+  未命中时直接尝试下一条选择器，全部未命中才使用 `default`。异常耗尽后直接按 Request
+  失败处理，不再触发 `error_parse`。是否重新入队由 `requeue_limit` 决定。
+- `error_parse` 重试整个解析过程，复用当前 Response，不重新抓取页面。
+  字段从头计算，每条选择器重新计数，AI 可能再次调用。`before_item.validate`
+  未通过只过滤当前 Item，不触发上述重试。
 
 DSL 在 `spider.start[*]` 和 `graph.edges[*].request` 上设置 `requeue_limit`。
 `requeue_count` 是调度器维护的实际次数，不是 DSL 配置项。
@@ -627,7 +670,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 按字段和实际尝试顺序查看匹配结果，不打印可能含有敏感信息的表达式。
     for (field, attempts) in &list.matches {
         for m in attempts {
-            println!("{field}[{}] {} {} count={}", m.index, m.extractor, m.kind, m.count);
+            println!("{field}[{}] {} {} count={} each={:?} row={:?}",
+                m.index, m.selector, m.kind, m.count, m.each.as_deref(), m.row);
             if let (Some(score), Some(min)) = (m.score, m.min) {
                 println!("  score={score:.3} min={min:.3}");
             }
@@ -649,12 +693,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `fields`、`binds` 保存成功的结果。选择器没匹配到值时仍按字段的默认值处理。
   提取或计算出错时，查看 `errors` 中的 `stage`、`field`、`index`、`depends` 和 `message`。
   依赖失败的 Item 字段会省略，其他字段保留；真正的空值仍按 `item.schema` 校验。
-- `matches` 只记录实际执行的 CSS、XPath、JSON、Regex 和 AI 提取器。`index` 从 0 开始，`expr` 是
+- `matches` 只记录实际执行的选择器。`selector` 是类型（`css`、`xpath`、`json`、`regex` 或 `ai`），
+  `kind` 是匹配结果。`index` 从 0 开始，`expr` 是
   原表达式。`exact` 表示直接提取成功，`healing` 表示相似匹配成功，成功后不再尝试后面的规则。
   `miss` 表示没有提取到可用值，默认值不算命中。`error` 表示执行出错，按 `field` 和 `index` 查 `errors`。
+- `matches` 和 `errors` 中的 `each` 表示行来源（例如 `$fields.rows`），`row` 是从 1 开始的
+  原始行号。即使前两行被跳过，第 3 行仍显示 `row=3`。页面级结果没有这两个值；
+  行来源本身解析失败时只有 `each`，没有 `row`。`index` 仍是从 0 开始的选择器、边或输出位置。
 - `count` 是提取到的有效值数量，不计缺列占位。例如 `$.rows` 取到一个非空数组算 1 次，
   `$.rows[*].code` 在三行中取到两个值算 2 次。只有实际执行了 CSS Healing 才有最高相似度
-  `score` 和阈值 `min`；低于阈值仍能看到分数，并继续尝试下一个提取器。
+  `score` 和阈值 `min`；低于阈值仍能看到分数，并继续尝试下一个选择器。
 - `edges` 按原图顺序列出本节点的分支。`matched` 为 `Some(true)`、`Some(false)` 或
   `None`（条件无法判断）。`requests` 和 `items` 是候选结果，校验不通过的行也能查看。
   配置或输入无效时返回 `Err`；执行异常请检查 `errors`，未取得响应时 `response` 为 `None`。
@@ -762,6 +810,9 @@ graph:
 
 ## 6. Fields 字段提取
 
+把同一字段的选择器按优先级写进 `selectors` 列表，只有一个选择器时也使用列表。
+字段的 `kind` 表示媒体处理类型；每个选择器的 `kind` 指定如何读取数据，`expr` 是对应的表达式。
+
 ### 6.1 CSS 与 XPath
 
 ```yaml
@@ -769,14 +820,14 @@ fields:
   title:
     # 所有提取规则都未匹配时使用空字符串。
     default: ""
-    extractors:
+    selectors:
       - kind: css
         expr: "h1.title::text"
 
   cover:
-    # 媒体字段使用 crawler 处理类型。
+    # 将选中的图片地址规范化为媒体对象。
     kind: image
-    extractors:
+    selectors:
       - kind: css
         expr: "img.cover::attr(src)"
 ```
@@ -799,7 +850,7 @@ CSS Healing 需要显式开启：
 ```yaml
 fields:
   title:
-    extractors:
+    selectors:
       - kind: css
         expr: "h1.title::text"
         args:
@@ -818,18 +869,18 @@ fields:
   values:
     # 单行也保留为数组。
     default: []
-    extractors:
+    selectors:
       - kind: xpath
         expr: "//table[contains(@class,'info')]//tr/td[1]"
   manager_url:
-    extractors:
+    selectors:
       - kind: xpath
         expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"
 ```
 
 选中元素时返回包含后代的文本，`/text()` 只选直接文本节点，`/@href` 只选实际存在的属性。
-按行对齐时应选每行都存在的元素：空单元格保留空字符串，缺失的属性或文本节点不会自动补位。
-没有可用结果时继续尝试下一个提取器。`count(...)` 返回数字，`boolean(...)` 返回布尔值，
+逐行提取时，先用 CSS 选取 `tr`，在边上设置 `each`，再用 `from: $item` 查询当前行内的单元格。
+没有可用结果时继续尝试下一个选择器。`count(...)` 返回数字，`boolean(...)` 返回布尔值，
 `0` 和 `false` 都是有效结果。Healing 只适用于 CSS。
 
 ### 6.2 Regex
@@ -837,7 +888,7 @@ fields:
 ```yaml
 fields:
   article_id:
-    extractors:
+    selectors:
       - kind: regex
         # 优先返回第一个捕获组。
         expr: "article_id=(\\w+)"
@@ -845,37 +896,54 @@ fields:
 
 ### 6.3 JSONPath
 
-```yaml
-fields:
-  titles:
-    default: []
-    extractors:
-      - kind: json
-        # JSONPath 直接保留原始 JSON 类型。
-        expr: "$.data.items[*].title"
-
-  total:
-    extractors:
-      - kind: json
-        expr: "$.data.total"
-```
-
-用同一个列表路径提取多列。例如 `$.data.items[*].code` 和 `$.data.items[*].title`
-逐行对应。第二行缺少 `title` 或值为 `null` 时，该位置填 `""`：
+先用 JSONPath 取出列表，再在边上用 `each` 指定要遍历的字段。`$item` 表示当前行。
+例如，下面的响应包含两条基金记录和三个页面标签：
 
 ```json
-[
-  {"code": "001", "title": "基金A"},
-  {"code": "002", "title": ""},
-  {"code": "003", "title": "基金C"}
-]
+{
+  "data": {
+    "items": [
+      {"code": "001", "title": "基金A", "url": "/fund/001"},
+      {"code": "002", "url": "/fund/002"}
+    ],
+    "tags": ["股票", "债券", "指数"]
+  }
+}
 ```
 
-提取出的 `titles` 为 `["基金A", "", "基金C"]`，`$.data.total` 仍是整页共用的标量。
-JSON 列和 CSS 文本或属性列配置 `default: []` 后，没有匹配到行才返回 `[]`。
-匹配到三行但都缺少标题时，保留 `["", "", ""]`；只匹配到一行且缺少标题时，保留 `[""]`。
-整列为空时先尝试后续提取规则。没有匹配本身不会触发解析重试。
-不同来源的两列实际行数不一致时，生成详情请求仍会报错，不自动补齐。
+```yaml
+spider:
+  name: fund_list
+  start: [{node: index, url: "https://example.org/funds"}]
+graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: json, expr: "$.data.items"}]}
+        tags: {selectors: [{kind: json, expr: "$.data.tags"}]}
+        title:
+          # 只查询当前行，缺少标题时保留空字符串。
+          default: ""
+          selectors: [{kind: json, from: $item, expr: "$.title"}]
+    detail: {}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      request:
+        node: detail
+        url: {from: $item.url}
+        vals:
+          code: {from: $item.code}
+          title: {from: $fields.title}
+          # 每条请求都携带完整的标签数组。
+          tags: {from: $fields.tags}
+```
+
+这条边生成两条详情请求。第一条的 `code` 为 `"001"`、`title` 为 `"基金A"`，
+第二条的 `code` 为 `"002"`、`title` 为 `""`。两条请求都收到全部三个标签。
+只有 `each` 指定的列表决定遍历次数。`request.vals` 中的其他数组按原值传递，
+不按行号拆分，也不要求与列表等长。`request.url` 每行只接收一个地址，`null` 或空白字符串会跳过该行。
 
 以[东财行情接口](https://push2.eastmoney.com/api/qt/ulist/get?fltt=2&secids=1.601398,1.600036,1.600030,1.601318,0.300059,1.600705&fields=f12,f14&np=1&pn=1&pz=6)为例，`secids` 指定六只证券，
 `pn=1&pz=6` 取第一页的六条记录，`fields=f12,f14` 只请求代码和名称。
@@ -887,31 +955,65 @@ JSON 列和 CSS 文本或属性列配置 `default: []` 后，没有匹配到行�
 cargo test --test json_selector -- --ignored --nocapture
 ```
 
-### 6.4 多个 extractor 兜底
+### 6.4 多个选择器按顺序回退
 
 ```yaml
 fields:
   title:
     default: ""
-    extractors:
-      # 第一个 extractor 有非空结果时停止。
+    selectors:
+      # 第一个选择器有非空结果时停止。
       - kind: css
         expr: "h1.title::text"
 
-      # 第一个结果为空时尝试第二个 extractor。
+      # 第一个结果为空时尝试第二个选择器。
       - kind: css
         expr: "meta[property='og:title']::attr(content)"
 ```
 
-所有提取规则都未匹配时使用 `default`；省略时结果为 `null`。提取器执行异常（例如响应正文不是合法 JSON）仍会报错，不使用默认值掩盖错误：
+所有选择器都未匹配时使用 `default`；省略时结果为 `null`。选择器执行异常（例如响应正文不是合法 JSON）仍会报错，不使用默认值掩盖错误：
 
 ```yaml
 fields:
   summary:
     default: ""
-    extractors:
+    selectors:
       - kind: css
         expr: ".summary::text"
+```
+
+不写 `from` 时，选择器读取当前 Response。在 CSS、XPath、regex、JSON 和 AI 选择器中，
+用 `from: $fields.名称` 读取本节点的其他字段，或用 `from: $item`、`from: $item.路径` 读取当前行。
+输入数组整体传递，不会隐式循环。CSS 和 XPath 可直接查询选中的 HTML 元素。
+`kind: json` 不写 `from` 时解析响应正文；写了 `from` 则直接在传入的值上查询，不再解码字符串。
+例如 `{kind: json, from: $item.code, expr: "$"}` 对编号 `"001234"` 保留前导零。`"false"` 仍是字符串，
+`false` 仍是布尔值。若字符串包含一段 JSON 文本，请在业务代码中解析。
+正则和 AI 读取文本，对象和数组按 JSON 序列化。
+
+只有直接或间接引用 `$item` 的字段和绑定按行计算，其他值在页面内共享。缺少输入或未命中时
+按顺序继续尝试下一条选择器，全部未命中才用 `default`。无效引用和循环依赖在加载时拒绝，包括备用选择器。
+
+### 6.5 AI 选择器
+
+启用 `ai` 并通过 `.with_ai(openai)` 注入提供方。以下示例中，标题和作者优先用 CSS。
+如果两者都命中，不请求模型；任一未命中才计算 `article`，同一次解析内共享成功的结果。
+AI 选择器报错时使用 `error_selector`；整次解析重试时不复用上一次的结果。
+这里的 `article` 只作为其他选择器的输入。如果给 AI 指定 `from: $item.text`，则按需在每行内共享结果。
+
+```yaml
+fields:
+  article:
+    selectors:
+      - kind: ai
+        expr: '提取标题和作者，返回 {"title":"...","author":"..."}'
+  title:
+    selectors:
+      - {kind: css, expr: "h1::text"}
+      - {kind: json, from: $fields.article, expr: "$.title"}
+  author:
+    selectors:
+      - {kind: css, expr: ".author::text"}
+      - {kind: json, from: $fields.article, expr: "$.author"}
 ```
 
 ## 7. Binds 派生字段
@@ -968,94 +1070,142 @@ binds:
     template: "https://example.com/detail/{id}"
     vars:
       id:
-        from: "$fields.article_id"
+        from: "$item.article_id"
 ```
 
-用 `$binds.detail_url` 作为 `request.url` 时，模板引用的任一变量为 `null`、空字符串或纯空白，
-就跳过该行。比如 `article_id` 为 `["001", "", "003"]` 时，只生成 `/detail/001` 和 `/detail/003`，
-对应的 `vals.idx` 仍是 1 和 3，其他逐行字段也按原位置取值。`0` 和 `false` 是有效值。
-普通业务模板不会因为变量是空字符串而跳过该行。
+在使用该绑定的边上配置 `each: $fields.rows`，用 `$item.article_id` 读取当前行的编号。
+模板一次只渲染一个值，变量不能是数组或对象。多行请求和 Item 都由边上的 `each` 逐行生成。
+当 `$binds.detail_url` 用于 `request.url` 时，模板变量为 `null`、空字符串或纯空白就跳过本行。
+`0` 和 `false` 是有效值。普通文本模板仍保留空字符串。
 
 ## 8. Edges 下一跳
 
-### 8.1 列表页生成详情页
+### 8.1 同一行生成详情请求和 Item
+
+接口返回 `{"rows":[{"code":"001","title":"基金A","price":123.45,"enabled":true},{"code":"002","price":0.0,"enabled":false},{"code":"003","name":"基金C","price":3.0,"enabled":true}],"next":"/page2"}` 时，
+下面的配置输出三条 Item。第二条保留 `"title":""`。只有第一、三行生成详情请求，下一页只生成一次。
 
 ```yaml
+spider:
+  name: funds
+  start: [{node: index, url: "https://example.org/funds"}]
 graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        code: {selectors: [{kind: json, from: $item, expr: "$.code"}]}
+        title:
+          default: ""
+          selectors:
+            - {kind: json, from: $item, expr: "$.title"}
+            - {kind: json, from: $item, expr: "$.name"}
+        price: {selectors: [{kind: json, from: $item, expr: "$.price"}]}
+        enabled: {selectors: [{kind: json, from: $item, expr: "$.enabled"}]}
+        next: {selectors: [{kind: json, expr: "$.next"}]}
+      binds:
+        link:
+          kind: template
+          template: "/detail/{id}"
+          vars: {id: {from: $fields.code}}
+    detail: {}
   edges:
-    - from: list
-      # request 表示生成下一条 Request。
+    - from: index
       kind: request
+      each: $fields.rows
+      when: {from: $fields.enabled, op: eq, value: true}
       request:
         node: detail
-        url:
-          from: "$binds.detail_urls"
-
-    - from: detail
-      # item 表示生成最终 Item。
+        url: {from: $binds.link}
+        vals: {code: {from: $fields.code}, title: {from: $fields.title}}
+    - from: index
       kind: item
-      # 本例使用已注册的 save；默认 Rules Worker 删除此行。
-      fn: save
-      vals:
-        title:
-          from: "$binds.title"
-        url:
-          from: "$response.url"
+      each: $fields.rows
+    - from: index
+      kind: request
+      when: {from: $fields.next, op: present}
+      request: {node: index, url: {from: $fields.next}}
+item:
+  schema:
+    fields:
+      code: {type: string}
+      title: {type: string}
+      price: {type: float}
+      enabled: {type: boolean}
 ```
 
-`request.url` 是数组时会批量生成多条 Request；`request.vals` 的数组按位置对齐，标量会广播到每条 Request。
+`each` 放在边上，Request 和 Item 写法相同。先展开再逐行判断 `when`。多条边使用同一
+`each` 时，共享本行的字段和绑定。不写 `each` 时对整个页面执行一次，不能引用行级值。
+`request.url` 每次只接受一个地址或空值，不接受数组。`request.vals` 中的数组按完整值传递。
+
+每条边先按需计算 `when` 用到的字段和绑定，条件成立才计算该边的输出。`all` 遇到假值、
+`any` 遇到真值就停止判断。上例中基金 B 的 `enabled` 为 `false`，不生成详情链接，
+也不执行仅供该详情请求使用的 AI 选择器。列表 Item 仍保存基金 B，分页边仍按页面执行。
+同一次解析中，多条边共享同一行已计算的值。条件依赖的选择器报错时按 `error_selector` 处理，不当作条件不成立。
 
 下一跳先继承 `Response.vals`，再应用 `edge.request.vals`。例如 `before_parse` 将 `page` 从 1
 改为 2，当前节点的 `when`、`binds` 和 Item 映射用 `$vals.page` 读到 2。如果下一跳设置
 `vals: {page: 3}`，它的请求模板 `{vals.page}` 读到 3，当前节点和其他分支仍然读到 2。
 
-列表展开时，`vals.idx` 从 1 开始，表示原始行号。用 `$.rows[*].url` 提取详情地址，
-或用 `$.rows[*].code` 在 `binds` 中拼接地址，末页只剩一行时仍有 `idx=1`，不需要 `default: []`。
-没有匹配行时不生成请求。普通单地址（如 `$.next_url`）不会自动添加 `idx`。
-CSS、XPath 或正则提取的动态链接如果需要行号，可以在请求模板中使用 `{idx}` 或 `{vals.idx}`，
-例如 `headers: {X-Row: "{idx}"}`，只命中一条时也会写入行号 1。
+`each` 按原始位置写入子请求的 `vals.idx`，从 1 开始，过滤不重排。单行也有 `idx=1`。
+直接遍历地址列表时用 `each: $binds.post_urls` 配合 `url: {from: $item}`。
+分页边不写 `each`，不会生成新行号。
 
 请求头、Cookie 和请求体中的业务变量必须写明来源。起始请求用 `{vals.code}`；
-后续请求还可以用 `{fields.code}` 或 `{binds.code}` 读取来源节点的完整字段或绑定结果。
+后续请求还可以用 `{fields.code}` 或 `{binds.code}` 读取当前作用域的字段或绑定结果。
 只有 `{idx}` 和 `{topic}` 可以省略前缀，始终读取当前 Request 的 `vals`。
 `binds.template` 使用自己在 `vars` 中声明的局部变量。
 
+例如，将上面的详情边替换为 POST 请求，使用当前行的基金编号：
+
 ```yaml
-# 列表页每行生成一条详情请求。
-request:
-  node: detail
-  url: {from: "$fields.urls"}
-  method: POST
-  vals:
-    code: {from: "$fields.code"}
-  headers: {X-Code: "{vals.code}"}
-  body:
-    kind: json
-    data: {code: "{vals.code}"}
+- from: index
+  kind: request
+  each: $fields.rows
+  request:
+    node: detail
+    url: {from: $binds.link}
+    method: POST
+    vals: {code: {from: $fields.code}}
+    headers: {X-Code: "{vals.code}"}
+    body:
+      kind: json
+      data: {code: "{vals.code}"}
 ```
 
-当 `fields.code` 为 `["001", "002"]` 时，两条请求的 JSON 请求体分别是
-`{"code":"001"}`、`{"code":"002"}`。写成 `{fields.code}` 会传整列，`{code}` 则无法通过配置校验。
+提取 HTML 列表时，先选择整行元素（如 `tr`），再用 `from: $item` 配合 CSS 或 XPath
+读取本行的单元格。可参考 [东财每日任务](../examples/rules-eastmoney-funds-daily.yaml)、
+[历史净值](../examples/rules-eastmoney-funds-history.yaml) 和 [X 多账号](../examples/rules-x-profile.yaml)。
 
-列表链接和逐行字段要选中同一组节点。例如用 `a.detail::attr(href)` 提取链接，
-用 `a.detail::attr(data-code)` 提取编号。两行中只有第二行有编号 B 时，
-编号为 `["", "B"]`，第一条请求仍会生成。不要用 `a.detail[data-code]` 提取编号，
-它会先排除缺少属性的行，导致原始位置丢失。`when` 在展开链接前对整条 Edge 判断一次。
+东财每日任务默认不对概况、持仓和行业详情去重，同一地址每天都能重新采集。
+若同一天重跑需要去重，派发时将业务日期（`YYYY-MM-DD`）写入 `message.snapshot.params["business_date"]`，
+并在这三条边的 `request` 下分别配置以下中间件。子请求会继承业务日期。同日同地址只采集一次，
+换日后可重新入队。业务日期由派发方指定，不使用基金净值的更新日期。
+
+```yaml
+middlewares:
+  - name: dedup
+    hook: before_scheduler
+    args: {key: ["$vals.business_date", "$request.url"], ttl: -1}
+```
 
 生成后续 Request 时，空链接和 `mailto:`、`tel:`、`javascript:`、`data:` 等非 HTTP(S) 链接
-只跳过对应行，不改变提取结果或同页 Item。例如 `["/detail/1", "mailto:editor@example.com", "/detail/3"]`
-生成两条请求，`idx` 分别是 1、3，`vals` 也取第 1、3 行。相对链接按页面最终地址解析。
+只跳过对应行，不改变提取结果或同页 Item。例如 `[{"url":"/detail/1"},{"url":"mailto:editor@example.com"},{"url":"/detail/3"}]`
+按 `$item.url` 生成两条请求，`idx` 分别是 1、3，`vals` 也取第 1、3 行。相对链接按页面最终地址解析。
 
 只跟进特定地址时，在 `spider.start[*]` 或 `graph.edges[*].request` 的 `url` 旁配置
 `allow_url_pattern`。例如，列表页只跟进数字编号的详情页和指定的文章页：
 
 ```yaml
-request:
-  node: detail
-  url: {from: "$fields.links"}
-  allow_url_pattern:
-    - '^https://example\.com/detail/\d+\.html$'
-    - '^https://example\.com/article/\d+\?view=full#content$'
+- from: index
+  kind: request
+  each: $fields.links
+  request:
+    node: detail
+    url: {from: $item}
+    allow_url_pattern:
+      - '^https://example\.com/detail/\d+\.html$'
+      - '^https://example\.com/article/\d+\?view=full#content$'
 ```
 
 省略或填 `[]` 表示不限制。正则只作用于当前入口或这一条 Edge，不传给下一跳。
@@ -1103,6 +1253,7 @@ edges:
 
 ```yaml
 spider:
+  name: paged_list
   start:
     - node: list
       url: "https://example.com/list?page=1"
@@ -1115,7 +1266,7 @@ graph:
     list:
       fields:
         has_more:
-          extractors:
+          selectors:
             - kind: json
               expr: "$.has_more"
       binds:
@@ -1155,7 +1306,7 @@ graph:
 ```yaml
 fields:
   next_url:
-    extractors:
+    selectors:
       - kind: json
         expr: "$.next"
 
@@ -1180,7 +1331,7 @@ graph:
     list:
       fields:
         next_href:
-          extractors:
+          selectors:
             - kind: css
               expr: "a.next::attr(href)"
   edges:
@@ -1257,7 +1408,7 @@ graph:
           kind: image
           # true 表示在 Item 阶段下载附件。
           download: true
-          extractors:
+          selectors:
             - kind: css
               expr: "img.cover::attr(src)"
 
@@ -1560,7 +1711,7 @@ graph:
     list:
       fields:
         links:
-          extractors:
+          selectors:
             - kind: css
               expr: "article a::attr(href)"
 ```
@@ -1979,10 +2130,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `headers.Cookie` 不允许配置，Cookie 使用 `cookies`。
 - `when` 使用结构化条件，不使用字符串表达式。
 - `page`、`offset`、`cursor` 等都是用户字段，不是框架保留字段。
-- Request edge 的动态 URL 为 `null`、空字符串或纯空白时跳过。数组为空或全为空值时，
-  只结束当前分支，不影响其他分支或本页的 Item。
-- URL 数组和数组型 `request.vals` 按原始位置一一对应，标量由所有行共用。例如
-  `["/a", "", "/c"]` 和 `code: ["A", "B", "C"]` 生成两条请求，分别携带
-  `code=A, idx=1` 和 `code=C, idx=3`。不要提前压缩其中一个数组。
-  数组长度不匹配、URL 为数字或对象等错误类型时仍报错。
+- 动态 URL 为 `null`、空字符串或纯空白时只跳过这一行。多个地址要用 `each` 展开；
+  直接把数组、对象、数字或布尔值传给 `request.url` 会报错。
 - 没有下一页时让 `when` 返回 false，当前列表 Request 正常结束。

@@ -125,6 +125,8 @@ where
 
     pub async fn open(&self) -> Result<(), crate::Error> {
         self.init.validate()?;
+        #[cfg(feature = "runtime-tracing")]
+        self.tracing.open();
         for spec in self.middlewares.iter() {
             middleware::check_spider(spec).map_err(crate::Error::Middleware)?;
         }
@@ -271,6 +273,8 @@ where
             self.execute_lifecycle(exit_when_idle, shutdown).await
         };
         let closing = protect(self.close()).await;
+        #[cfg(feature = "runtime-tracing")]
+        self.tracing.flush().await;
         lifecycle_result(execution, closing)
     }
 
@@ -326,6 +330,18 @@ where
         events.set_limit(self.event_limit);
         // Rules initialization holds the snapshot and starting requests across awaits.
         let init = Box::pin(self.init.init(self.scheduler.clone()));
+        #[cfg(feature = "runtime-tracing")]
+        let root = self
+            .init
+            .identity()
+            .map_or_else(fastrace::Span::noop, |(task, trace)| {
+                self.tracing.root(task, trace)
+            });
+        #[cfg(feature = "runtime-tracing")]
+        let init = self.tracing.scope(
+            fastrace::Span::enter_with_parent("scheduler.init", &root),
+            init,
+        );
         let init = self.registry.schemas.clone().scope(init);
         let (init, shutdown_requested) = complete_while_listening(protect(init), shutdown).await?;
         if shutdown_requested {
@@ -344,10 +360,16 @@ where
             engine::actor::Config::new(
                 self.concurrency,
                 self.idle_interval,
-                self.tracing,
+                self.tracing.clone(),
                 exit_when_idle,
             ),
         );
+        #[cfg(feature = "runtime-tracing")]
+        let actor = {
+            let mut actor = actor;
+            actor.config.startup = (init == engine::init::Output::Start).then_some(root);
+            actor
+        };
         let claims = actor.claims.clone();
         let mut stopped_claims = claims.subscribe();
         let prepared =
@@ -359,7 +381,7 @@ where
         let mut loading = self
             .load
             .take()
-            .map(|load| load(self.scheduler.clone(), stopped));
+            .map(|load| load(self.scheduler.clone(), stopped, self.tracing.clone()));
         let mut failure = None;
         let actor_result = loop {
             tokio::select! {

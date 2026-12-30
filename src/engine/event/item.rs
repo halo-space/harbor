@@ -45,6 +45,11 @@ where
                 {
                     middleware::registry::Output::Continue(item) => item,
                     middleware::registry::Output::Skip { middleware } => {
+                        #[cfg(feature = "runtime-tracing")]
+                        crate::trace::data::event(
+                            "item.skip",
+                            [("middleware", middleware.clone())],
+                        );
                         if let Some(context) = context
                             && let Some(stats) = context.stats()
                         {
@@ -73,13 +78,19 @@ where
         .map(Context::payload)
         .unwrap_or_default()
         .items(ready);
-    let retry = retry_policy(&payload, &registry)?;
+    let retry = retry_policy(&payload)?;
     let mut attempt = 0;
     loop {
         match crate::trace::operation(
             "item_store.submit",
             Some(attempt + 1),
-            store.submit(&payload),
+            async {
+                #[cfg(feature = "runtime-tracing")]
+                for item in &payload.items {
+                    crate::trace::data::item(item.as_ref());
+                }
+                store.submit(&payload).await
+            },
             |_| "item_store",
         )
         .await
@@ -129,10 +140,12 @@ where
 
 fn retry_policy(
     payload: &payload::Payload,
-    registry: &middleware::Registry,
 ) -> Result<crate::middleware::retry::Policy, crate::Error> {
     let mut policies = payload.items.iter().map(|item| {
-        registry.retry_policy(&crate::item::middleware_specs(item.as_ref()), "error_item")
+        middleware::Registry::retry_policy(
+            &crate::item::middleware_specs(item.as_ref()),
+            "error_item",
+        )
     });
     let Some(first) = policies
         .next()

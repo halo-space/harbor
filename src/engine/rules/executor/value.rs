@@ -4,7 +4,24 @@ use serde_json::Value;
 use crate::graph::rules::ValueRef;
 use crate::net;
 
-pub(super) type ItemPaths<'a> = IndexMap<&'a str, serde_json_path::JsonPath>;
+pub(super) type ItemPaths = IndexMap<String, serde_json_path::JsonPath>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Row<'a> {
+    pub each: &'a str,
+    pub index: usize,
+    pub item: &'a Value,
+    pub paths: &'a ItemPaths,
+}
+
+impl<'a> Row<'a> {
+    pub fn get(self, path: &str) -> Option<&'a Value> {
+        if path == "$item" {
+            return Some(self.item);
+        }
+        self.paths.get(path)?.query(self.item).first()
+    }
+}
 
 pub(super) struct Context<'a> {
     pub(super) request: &'a net::Request,
@@ -12,7 +29,7 @@ pub(super) struct Context<'a> {
     pub(super) fields: &'a IndexMap<String, Value>,
     pub(super) binds: &'a IndexMap<String, Value>,
     pub(super) preview: Option<&'a crate::graph::node::Config>,
-    pub(super) item: Option<(&'a Value, &'a ItemPaths<'a>)>,
+    pub(super) item: Option<Row<'a>>,
 }
 
 impl Context<'_> {
@@ -35,6 +52,9 @@ impl Context<'_> {
 }
 
 pub(super) fn resolve(value_ref: &ValueRef, context: &Context<'_>) -> Result<Value, crate::Error> {
+    if let (Some(path), None) = (&value_ref.from, &value_ref.value) {
+        return resolve_path(path, context);
+    }
     resolve_optional(value_ref, context)?
         .ok_or_else(|| crate::Error::message("value reference resolved to a missing runtime value"))
 }
@@ -56,8 +76,14 @@ pub(super) fn resolve_optional(
 }
 
 pub(super) fn resolve_path(path: &str, context: &Context<'_>) -> Result<Value, crate::Error> {
-    resolve_optional_path(path, context)?
-        .ok_or_else(|| crate::Error::message(format!("undefined value reference: {path}")))
+    match resolve_optional_path(path, context)? {
+        Some(value) => Ok(value),
+        // Optional properties of a sparse row behave like an explicit JSON null.
+        None if context.item.is_some() && path.starts_with("$item") => Ok(Value::Null),
+        None => Err(crate::Error::message(format!(
+            "undefined value reference: {path}"
+        ))),
+    }
 }
 
 pub(super) fn resolve_optional_path(
@@ -67,10 +93,10 @@ pub(super) fn resolve_optional_path(
     if context.unavailable(path) {
         return Err(crate::error::graph::Error::Dependency(path.to_string()).into());
     }
-    if let Some((row, paths)) = context.item
-        && let Some(query) = paths.get(path)
+    if let Some(row) = context.item
+        && path.starts_with("$item")
     {
-        return Ok(query.query(row).first().cloned());
+        return Ok(row.get(path).cloned());
     }
     let (root, name) = path
         .strip_prefix('$')

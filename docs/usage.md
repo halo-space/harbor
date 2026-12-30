@@ -139,7 +139,7 @@ Check `./data/items/output/example_page/*.jsonl`. On initialization failure, ins
 
 Omit `fn` on an Item edge to use the built-in `item` handler. For `fn: save`, inject a Spider
 that registers `save` using `.with_spider(...)`, as in the [newspaper example](../examples/src/bin/rules.rs).
-For AI extractors use `worker::Engine::new(config).with_ai(openai)`. Use separate configuration and
+For AI selectors use `worker::Engine::new(config).with_ai(openai)`. Use separate configuration and
 Request queues for Workers with different parsing capabilities. Capture modes only select HTTP or
 Browser. On the core Engine, use `.with_rules(rules)` for a fixed DSL or `.with_load(load)` for
 dynamic configurations. The static builder has no `with_load` method. Calling `with_rules` after
@@ -274,6 +274,31 @@ HTTP status retries. Set `count: 0` or `skip: true` on the retry instance to dis
 retries. An unlisted error status such as 404 or an exhausted retry budget fails the Request
 at `after_download.validate` without parsing. Only the final failure increments the node's
 `download` counter. Use `before_parse` for content checks; return `Next::Skip` to record a filter.
+
+Set separate budgets in the `middlewares` of a start request or an edge request:
+
+```yaml
+middlewares:
+  # Retry only the failing selector twice, after 100 ms and 300 ms.
+  - name: retry
+    hook: error_selector
+    args: {count: 2, backoff: [100, 300]}
+  # Retry a later parse failure once on the same Response, after 500 ms.
+  - name: retry
+    hook: error_parse
+    args: {count: 1, backoff: [500]}
+```
+
+Both budgets default to zero. `with_retry(...)` or a `retry` without a `hook` sets the same
+parameters for each stage, with independent counters. Single-node previews never retry.
+
+- `error_selector` counts retries per selector and per row. Execution errors retry only the
+  failed selector, leaving successful dependencies intact. A miss tries the next selector,
+  then the field's `default`. Exhaustion fails the Request without spending `error_parse`
+  retries. `requeue_limit` still controls whether the Scheduler requeues the Request.
+- `error_parse` reruns the entire parse on the same Response without fetching it again.
+  Fields and selector budgets start fresh, so the model may be called again.
+  A `before_item.validate` rejection filters just that Item and triggers neither retry.
 
 With `requeue_limit: 1`, the first settled failure requeues the Request with `requeue_count=1`:
 
@@ -792,7 +817,11 @@ prints `claimed=1` on shutdown. Claiming the same Request again counts as anothe
 
 ## Selectors
 
-In rules mode, extractor expressions determine result cardinality directly: zero matches produce
+List a field's selectors in priority order under `selectors`, even for a single selector.
+The field's `kind` controls media processing. Each selector's `kind` determines how to interpret
+its `expr`. The first nonempty result wins.
+
+In rules mode, selector expressions determine result cardinality directly: zero matches produce
 `null`, one match produces a scalar or element object, and multiple matches produce an array.
 There is no separate `select` option. Media fields are declared with
 `node.fields.<name>.kind = image | video | audio`; crawler normalizes them into fixed media objects
@@ -817,19 +846,19 @@ fields:
   values:
     # Keep a list even for a single row.
     default: []
-    extractors:
+    selectors:
       - kind: xpath
         expr: "//table[contains(@class,'info')]//tr/td[1]"
   manager_url:
-    extractors:
+    selectors:
       - kind: xpath
         expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"
 ```
 
 Elements yield their descendant text. `/text()` selects only direct text nodes and `/@href`
-selects existing attributes. For row alignment select an element present in each row: an empty
-cell retains its position, but absent text nodes or attributes do not produce placeholders.
-An empty result tries the next extractor. `count(...)` and `boolean(...)` return numbers and
+selects existing attributes. To process a table by row, select `tr` elements with CSS, set
+`each` on the edge, and query cells in the current row with `from: $item`.
+An empty result tries the next selector. `count(...)` and `boolean(...)` return numbers and
 booleans; zero and false are valid results. Healing applies only to CSS.
 
 ```rust
@@ -869,64 +898,116 @@ graph:
     index:
       fields:
         quotes:
-          default: []
-          extractors:
-            - kind: json
-              expr: $.data.diff[*]
-        stock_codes:
-          extractors:
-            - kind: json
-              expr: $.data.diff[*].f12
+          selectors: [{kind: json, expr: "$.data.diff"}]
         total:
-          extractors:
-            - kind: json
-              expr: $.data.total
+          selectors: [{kind: json, expr: "$.data.total"}]
   edges:
     - from: index
       kind: item
-      # Requires a registered save handler. Omit this line for the built-in Rules Worker.
-      fn: save
+      # Emit one Item per security, with the total from the page.
+      each: $fields.quotes
       vals:
-        quotes: {from: $fields.quotes}
-        stock_codes: {from: $fields.stock_codes}
+        code: {from: $item.f12}
+        name: {from: $item.f14}
         total: {from: $fields.total}
 
 item:
   schema:
     fields:
-      quotes: {type: array}
-      stock_codes: {type: array}
+      code: {type: string}
+      name: {type: string}
       total: {type: int}
 ```
 
-`quotes`, `stock_codes`, and `total` are application-defined output field names, not JSON extractor
-keywords. Later Rules expressions can reference them as `$fields.quotes`, `$fields.stock_codes`, and
-`$fields.total`. Only `kind: json` and the RFC 9535 JSONPath `expr` are fixed parts of the extractor.
+`each` selects the list to iterate. `$item` is the current row. The Item edge above uses the
+built-in `item` handler. Set `fn: save` on the edge only if your Spider registers that handler.
 
-The Item edge passes the parsed values to the Rust Spider Item handler registered as `save`. When
-`fn` is omitted, the framework calls the handler named `item`. `item.schema` remains the per-Rules
-field-validation contract.
+The same rule applies to Request edges. This response has two funds and three page-level tags:
 
-Use the same row selector for related columns. For example, `$.data.items[*].code` and
-`$.data.items[*].title` stay aligned. If the second title is missing or null, the three
-titles are `["Fund A", "", "Fund C"]`. A page-level value such as `$.data.total` remains a
-shared scalar. With `default: []`, JSON columns and CSS text or attribute columns return `[]`
-when no rows match. Three rows with missing titles yield `["", "", ""]`; a single row yields `[""]`.
-An entirely empty column tries the remaining extractors first. If no extractor matches, the
-field uses `default` or `null`. A miss does not trigger a parse retry. Request edges reject
-columns with different row counts instead of padding them.
-
-For example, `$.data.diff[*].f12` selects security codes from the EastMoney quote response. A valid miss
-continues to the next extractor. One row keeps its field value and multiple rows become an
-array under the existing Rules cardinality contract. Invalid JSON and invalid JSONPath expressions
-are errors. There is no generic Healing stage: JSON selection has no Healing or AI fallback.
-
-AI is an independent extractor that sends the current Response text and `expr` prompt through an
-OpenAI-compatible Chat Completion endpoint. Its result is strictly one JSON object:
+```json
+{
+  "data": {
+    "items": [
+      {"code": "001", "title": "Fund A", "url": "/fund/001"},
+      {"code": "002", "url": "/fund/002"}
+    ],
+    "tags": ["equity", "bond", "index"]
+  }
+}
+```
 
 ```yaml
-- kind: ai
-  expr: 'Extract the article as {"title":"...","content":"..."}.'
+spider:
+  name: fund_list
+  start: [{node: index, url: "https://example.org/funds"}]
+graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: json, expr: "$.data.items"}]}
+        tags: {selectors: [{kind: json, expr: "$.data.tags"}]}
+        title:
+          # Read only the current row. Use an empty string for a missing title.
+          default: ""
+          selectors: [{kind: json, from: $item, expr: "$.title"}]
+    detail: {}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      request:
+        node: detail
+        url: {from: $item.url}
+        vals:
+          code: {from: $item.code}
+          title: {from: $fields.title}
+          # Pass all page tags to every request.
+          tags: {from: $fields.tags}
+```
+
+The edge produces two detail requests. The first has `code: "001"` and `title: "Fund A"`;
+the second has `code: "002"` and `title: ""`. Both receive all three tags. Only the list
+selected by `each` determines the number of iterations. Other arrays in `request.vals` pass
+through intact, regardless of length. Each `request.url` must resolve to a single URL.
+A null, empty or whitespace-only URL skips that row.
+
+A valid miss tries the next selector, then the field's `default` or `null`. A miss does not
+trigger a parse retry. Invalid JSON and invalid JSONPath expressions are errors.
+
+AI is an independent selector that sends the current Response text and `expr` prompt through an
+OpenAI-compatible Chat Completion endpoint. Its result is strictly one JSON object:
+
+Without `from` a selector reads the current Response. CSS, XPath, regex, JSON and AI selectors
+can use `from: $fields.name` for another field in this node, or `from: $item` and `from: $item.path`
+for the current row. Arrays pass through as a whole. CSS and XPath can query an HTML element.
+Without `from`, `kind: json` parses the response body. With `from`, JSONPath queries the
+supplied value directly, without decoding strings. For example, `{kind: json, from: $item.code, expr: "$"}`
+preserves `"001234"` with its leading zeros. `"false"` stays a string and `false` stays a boolean.
+Parse JSON embedded in a string in your application code.
+Regex and AI read text; objects and arrays are serialized as JSON.
+
+Fields and binds that depend on `$item`, even indirectly, are computed per row. Other values
+are shared across the page. Missing inputs or misses try the next selector before `default`.
+Configuration loading rejects missing references and cycles, including those in fallbacks.
+
+The two fields below try CSS first. When both match, the model is never called. Otherwise
+they share the successful AI result within one parse because `article` is used only as a selector input.
+For per-row sharing, set `from: $item.text` on the AI selector.
+
+```yaml
+fields:
+  article:
+    selectors:
+      - kind: ai
+        expr: 'Return the title and author as {"title":"...","author":"..."}'
+  title:
+    selectors:
+      - {kind: css, expr: "h1::text"}
+      - {kind: json, from: $fields.article, expr: "$.title"}
+  author:
+    selectors:
+      - {kind: css, expr: ".author::text"}
+      - {kind: json, from: $fields.article, expr: "$.author"}
 ```
 
 Provider configuration is Worker-local and is constructed once, then reused by code and Rules
@@ -958,7 +1039,8 @@ is received. The Response body buffer is limited to 1 MiB
 before character-set decoding. The complete UTF-8 prompt, including `expr`, the fixed constraint,
 and decoded content, is independently limited to 1 MiB. The provider HTTP body is limited to 4 MiB
 after HTTP content decoding and before `async-openai` buffers it. Each provider attempt has a
-60-second timeout; retries remain controlled by the existing `error_parse` policy.
+60-second timeout. Rules AI selectors use `error_selector`. A full `error_parse` retry
+does not reuse AI results from the previous parse.
 
 ## Rules Mode
 
@@ -985,7 +1067,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Inspect each attempt without printing expressions that may contain sensitive data.
     for (field, attempts) in &list.matches {
         for m in attempts {
-            println!("{field}[{}] {} {} count={}", m.index, m.extractor, m.kind, m.count);
+            println!("{field}[{}] {} {} count={} each={:?} row={:?}",
+                m.index, m.selector, m.kind, m.count, m.each.as_deref(), m.row);
             if let (Some(score), Some(min)) = (m.score, m.min) {
                 println!("  score={score:.3} min={min:.3}");
             }
@@ -1008,14 +1091,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   For execution errors, inspect `stage`, `field`, `index`, `depends` and `message` in `errors`.
   Failed dependencies omit only the affected Item keys. Ordinary empty values still go through
   `item.schema` validation.
-- `matches` lists only CSS, XPath, JSON, regex and AI extractors that ran, in order by field.
+- `matches` lists only selectors that ran, in order by field. `selector` identifies the type
+  (`css`, `xpath`, `json`, `regex` or `ai`), and `kind` describes the match result.
   `index` is zero-based and `expr` is the configured expression. Extraction stops at the first
   direct (`exact`) or CSS Healing (`healing`) hit. A `miss` returned no usable value; defaults
-  do not count. For `error`, look up the field and extractor index in `errors`.
+  do not count. For `error`, look up the field and selector index in `errors`.
+- In `matches` and `errors`, `each` identifies the row source (such as `$fields.rows`) and `row`
+  is its original one-based position, even after earlier rows were skipped. Page-level results
+  omit both. An unresolved source has `each` but no `row`. The selector, edge or output `index`
+  remains zero-based.
 - `count` excludes empty row placeholders. For example, `$.rows` matches a nonempty array once,
   while `$.rows[*].code` counts two hits if only two of three rows have codes. Only CSS Healing
   reports the best `score` and threshold `min`. A score below the threshold remains visible
-  even if a later extractor supplies the value.
+  even if a later selector supplies the value.
 - `edges` lists this node's branches in graph order. `matched` is `Some(true)`, `Some(false)` or
   `None` for an undecidable condition. Inspect `requests` and `items` for candidates, including
   invalid rows. Invalid configuration or input returns `Err`. Check `errors` for execution issues;
@@ -1023,7 +1111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Preview does not start a Worker, enqueue requests, write dedup fingerprints, retry stages,
   download attachments, invoke Spider Item functions or submit to the Store. Custom middleware
   is excluded unless `Middleware::preview` returns `true` for that hook and instance.
-  `order` and `skip` still apply. Live fetching, AI extractors and opted-in code can access
+  `order` and `skip` still apply. Live fetching, AI selectors and opted-in code can access
   external services. Avoid logging complete requests or responses containing credentials.
 
 Use `each: $fields.rows` on an Item edge to skip empty results, process a single match once,
@@ -1033,7 +1121,7 @@ match does not require `default: []`.
 In an Item edge's `vals` with `each`, use `$item.published_by.login` for a nested field,
 `$item.authors[0].name` for the first author's name, or `$item['a.b']` for a literal key
 containing a dot. Each path can select at most one value. Use wildcards, slices, unions,
-filters and descendant searches in the upstream JSON extractor, not in `$item` mappings.
+filters and descendant searches in the upstream JSON selector, not in `$item` mappings.
 Missing fields, out-of-range indices and `null` omit the mapped field. Values such as `0`,
 `false` and `""` are preserved.
 
@@ -1054,19 +1142,79 @@ Both start and child Requests run their configured `before_scheduler` hooks befo
 To deduplicate start URLs, set `dedup` on the relevant `start` entries. It is not enabled implicitly.
 
 `spider.start[*]` and request edges use one complete Request Spec. Requests have their node, URL,
-transport, priority, and vals before entering Tx or Scheduler. URL-array expansion writes a reserved
-one-based `vals.idx` before transport templates render. Dynamic Request URLs that are null, empty
-or whitespace-only are skipped. Empty or entirely blank arrays produce no requests for that edge.
-Array-valued `request.vals` must match the original URL array length. For example, `["/a", "", "/c"]`
-with codes `["A", "B", "C"]` produces A at index 1 and C at index 3. Mismatched lengths and URL
-values other than strings or null still fail.
+transport, priority, and vals before entering Tx or Scheduler. Put `each` on either a Request
+or Item edge. Its `when` is evaluated per row. Edges with the same `each` share row fields and
+binds. Without `each` the edge runs once per page and cannot use row values. Each iteration
+accepts one URL or null. Arrays in `request.vals` are passed through intact, never zipped.
+
+Each edge resolves only the dependencies needed by its `when` before building its output.
+`all` stops at the first false condition, and `any` stops at the first true one.
+In the example below, Fund B has `enabled: false`, so the detail URL and any AI selectors
+used only for that request are skipped. Its list Item and the page-level pagination edge
+are unaffected. Edges sharing a row reuse values already computed on that row.
+A selector error in a condition uses `error_selector` and does not make the condition false.
+
+For an input of `{"rows":[{"code":"001","title":"Fund A","price":123.45,"enabled":true},{"code":"002","price":0.0,"enabled":false},{"code":"003","name":"Fund C","price":3.0,"enabled":true}],"next":"/page2"}`,
+the following rules produce three Items, including `"title":""` in row two, detail requests for rows
+one and three, and a single next-page request.
+
+```yaml
+spider:
+  name: funds
+  start: [{node: index, url: "https://example.org/funds"}]
+graph:
+  nodes:
+    index:
+      fields:
+        rows: {selectors: [{kind: json, expr: "$.rows"}]}
+        code: {selectors: [{kind: json, from: $item, expr: "$.code"}]}
+        title:
+          default: ""
+          selectors:
+            - {kind: json, from: $item, expr: "$.title"}
+            - {kind: json, from: $item, expr: "$.name"}
+        price: {selectors: [{kind: json, from: $item, expr: "$.price"}]}
+        enabled: {selectors: [{kind: json, from: $item, expr: "$.enabled"}]}
+        next: {selectors: [{kind: json, expr: "$.next"}]}
+      binds:
+        link:
+          kind: template
+          template: "/detail/{id}"
+          vars: {id: {from: $fields.code}}
+    detail: {}
+  edges:
+    - from: index
+      kind: request
+      each: $fields.rows
+      when: {from: $fields.enabled, op: eq, value: true}
+      request:
+        node: detail
+        url: {from: $binds.link}
+        vals: {code: {from: $fields.code}, title: {from: $fields.title}}
+    - from: index
+      kind: item
+      each: $fields.rows
+    - from: index
+      kind: request
+      when: {from: $fields.next, op: present}
+      request: {node: index, url: {from: $fields.next}}
+item:
+  schema:
+    fields:
+      code: {type: string}
+      title: {type: string}
+      price: {type: float}
+      enabled: {type: boolean}
+```
 
 Within a node, `binds` follow their dependencies regardless of declaration order. For example,
 `page_url` can reference `$binds.page` even if `page` is declared later. Pipeline transforms
 still run in list order. Missing references and cycles are rejected when loading the rules.
 
-When a `binds` template supplies `request.url`, a null, empty or whitespace-only value in any
-referenced variable skips that row. With `/detail/{code}.html` and `["001", "", "003"]`, only
+Each `binds` template renders a single value. Array and object variables are rejected.
+Set `each: $fields.rows` on the Request or Item edge and read the current row with `$item.code`.
+When the template supplies `request.url`, a null, empty or whitespace-only variable skips that row.
+With `/detail/{code}.html` and `[{"code":"001"},{"code":""},{"code":"003"}]`, only
 `/detail/001.html` and `/detail/003.html` are requested, at `vals.idx` 1 and 3. Other values stay
 aligned with their original rows. Both `0` and `false` are valid. Ordinary text templates still
 render rows with empty strings.
@@ -1076,56 +1224,68 @@ changes `page` from 1 to 2, `$vals.page` in `when`, `binds` and Item mappings re
 Setting `vals: {page: 3}` on one child makes its request template `{vals.page}` read 3
 without changing the current node or sibling edges.
 
-Use `$.rows[*].url` for detail links or `$.rows[*].code` to build URLs in `binds`. A one-row
-last page still gets `idx=1` without `default: []`. No matches produce no requests. A scalar
-link such as `$.next_url` does not automatically add `idx`. For dynamic CSS, XPath or regex links,
-use `{idx}` or `{vals.idx}` in the request template (e.g. `headers: {X-Row: "{idx}"}`)
-to number even a single match.
+Each child of an `each` edge gets a one-based `vals.idx` before rendering. Skipping a row
+does not renumber later rows. A single row gets index 1. For a list of links use
+`each: $binds.post_urls` with `url: {from: $item}`. Pagination without `each` adds no new index.
 
 Qualify business variables in request headers, cookies and bodies. Use `{vals.code}` on a start
-request. Child requests may also read the source node's full field or binding with `{fields.code}`
+request. Child requests may also read the current field or binding with `{fields.code}`
 or `{binds.code}`. Only `{idx}` and `{topic}` can omit the prefix; both read the current Request's
 `vals`. A `binds.template` uses its own local variables declared in `vars`.
 
+For a POST per row, replace the detail edge in the example above with:
+
 ```yaml
-# Submit one detail request per list row.
-request:
-  node: detail
-  url: {from: "$fields.urls"}
-  method: POST
-  vals:
-    code: {from: "$fields.code"}
-  headers: {X-Code: "{vals.code}"}
-  body:
-    kind: json
-    data: {code: "{vals.code}"}
+- from: index
+  kind: request
+  each: $fields.rows
+  request:
+    node: detail
+    url: {from: $binds.link}
+    method: POST
+    vals: {code: {from: $fields.code}}
+    headers: {X-Code: "{vals.code}"}
+    body:
+      kind: json
+      data: {code: "{vals.code}"}
 ```
 
-For `fields.code` equal to `["001", "002"]` the two JSON bodies are `{"code":"001"}` and
-`{"code":"002"}`. Using `{fields.code}` in the body sends the whole column. A bare `{code}`
-fails configuration validation.
+For HTML lists, select whole rows such as `tr`, then use CSS or XPath with `from: $item`
+to select cells within each row. See [daily funds](../examples/rules-eastmoney-funds-daily.yaml),
+[historical NAV](../examples/rules-eastmoney-funds-history.yaml) and [X accounts](../examples/rules-x-profile.yaml).
 
-Use the same CSS row selector for links and their values. For example, pair
-`a.detail::attr(href)` with `a.detail::attr(data-code)`. If only the second of two links has
-code B, the codes are `["", "B"]`. Avoid `a.detail[data-code]`: it removes rows before extraction.
-Missing text or attributes keep their position. Scalars are shared by all rows. The edge's
-`when` runs once before expansion.
+The daily funds example leaves deduplication off for overview, holdings and industry details
+so the same URLs can be collected each day. To deduplicate reruns on the same business day,
+set `message.snapshot.params["business_date"]` to the dispatcher's business date (`YYYY-MM-DD`),
+not the fund's NAV date. Child requests inherit this value. Under `request` on each of the
+three edges, set:
+
+```yaml
+middlewares:
+  - name: dedup
+    hook: before_scheduler
+    args: {key: ["$vals.business_date", "$request.url"], ttl: -1}
+```
 
 When building follow-up requests, blank links and non-HTTP(S) links such as `mailto:`, `tel:`,
 `javascript:` and `data:` skip only their own rows. Extracted fields and same-page Items are
-unchanged. For example, `["/detail/1", "mailto:editor@example.com", "/detail/3"]` produces two
+unchanged. For example, `[{"url":"/detail/1"},{"url":"mailto:editor@example.com"},{"url":"/detail/3"}]`
+used with `$item.url` produces two
 requests with `idx` and `vals` from rows 1 and 3. Relative links resolve against the final page URL.
 
 Set `allow_url_pattern` next to `url` on a `spider.start[*]` entry or a `graph.edges[*].request`.
 For example, follow only numbered detail pages and selected article links:
 
 ```yaml
-request:
-  node: detail
-  url: {from: "$fields.links"}
-  allow_url_pattern:
-    - '^https://example\.com/detail/\d+\.html$'
-    - '^https://example\.com/article/\d+\?view=full#content$'
+- from: index
+  kind: request
+  each: $fields.links
+  request:
+    node: detail
+    url: {from: $item}
+    allow_url_pattern:
+      - '^https://example\.com/detail/\d+\.html$'
+      - '^https://example\.com/article/\d+\?view=full#content$'
 ```
 
 Omit the list or use `[]` to allow all URLs. Patterns apply only to the current start entry or
@@ -1167,10 +1327,6 @@ construct the Item, the Request reports the construction error. Skipping all `be
 instances does not bypass Rust type checks.
 Request and bind templates parse their source once; braces introduced by a resolved value remain data
 and are never interpreted as another template expression.
-When a bind-template variable resolves to an array, the template renders once per array element and
-returns a URL array; multiple array variables must have the same length, while scalar variables are
-broadcast to every rendered value. This is the batching form used when one list page fans out to
-several detail-page requests per row.
 
 Set `spider.topic` alongside `spider.name`. The first configured Store topic wins:
 
@@ -1482,45 +1638,40 @@ sequences use Unicode replacement semantics; the runtime performs no statistical
 
 ## Runtime Tracing
 
-Runtime tracing observes the timing and outcome of one claimed Request from acknowledgement through
-download, parsing, Tx output, and final settlement. It is optional and disabled by default. It does
-not change Scheduler, Downloader, Spider, Item Store, or business `trace_id` semantics.
-
-### Enable the Dependencies
-
-Enable `worker/runtime-tracing` for a Worker or `halo/runtime-tracing` for a standalone Runtime.
-The executable depends directly on `fastrace` to install a Reporter. For a Worker:
+Enable `worker/runtime-tracing` for Worker or `halo/runtime-tracing` for a standalone Engine.
+Keep the Scheduler and Load from the Worker example. Configure tracing in Rust, not in the task YAML.
 
 ```toml
 [dependencies]
-fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }
 halo = { package = "halo-harbor", version = "=0.4.14" }
 worker = { package = "halo-harbor-worker", version = "=0.5.14", features = ["runtime-tracing"] }
 ```
 
-The feature alone does not sample Requests. In the Worker example above, keep `scheduler` and `load`
-and replace the startup call with:
-
 ```rust
 use halo::harbor::trace::Tracing;
 
-// Install one process-wide Reporter before starting the Worker.
-fastrace::set_reporter(fastrace::collector::ConsoleReporter, Default::default());
-let result = Engine::new(Config { concurrency: 8, ..Config::default() })
+// Sample approximately 10% of new task runs, or use Tracing::all().
+let tracing = Tracing::sample(0.1)?
+    .with_endpoint("http://127.0.0.1:4317") // OTLP/gRPC
+    .with_service_name("harbor-worker")
+    .with_sensitive_fields(["session_ticket", "app_secret"]);
+
+Engine::new(Config { concurrency: 8, ..Config::default() })
     .with_scheduler(scheduler)
     .with_load(load)
-    .with_tracing(Tracing::sample(0.1)?) // About 10% of Requests; use Tracing::all() for all.
+    .with_tracing(tracing)
     .run()
-    .await;
-// Flush completed spans even if the Worker failed.
-fastrace::flush();
-result?;
+    .await?;
 ```
 
-Omit `with_tracing` or pass `Tracing::sample(0.0)?` to disable sampling. Sampling does not
-change application logging, business `trace_id`, statistics or Request results. No DSL setting is needed.
+For OTLP/HTTP, supply the full endpoint such as `http://127.0.0.1:4318/v1/traces`. The first
+endpoint and service name are process-wide. Omit the endpoint if the application already installs
+its own Reporter. For a standalone Engine, call `.with_tracing(tracing)` after `.build()`.
 
 ### View Traces Locally
+
+For console output instead of OTLP, add `fastrace = { version = "0.7.18", default-features = false, features = ["enable"] }`
+to your executable's dependencies and omit `with_endpoint`.
 
 `ConsoleReporter` writes complete `SpanRecord` values to the process standard error stream (`stderr`),
 so they are visible when the program runs in a local terminal:
@@ -1567,50 +1718,19 @@ logs enter the same file:
 cargo run --bin <your-bin> 2> runtime-traces.log
 ```
 
-The fastrace ConsoleReporter and the codebase's `tracing::warn!` or `tracing::error!` calls are separate
-pipelines. The application's `tracing` Subscriber still controls the latter; `RUST_LOG` does not
-filter ConsoleReporter spans. In production, replace ConsoleReporter with a remote implementation of
-`fastrace::collector::Reporter`; Engine configuration stays the same, while the application chooses
-the concrete backend and companion crate rather than crawler fixing a Jaeger, Datadog, or
-OpenTelemetry integration.
+The fastrace ConsoleReporter is independent of the application log subscriber and `RUST_LOG`.
 
-### Full Tracing and Sampling
+### Sampling and Trace Structure
 
-Trace every Request during local debugging:
+Omit `with_tracing` to disable recording on this Worker. `Tracing::sample(ratio)` accepts a finite
+number in `0.0..=1.0`. The initializing Worker samples by business `trace_id`. A ratio of zero
+starts no new traces, but still honors previously sampled Requests. Enable tracing on all Workers
+to see every execution. A retry or a different Worker does not change the decision.
 
-```rust
-let tracing = trace::Tracing::all();
-```
-
-Production deployments will normally sample by ratio:
-
-```rust
-let tracing = trace::Tracing::sample(0.1)?; // approximately 10%
-
-let mut engine = engine::Engine::new()
-    .with_spider(BasicSpider::new())
-    .build()
-    .with_tracing(tracing);
-```
-
-`Tracing::sample(ratio)` accepts only finite values in `0.0..=1.0`. `0.0` disables sampling, `1.0`
-is equivalent to `Tracing::all()`, and NaN, infinity, or an out-of-range value returns an error.
-`Tracing::default()` also disables sampling. Configuration is frozen when that Engine run starts and
-is not hot-reloaded.
-
-Sampling is not randomized again for every claim. The decision is a stable function of Request ID,
-Request version, and Worker ID, so another execution of the same Request version on the same Worker
-keeps the same decision. A Request executed by a different Worker can have a different sampling
-result. Internal download, parse, and Scheduler operation retries do not resample the root trace.
-
-### Trace Structure
-
-Every sampled claimed Request creates one independent `crawler.request` root span. Engine does not
-create a root around the whole Worker, preventing a long-running process from accumulating one
-unbounded trace. Multiple Requests in one business Trace therefore have different fastrace TraceIds;
-query the root span's `crawler.trace_id` property to aggregate one business run.
-
-The root span records these bounded properties:
+Find a run by `crawler.trace_id` or `crawler.task_id`. The `crawler.init` root ends after initialization
+and initial output. Child Requests retain the parent span ID, including on requeue or offline recovery.
+Read observed duration as the latest span end minus the earliest start, not the duration of the root.
+This is not a completion signal. Each claim has a separate `crawler.request` span:
 
 | Property | Meaning |
 | --- | --- |
@@ -1622,7 +1742,7 @@ The root span records these bounded properties:
 | `crawler.worker_id` | current Worker identity |
 | `crawler.mode` | `http` or `browser` |
 
-Depending on the executed path, the root can contain these spans:
+Depending on the executed path, each Request can contain these spans:
 
 | Span | Scope |
 | --- | --- |
@@ -1631,7 +1751,7 @@ Depending on the executed path, the root can contain these spans:
 | `middleware.before_download`, `middleware.after_download`, `middleware.before_parse` | Corresponding Middleware stage |
 | `downloader.fetch` | One download attempt |
 | `executor.parse` | One complete parse attempt |
-| `middleware.error_download`, `middleware.error_parse` | Terminal download or parse error callback |
+| `middleware.error_download`, `middleware.error_selector`, `middleware.error_parse` | Terminal download, selector or parse error callback |
 | `output.requests`, `output.items` | Request or Item output emitted through Spider Tx |
 | `middleware.before_scheduler`, `scheduler.push` | Admission and enqueue of new Requests |
 | `middleware.before_item`, `item_store.submit` | Item admission and persistence |
@@ -1650,30 +1770,19 @@ The Reporter record also contains TraceId, SpanId, parent relationship, start ti
 
 ### Context and Data Boundaries
 
-A fastrace TraceId is runtime telemetry only. It never replaces crawler's business `trace_id` and is
-never persisted in a Request, Trace Snapshot, Payload, Item, failure snapshot, or Rules DSL. Tx
-Request/Item Events privately carry the current span context in process so asynchronous output stays
-in the Request trace that produced it. This context is not a public or persisted contract.
+Only the optional `parent_span_id` travels with the Request Snapshot. It does not affect business
+identity or deduplication. No tracing header is sent to the target. In `executor.parse` inspect
+`fields`, `binds` and `when` events; follow `scheduler.push` to child Requests and
+`item_store.submit` to see the submitted values and outcome.
 
-Spans exclude response content, Request bodies, Item content, AI prompts, API keys, cookies, proxy
-credentials, complete URLs, and raw error text. A business identifier is recorded directly only when
-it is no longer than 128 bytes and contains no control character; otherwise it becomes a stable
-`sha256:<hex>` token. Directly recorded identifiers are still visible to the Reporter, so credentials
-or tokens must not be used as Task, Trace, Request, node, or Worker IDs. This boundary applies to
-fastrace spans only; application logs need their own redaction policy.
-
-### Troubleshooting Missing Local Output
-
-Check these conditions in order:
-
-1. The executable was compiled with `worker/runtime-tracing` (Worker) or `halo/runtime-tracing` (standalone).
-2. `fastrace::set_reporter(...)` ran before Engine startup. Spans created before Reporter setup are ignored.
-3. The Worker or Runtime uses `with_tracing(Tracing::all())` or a nonzero `Tracing::sample(...)` ratio.
-4. Scheduler actually claimed and executed a Request; an empty queue and idle polling produce no `crawler.request`.
-5. The executable called `fastrace::flush()` before exit and the terminal or container captures `stderr`.
-
-Engine continues normally when no Reporter is installed, a Request is not sampled, or the compile-time
-feature is disabled. Reporting failures do not participate in Request success, failure, or retry logic.
+Each HTTP response or rendered Browser DOM has one `downloader.fetch` span with `response.index`.
+Parse retries reuse that response. Above 1 MiB of original bytes, the preview is limited to the first
+2 KiB after redaction. Check `response.body_bytes`, `response.truncated` or `response.omitted`.
+Passwords and short secrets are masked; cookies retain names and long tokens and API keys show
+only four characters on each end. Register sensitive business keys with `with_sensitive_fields`.
+Unsafe bodies are omitted. Avoid secrets in identifiers, URL paths and arbitrary text.
+Restrict collector access and set retention and batch limits on the receiving service.
+Collector errors do not trigger crawler retries.
 
 ## Development
 
@@ -1775,7 +1884,7 @@ graph:
     list:
       fields:
         links:
-          extractors:
+          selectors:
             - kind: css
               expr: "article a::attr(href)"
 ```

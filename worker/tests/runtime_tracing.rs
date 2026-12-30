@@ -7,15 +7,25 @@ use harbor::trace::{Snapshot, Tracing};
 use harbor::{Memory, Request};
 use worker::{Config, Engine};
 
+struct Closed;
+
+#[harbor::harbor::async_trait]
+impl harbor::load::Load for Closed {
+    async fn load(&self) -> Result<Option<harbor::load::Message>, harbor::load::Error> {
+        Ok(None)
+    }
+}
+
 #[tokio::test]
 async fn worker_samples_only_when_requested() {
     let (reporter, records) = fastrace::collector::TestReporter::new();
     fastrace::set_reporter(reporter, fastrace::collector::Config::default());
 
-    for sampling in [
-        None,
-        Some(Tracing::all()),
-        Some(Tracing::sample(0.0).unwrap()),
+    for (sampling, parent, expected) in [
+        (None, Some(42), false),
+        (Some(Tracing::all()), None, false),
+        (Some(Tracing::all()), Some(42), true),
+        (Some(Tracing::sample(0.0).unwrap()), Some(42), true),
     ] {
         // A mode mismatch stops the long-running Worker after one claim, without network or signals.
         let scheduler = Memory::new().with_modes([Mode::Browser]).unwrap();
@@ -24,6 +34,7 @@ async fn worker_samples_only_when_requested() {
             .with_mode(Mode::Browser);
         request.task_id = "task".into();
         request.trace_id = "trace".into();
+        request.parent_span_id = parent;
         scheduler
             .init("trace".into(), Snapshot::code("task"), vec![request])
             .await
@@ -36,6 +47,7 @@ async fn worker_samples_only_when_requested() {
         };
         let worker = worker
             .with_scheduler(scheduler.clone())
+            .with_load(Closed)
             .with_downloader(Http::new())
             .with_topic("articles");
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), worker.run())
@@ -52,11 +64,12 @@ async fn worker_samples_only_when_requested() {
 
         fastrace::flush();
         let spans = std::mem::take(&mut *records.lock());
-        if sampling == Some(Tracing::all()) {
+        if expected {
             let root = spans
                 .iter()
                 .find(|span| span.name == "crawler.request")
                 .unwrap();
+            assert_eq!(root.parent_id.0, 42);
             assert!(
                 spans
                     .iter()

@@ -13,8 +13,11 @@ const BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) type Loader<S> =
-    Box<dyn FnOnce(Arc<S>, oneshot::Receiver<()>) -> JoinHandle<()> + Send + Sync>;
+pub(super) type Loader<S> = Box<
+    dyn FnOnce(Arc<S>, oneshot::Receiver<()>, crate::trace::Tracing) -> JoinHandle<()>
+        + Send
+        + Sync,
+>;
 
 pub(super) fn bind<S, P>(
     source: Option<Arc<dyn Load>>,
@@ -44,15 +47,20 @@ where
             )
             .map_err(Error::Config)
     };
-    Some(Box::new(move |scheduler, stop| {
+    Some(Box::new(move |scheduler, stop, _tracing| {
         tokio::spawn(schemas.scope(consume(source, stop, move |mut message| {
+            #[cfg(feature = "runtime-tracing")]
+            let root = _tracing.root(&message.task_id, &message.trace_id);
             let requests = prepare(&mut message, &registry);
-            initialize(
+            let init = initialize(
                 Arc::clone(&scheduler),
                 message,
                 requests,
                 Arc::clone(&registry),
-            )
+            );
+            #[cfg(feature = "runtime-tracing")]
+            let init = _tracing.scope(root, init);
+            init
         })))
     }))
 }

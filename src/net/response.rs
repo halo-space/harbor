@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn css_supports_scrapy_style_chained_extractors() {
+    fn css_supports_scrapy_style_chained_selectors() {
         let response = html_response(
             r#"
             <html>

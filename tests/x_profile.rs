@@ -43,7 +43,10 @@ async fn profiles_use_their_own_scroll_keys_and_deduplicate_detail_requests() {
             start.scroll.as_ref().unwrap().key.as_deref(),
             Some("$binds.post_urls")
         );
-        let html = r#"<article><a href="/alice/status/1">post</a></article>"#;
+        let account = start.vals["account"].clone();
+        let html = r#"<article><a href="/alice/status/1">post</a>
+            <a href="/alice/status/1/photo/1">photo</a></article>
+            <article><a href="/bob/status/2">second post</a></article>"#;
         let output = rules
             .preview_response(halo::harbor::net::Response::new(
                 start,
@@ -53,7 +56,12 @@ async fn profiles_use_their_own_scroll_keys_and_deduplicate_detail_requests() {
             .await
             .unwrap();
         assert!(output.errors.is_empty(), "{:?}", output.errors);
-        assert_eq!(output.requests.len(), 1);
+        assert_eq!(output.requests.len(), 2);
+        for (index, request) in output.requests.iter().enumerate() {
+            assert_eq!(request.vals["account"], account);
+            assert_eq!(request.vals["idx"], index + 1);
+            assert_eq!(request.url, output.binds["post_urls"][index]);
+        }
         assert!(
             output.requests[0]
                 .middlewares

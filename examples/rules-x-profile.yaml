@@ -1,5 +1,4 @@
-# Harbor only executes this graph. The daily schedule belongs to the external Cron service, which creates a
-# new Trace and runs these account start Requests together.
+# 三个账号是三个独立入口，scroll.key 仍读取本轮的完整 URL 列表。
 spider:
   name: x_public_accounts
   topic: x_posts
@@ -51,7 +50,7 @@ graph:
       fields:
         post_hrefs:
           default: []
-          extractors:
+          selectors:
             - kind: css
               expr: "article a[href*='/status/']:not([href*='/photo/'])::attr(href)"
       binds:
@@ -66,36 +65,37 @@ graph:
       fields:
         text:
           default: ""
-          extractors:
+          selectors:
             - kind: css
               expr: "article:first-of-type [data-testid='tweetText']::text"
         created_time:
           default: ""
-          extractors:
+          selectors:
             - kind: css
               expr: "article:first-of-type time::attr(datetime)"
         images:
           kind: image
           default: []
           download: false
-          extractors:
+          selectors:
             - kind: css
               expr: "article:first-of-type div[data-testid='tweetPhoto'] img::attr(src)"
         videos:
           kind: video
           default: []
           download: false
-          extractors:
+          selectors:
             - kind: css
               expr: "article:first-of-type video::attr(src)"
 
   edges:
+    # 每个 $item 已经是一条绝对 URL，不再自动展开 request.url。
     - from: profile
       kind: request
+      each: $binds.post_urls
       request:
         node: post
-        url:
-          from: "$binds.post_urls"
+        url: {from: $item}
         download_mode: browser
         wait_selector: "article"
         timeout: 60000

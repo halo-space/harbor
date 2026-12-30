@@ -177,6 +177,11 @@ impl Scroll {
                 "scroll.key is not defined on the target node: {key}"
             ));
         }
+        if let Some(key) = &self.key
+            && node.scope("scroll")?.is_row(key)
+        {
+            return Err(format!("scroll.key must reference a page value: {key}"));
+        }
         Ok(())
     }
 
@@ -219,6 +224,8 @@ pub struct Request {
     pub id: String,
     pub task_id: String,
     pub trace_id: String,
+    /// Parent of this execution in a sampled trace. Never sent to the target.
+    pub parent_span_id: Option<u64>,
     pub version: i64,
 
     pub protocol: Protocol,
@@ -288,6 +295,7 @@ impl Request {
             id: id.clone(),
             task_id: String::new(),
             trace_id: String::new(),
+            parent_span_id: None,
             version: 0,
             protocol: Protocol::Http,
             url,

@@ -5,11 +5,15 @@ use serde_json::Value;
 
 use crate::config;
 
+#[cfg(feature = "runtime-tracing")]
+pub(crate) mod data;
+#[cfg(feature = "runtime-tracing")]
+mod reporter;
 mod tracing;
 
 pub use tracing::Tracing;
 pub(crate) use tracing::{
-    RuntimeContext, current_context, error_class, operation, output, record_http_method,
+    RuntimeContext, current_context, error_class, fetch, operation, output, record_http_method,
     record_http_status, record_result, scheduler_error_class,
 };
 

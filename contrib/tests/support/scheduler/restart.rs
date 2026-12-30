@@ -74,7 +74,9 @@ pub(super) async fn unsupported_mode<S: Scheduler + Init + 'static>(worker: impl
 pub(super) async fn failed_worker_stays_excluded<S: Scheduler + Init>(worker: impl Fn(&str) -> S) {
     let first = worker("worker-a");
     first.open(1).await.unwrap();
-    let request = payload::request("requeue", "https://example.com/requeue").with_requeue_limit(1);
+    let mut request =
+        payload::request("requeue", "https://example.com/requeue").with_requeue_limit(1);
+    request.parent_span_id = Some(u64::MAX);
     first
         .init(
             request.trace_id.clone(),
@@ -106,6 +108,7 @@ pub(super) async fn failed_worker_stays_excluded<S: Scheduler + Init>(worker: im
     assert_eq!(next.id, claimed.id);
     assert_eq!(next.leased_by, "worker-b");
     assert_eq!(next.requeue_count, 1);
+    assert_eq!(next.parent_span_id, Some(u64::MAX));
     assert_eq!(next.failed_workers, ["worker-a"]);
     other.ack(&payload::processing(&next)).await.unwrap();
     other.success(&payload::success(&next)).await.unwrap();
@@ -119,8 +122,9 @@ pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: 
     first.open(2).await.unwrap();
     assert_eq!(first.limit(), 2);
     other.open(2).await.unwrap();
-    let request =
+    let mut request =
         payload::request("restart", "https://example.com/restart").with_mode(net::Mode::Browser);
+    request.parent_span_id = Some(u64::MAX);
     first
         .init(
             request.trace_id.clone(),
@@ -144,6 +148,7 @@ pub(super) async fn check<S: Scheduler + Init>(first: S, replacement: S, other: 
     assert_eq!(other.recover_worker(&claimed.leased_by).await.unwrap(), 1);
     let recovered = other.next_requests(1).await.unwrap().pop().unwrap();
     assert_eq!(recovered.id, claimed.id);
+    assert_eq!(recovered.parent_span_id, Some(u64::MAX));
     assert!(recovered.version > claimed.version);
 
     // Processing by a different worker does not block reuse of the old ID.

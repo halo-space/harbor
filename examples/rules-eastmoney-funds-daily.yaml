@@ -1,6 +1,5 @@
-# Harbor only executes this graph. The daily schedule is owned by the external Cron service, which creates one
-# Task per day. The list endpoint returns JavaScript data, so the list node uses generic regex rules;
-# the detail pages use the Browser Downloader because their tables are rendered by page scripts.
+# 每日由外部调度发起。相同地址的概况、持仓和行业数据需要每天重新采集。
+# 需要同日去重时，由派发方传入业务日期，按业务日期和 URL 去重，见使用手册。
 spider:
   name: eastmoney_fund_daily
   allowed_domains:
@@ -21,96 +20,93 @@ graph:
   nodes:
     ranking:
       fields:
-        fund_codes:
+        # 一条带引号的基金记录作为一行，保留空列，不按列拼数组。
+        funds:
           default: []
-          extractors:
+          selectors:
             - kind: regex
-              expr: "([0-9]{6}),"
-        fund_names:
-          default: []
-          extractors:
-            - kind: regex
-              expr: "[0-9]{6},([^,]+),"
-        rank_dates:
-          default: []
-          extractors:
-            - kind: regex
-              expr: "[0-9]{6},[^,]*,[^,]*,([^,]*),"
-        rank_unit_nav:
-          default: []
-          extractors:
-            - kind: regex
-              expr: "[0-9]{6},[^,]*,[^,]*,[^,]*,([^,]*),"
-        rank_cumulative_nav:
-          default: []
-          extractors:
-            - kind: regex
-              expr: "[0-9]{6},[^,]*,[^,]*,[^,]*,[^,]*,([^,]*),"
-        rank_daily_growth:
-          default: []
-          extractors:
-            - kind: regex
-              expr: "[0-9]{6},[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,([^,]*),"
+              expr: '"([0-9]{6},[^"]*)"'
+
+        # $item 是 each 取出的当前行字符串，基金代码保留前导零。
+        fund_code:
+          selectors:
+            - {kind: regex, from: $item, expr: '^([0-9]{6}),'}
+        fund_name:
+          default: ""
+          selectors:
+            - {kind: regex, from: $item, expr: '^[^,]*,([^,]*),'}
+        nav_date:
+          default: ""
+          selectors:
+            - {kind: regex, from: $item, expr: '^(?:[^,]*,){3}([^,]*),'}
+        unit_nav:
+          default: ""
+          selectors:
+            - {kind: regex, from: $item, expr: '^(?:[^,]*,){4}([^,]*),'}
+        cumulative_nav:
+          default: ""
+          selectors:
+            - {kind: regex, from: $item, expr: '^(?:[^,]*,){5}([^,]*),'}
+        daily_growth:
+          default: ""
+          selectors:
+            - {kind: regex, from: $item, expr: '^(?:[^,]*,){6}([^,]*),'}
+
       binds:
-        p_page:
+        # 页面级：每个列表响应只算一次，不依赖当前基金。
+        next_page:
           kind: pipeline
-          from: "$vals.page"
+          from: $vals.page
           transforms:
-            - kind: add
-              value: 1
-        fund_codes:
-          kind: pipeline
-          from: "$fields.fund_codes"
-        p_next_url:
+            - {kind: add, value: 1}
+        next_url:
           kind: template
           template: "https://fund.eastmoney.com/data/rankhandler.aspx?op=ph&dt=kf&ft=all&rs=&gs=0&sc=1nzf&st=desc&sd=2025-11-07&ed=2026-11-07&qdii=&tabSubtype=,,,,,&pi={page}&pn=50&dx=1"
           vars:
-            page:
-              from: "$binds.p_page"
-        overview_urls:
+            page: {from: $binds.next_page}
+
+        # 行级：模板依赖当前行的 fund_code，每次只生成一个 URL。
+        overview_url:
           kind: template
           template: "https://fundf10.eastmoney.com/jbgk_{fund_code}.html"
           vars:
-            fund_code:
-              from: "$binds.fund_codes"
-        holdings_urls:
+            fund_code: {from: $fields.fund_code}
+        holdings_url:
           kind: template
           template: "https://fundf10.eastmoney.com/ccmx_{fund_code}.html"
           vars:
-            fund_code:
-              from: "$binds.fund_codes"
-        industry_urls:
+            fund_code: {from: $fields.fund_code}
+        industry_url:
           kind: template
           template: "https://fundf10.eastmoney.com/hytz_{fund_code}.html"
           vars:
-            fund_code:
-              from: "$binds.fund_codes"
+            fund_code: {from: $fields.fund_code}
 
     overview:
       fields:
         fund_name:
           default: ""
-          extractors:
+          selectors:
             - kind: regex
               expr: '基金全称\s*</th>\s*<td[^>]*>\s*([^<]+)'
         fund_type:
           default: ""
-          extractors:
+          selectors:
             - kind: regex
               expr: '基金类型\s*</th>\s*<td[^>]*>\s*([^<]+)'
         manager:
           default: ""
-          extractors:
+          selectors:
             - kind: regex
               expr: '(?s:基金经理人\s*</th>\s*<td[^>]*>.*?>\s*([^<]+)</a>)'
         manager_company:
           default: ""
-          extractors:
+          selectors:
             - kind: regex
               expr: '(?s:基金管理人\s*</th>\s*<td[^>]*>.*?>\s*([^<]+)</a>)'
         net_asset:
           default: ""
-          extractors:
+          selectors:
             - kind: regex
               expr: '净资产规模\s*</th>\s*<td[^>]*>\s*([^<]+)'
       binds:
@@ -134,7 +130,7 @@ graph:
       fields:
         rows:
           default: []
-          extractors:
+          selectors:
             - kind: css
               expr: "#cctable table tbody tr td::text"
       binds:
@@ -146,7 +142,7 @@ graph:
       fields:
         rows:
           default: []
-          extractors:
+          selectors:
             - kind: css
               expr: "#hypztable table tbody tr td::text"
       binds:
@@ -155,170 +151,114 @@ graph:
           from: "$fields.rows"
 
   edges:
+    # 翻页没有 each。沿用原示例：非空页继续，空页停止。
     - from: ranking
       kind: request
-      when:
-        from: "$fields.fund_codes"
-        op: present
+      when: {from: $fields.funds, op: present}
       request:
         node: ranking
-        url:
-          from: "$binds.p_next_url"
+        url: {from: $binds.next_url}
         method: GET
         download_mode: http
         headers:
           Referer: "https://fund.eastmoney.com/data/fundranking.html"
         vals:
-          page:
-            from: "$binds.p_page"
+          page: {from: $binds.next_page}
 
+    # 每行输出一条排名记录，不把整页拆成互相对齐的多列数组。
     - from: ranking
       kind: item
+      each: $fields.funds
       vals:
-        source:
-          value: "ranking"
-        rank_codes:
-          from: "$binds.fund_codes"
-        rank_names:
-          from: "$fields.fund_names"
-        rank_dates:
-          from: "$fields.rank_dates"
-        rank_unit_nav:
-          from: "$fields.rank_unit_nav"
-        rank_cumulative_nav:
-          from: "$fields.rank_cumulative_nav"
-        rank_daily_growth:
-          from: "$fields.rank_daily_growth"
+        source: {value: ranking}
+        fund_code: {from: $fields.fund_code}
+        fund_name: {from: $fields.fund_name}
+        nav_date: {from: $fields.nav_date}
+        unit_nav: {from: $fields.unit_nav}
+        cumulative_nav: {from: $fields.cumulative_nav}
+        daily_growth: {from: $fields.daily_growth}
 
+    # 三条边共享当前行，每条边每行最多生成一个请求。
     - from: ranking
       kind: request
+      each: $fields.funds
+      when: {from: $fields.fund_code, op: present}
       request:
         node: overview
-        url:
-          from: "$binds.overview_urls"
+        url: {from: $binds.overview_url}
         method: GET
         download_mode: browser
         wait_selector: "table.info"
-        middlewares:
-          - name: dedup
-            hook: before_scheduler
-            args:
-              key: ["$request.url"]
-              ttl: -1
         vals:
-          fund_code:
-            from: "$binds.fund_codes"
-          source:
-            value: "overview"
+          fund_code: {from: $fields.fund_code}
+          source: {value: overview}
 
     - from: ranking
       kind: request
+      each: $fields.funds
+      when: {from: $fields.fund_code, op: present}
       request:
         node: holdings
-        url:
-          from: "$binds.holdings_urls"
+        url: {from: $binds.holdings_url}
         method: GET
         download_mode: browser
         wait_selector: "#cctable table"
-        middlewares:
-          - name: dedup
-            hook: before_scheduler
-            args:
-              key: ["$request.url"]
-              ttl: -1
         vals:
-          fund_code:
-            from: "$binds.fund_codes"
-          source:
-            value: "holdings"
+          fund_code: {from: $fields.fund_code}
+          source: {value: holdings}
 
     - from: ranking
       kind: request
+      each: $fields.funds
+      when: {from: $fields.fund_code, op: present}
       request:
         node: industry
-        url:
-          from: "$binds.industry_urls"
+        url: {from: $binds.industry_url}
         method: GET
         download_mode: browser
         wait_selector: "#hypztable table"
-        middlewares:
-          - name: dedup
-            hook: before_scheduler
-            args:
-              key: ["$request.url"]
-              ttl: -1
         vals:
-          fund_code:
-            from: "$binds.fund_codes"
-          source:
-            value: "industry"
+          fund_code: {from: $fields.fund_code}
+          source: {value: industry}
 
+    # 下游概况、持仓和行业沿用原来的 Item 粒度。
     - from: overview
       kind: item
       vals:
-        fund_code:
-          from: "$vals.fund_code"
-        source:
-          from: "$vals.source"
-        fund_name:
-          from: "$binds.fund_name"
-        fund_type:
-          from: "$binds.fund_type"
-        manager:
-          from: "$binds.manager"
-        manager_company:
-          from: "$binds.manager_company"
-        net_asset:
-          from: "$binds.net_asset"
+        fund_code: {from: $vals.fund_code}
+        source: {from: $vals.source}
+        fund_name: {from: $binds.fund_name}
+        fund_type: {from: $binds.fund_type}
+        manager: {from: $binds.manager}
+        manager_company: {from: $binds.manager_company}
+        net_asset: {from: $binds.net_asset}
 
     - from: holdings
       kind: item
       vals:
-        fund_code:
-          from: "$vals.fund_code"
-        source:
-          from: "$vals.source"
-        rows:
-          from: "$binds.rows"
+        fund_code: {from: $vals.fund_code}
+        source: {from: $vals.source}
+        rows: {from: $binds.rows}
 
     - from: industry
       kind: item
       vals:
-        fund_code:
-          from: "$vals.fund_code"
-        source:
-          from: "$vals.source"
-        rows:
-          from: "$binds.rows"
+        fund_code: {from: $vals.fund_code}
+        source: {from: $vals.source}
+        rows: {from: $binds.rows}
 
 item:
   schema:
     fields:
-      source:
-        type: string
-      fund_code:
-        type: string
-      fund_name:
-        type: string
-      fund_type:
-        type: string
-      manager:
-        type: string
-      manager_company:
-        type: string
-      net_asset:
-        type: string
-      rank_codes:
-        type: array
-      rank_names:
-        type: array
-      rank_dates:
-        type: array
-      rank_unit_nav:
-        type: array
-      rank_cumulative_nav:
-        type: array
-      rank_daily_growth:
-        type: array
-      rows:
-        type: array
+      source: {type: string}
+      fund_code: {type: string}
+      fund_name: {type: string}
+      nav_date: {type: string}
+      unit_nav: {type: string}
+      cumulative_nav: {type: string}
+      daily_growth: {type: string}
+      fund_type: {type: string}
+      manager: {type: string}
+      manager_company: {type: string}
+      net_asset: {type: string}
+      rows: {type: array}

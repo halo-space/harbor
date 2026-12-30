@@ -83,9 +83,16 @@ pub(crate) struct Event {
 
 impl Event {
     pub(super) fn new(kind: Kind, permit: Permit) -> Self {
+        let trace_context = crate::trace::current_context();
+        #[cfg(feature = "runtime-tracing")]
+        let trace_context = trace_context.or_else(|| match &kind {
+            Kind::Requests { context, .. } | Kind::Items { context, .. } => {
+                context.as_ref()?.trace.runtime.clone()
+            }
+        });
         Self {
             kind,
-            trace_context: crate::trace::current_context(),
+            trace_context,
             permit,
         }
     }
@@ -123,7 +130,6 @@ impl Kind {
 
 #[cfg(all(test, feature = "runtime-tracing"))]
 mod tests {
-    use fastrace::future::FutureExt as _;
     use fastrace::prelude::{Span, SpanContext};
 
     use super::*;
@@ -136,21 +142,21 @@ mod tests {
     async fn event_captures_the_active_runtime_trace() {
         let root_context = SpanContext::random();
         let root = Span::root("test.request", root_context);
-        let event = async {
-            Event::new(
-                Kind::Requests {
-                    requests: Vec::new(),
-                    context: None,
-                },
-                permit().await,
-            )
-        }
-        .in_span(root)
-        .await;
+        let event = crate::trace::Tracing::all()
+            .scope(root, async {
+                Event::new(
+                    Kind::Requests {
+                        requests: Vec::new(),
+                        context: None,
+                    },
+                    permit().await,
+                )
+            })
+            .await;
 
         let (_, captured) = event.accept();
         let captured = captured.expect("active runtime context");
-        assert_eq!(captured.trace_id, root_context.trace_id);
+        assert_eq!(captured.parent.trace_id, root_context.trace_id);
     }
 
     #[tokio::test]

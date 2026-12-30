@@ -4,205 +4,144 @@ use serde_json::Value;
 use super::value::{self, Context};
 use crate::{config, graph, item, net};
 
-/// Return the accepted requests and the number of links rejected by this edge.
-pub(super) fn requests(
-    config: &config::Config,
-    edge: &graph::edge::Spec,
+pub(super) fn target(
+    spec: &graph::request::Spec,
     context: &Context<'_>,
-) -> Result<(Vec<net::Request>, usize), crate::Error> {
-    let spec = edge
-        .request
-        .as_ref()
-        .ok_or_else(|| crate::Error::message("request edge requires request"))?;
-    let target = spec.node.as_str();
-    if !config.graph.nodes.contains_key(target) {
-        return Err(crate::Error::message(format!(
-            "request edge target does not exist: {target}"
-        )));
-    }
+) -> Result<Option<net::Request>, crate::Error> {
     let source = value::resolve(&spec.url, context)?;
-    let urls = extract_urls(&source)?;
-    if urls.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
-
-    // A single CSS or regex match is scalar. Number it only when a dynamic
-    // request explicitly references idx, after URL template variables are resolved.
-    let row_count = if let Some(rows) = source.as_array() {
-        Some(rows.len())
-    } else if spec
-        .url
-        .from
-        .as_deref()
-        .is_some_and(|path| path.starts_with("$fields.") || path.starts_with("$binds."))
-        && spec
-            .transport
-            .references(|name| matches!(name, "idx" | "vals.idx"))
-            .map_err(crate::Error::Config)?
-    {
-        Some(1)
-    } else {
-        None
+    let Some(url) = url(&source)? else {
+        return Ok(None);
     };
-
-    let vals = spec
-        .vals
-        .iter()
-        .map(|(name, value_ref)| value::resolve(value_ref, context).map(|value| (name, value)))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for (name, value) in &vals {
-        let Some(values) = value.as_array() else {
-            continue;
-        };
-        let Some(count) = row_count else {
-            return Err(crate::Error::message(format!(
-                "request edge val {name} is an array but url is scalar"
-            )));
-        };
-        if values.len() != count {
-            return Err(crate::Error::message(format!(
-                "request edge val {name} has {} values but url has {count}",
-                values.len()
-            )));
-        }
-    }
-
-    let mut requests = Vec::with_capacity(urls.len());
-    let mut filtered = 0;
-    for (index, url) in urls {
-        let mut request = context
-            .response
-            .follow(url)
-            .map_err(|error| crate::Error::message(error.to_string()))?;
-        if !spec.allows(&request.url) {
-            filtered += 1;
-            continue;
-        }
-        if context.preview.is_some() && requests.is_empty() {
-            let mut missing = None;
-            spec.transport.references(|name| {
-                if context.unavailable(name) {
-                    missing = Some(format!("${name}"));
-                }
-                missing.is_some()
-            })?;
-            if let Some(path) = missing {
-                return Err(graph::Error::Dependency(path).into());
-            }
-        }
-        request.set_node(target);
-        if let Some(snapshot) = context.request.snapshot().cloned() {
-            request.set_snapshot(snapshot);
-        }
-        request.task_id.clone_from(&context.request.task_id);
-        request.trace_id.clone_from(&context.request.trace_id);
-        for (name, value) in &vals {
-            let value = value
-                .as_array()
-                .map_or_else(|| value.clone(), |values| values[index].clone());
-            request.vals.insert((*name).clone(), value);
-        }
-        if row_count.is_some() {
-            request
-                .vals
-                .insert("idx".to_string(), Value::from(index + 1));
-        }
-        request.priority = spec.priority.or(config.spider.priority).unwrap_or_default();
-        let request_url = request.url.clone();
-        let request_node_key = request.node_key().to_string();
-        let request_vals = request.vals.clone();
-        spec.transport
-            .apply_with(&mut request, |name| match name {
-                "request.url" => Some(Value::String(request_url.clone())),
-                "request.node" => Some(Value::String(request_node_key.clone())),
-                "response.url" => Some(Value::String(context.response.url.clone())),
-                "response.status" => Some(Value::from(context.response.status.0)),
-                name @ ("idx" | "topic") => request_vals.get(name).cloned(),
-                name => name
-                    .strip_prefix("binds.")
-                    .and_then(|name| context.binds.get(name).cloned())
-                    .or_else(|| {
-                        name.strip_prefix("fields.")
-                            .and_then(|name| context.fields.get(name).cloned())
-                    })
-                    .or_else(|| {
-                        name.strip_prefix("vals.")
-                            .and_then(|name| request_vals.get(name).cloned())
-                    }),
-            })
-            .map_err(crate::Error::Config)?;
-        request.scroll = spec.scroll.clone();
-        requests.push(request);
-    }
-    Ok((requests, filtered))
+    context
+        .response
+        .follow(url)
+        .map(Some)
+        .map_err(|error| crate::Error::message(error.to_string()))
 }
 
-pub(super) async fn items<I: item::Item>(
-    node: &graph::node::Config,
-    config: &item::Config,
-    edge: &graph::edge::Spec,
+pub(super) fn request(
+    mut request: net::Request,
+    config: &config::Config,
+    spec: &graph::request::Spec,
     context: &Context<'_>,
-    schemas: &item::schema::Store,
-) -> Result<(Vec<I>, usize), crate::Error> {
-    let schema = schemas.get(&config.schema).map_err(crate::Error::Item)?;
-    let source = edge
-        .each
-        .as_deref()
-        .map(|path| value::resolve_path(path, context))
-        .transpose()?;
-    let rows = source.as_ref().map(value::each);
-    let paths = item_paths(edge)?;
-    let count = rows.map_or(1, <[Value]>::len);
-    let mut items = Vec::with_capacity(count);
-    let downloads = node
-        .fields
-        .iter()
-        .filter(|(_, field)| field.download)
-        .map(|(name, _)| name)
-        .collect::<Vec<_>>();
-    let validate = crate::middleware::registry::validates_items(&node.middlewares)
-        .map_err(crate::Error::Middleware)?;
-    for index in 0..count {
-        let row = Context {
-            item: rows.map(|rows| (&rows[index], &paths)),
-            ..*context
-        };
-        let values = || item(&node.fields, config, edge, &row);
+) -> Result<net::Request, crate::Error> {
+    if context.preview.is_some() {
+        let mut missing = None;
+        spec.transport.references(|name| {
+            if context.unavailable(name) {
+                missing = Some(format!("${name}"));
+            }
+            missing.is_some()
+        })?;
+        if let Some(path) = missing {
+            return Err(graph::Error::Dependency(path).into());
+        }
+    }
+    request.set_node(spec.node.as_str());
+    if let Some(snapshot) = context.request.snapshot().cloned() {
+        request.set_snapshot(snapshot);
+    }
+    request.task_id.clone_from(&context.request.task_id);
+    request.trace_id.clone_from(&context.request.trace_id);
+    for (name, spec) in &spec.vals {
+        let value = value::resolve(spec, context)?;
+        request.vals.insert(name.clone(), value);
+    }
+    if let Some(row) = context.item {
+        request.vals.insert("idx".into(), Value::from(row.index));
+    }
+    request.priority = spec.priority.or(config.spider.priority).unwrap_or_default();
+    let request_url = request.url.clone();
+    let request_node_key = request.node_key().to_string();
+    let request_vals = request.vals.clone();
+    spec.transport
+        .apply_with(&mut request, |name| match name {
+            "request.url" => Some(Value::String(request_url.clone())),
+            "request.node" => Some(Value::String(request_node_key.clone())),
+            "response.url" => Some(Value::String(context.response.url.clone())),
+            "response.status" => Some(Value::from(context.response.status.0)),
+            name @ ("idx" | "topic") => request_vals.get(name).cloned(),
+            name => name
+                .strip_prefix("binds.")
+                .and_then(|name| context.binds.get(name).cloned())
+                .or_else(|| {
+                    name.strip_prefix("fields.")
+                        .and_then(|name| context.fields.get(name).cloned())
+                })
+                .or_else(|| {
+                    name.strip_prefix("vals.")
+                        .and_then(|name| request_vals.get(name).cloned())
+                }),
+        })
+        .map_err(crate::Error::Config)?;
+    request.scroll = spec.scroll.clone();
+    Ok(request)
+}
+
+pub(super) struct Items<'a> {
+    node: &'a graph::node::Config,
+    config: &'a item::Config,
+    schema: std::sync::Arc<item::schema::Prepared>,
+    downloads: Vec<&'a String>,
+    validate: bool,
+}
+
+impl<'a> Items<'a> {
+    pub fn new(
+        node: &'a graph::node::Config,
+        config: &'a item::Config,
+        schemas: &item::schema::Store,
+    ) -> Result<Self, crate::Error> {
+        let schema = schemas.get(&config.schema).map_err(crate::Error::Item)?;
+        let downloads = node
+            .fields
+            .iter()
+            .filter(|(_, f)| f.download)
+            .map(|(name, _)| name)
+            .collect();
+        let validate = crate::middleware::registry::validates_items(&node.middlewares)
+            .map_err(crate::Error::Middleware)?;
+        Ok(Self {
+            node,
+            config,
+            schema,
+            downloads,
+            validate,
+        })
+    }
+
+    pub async fn make<I: item::Item>(
+        &self,
+        edge: &graph::edge::Spec,
+        row: &Context<'_>,
+    ) -> Result<Option<I>, crate::Error> {
+        let values = || item(&self.node.fields, self.config, edge, row);
         let mut candidate = match I::from_values(values()?) {
             Ok(candidate) => candidate,
-            Err(error) if validate => {
-                // from_values takes ownership. Rebuild only rejected rows, never clone a full page.
+            Err(error) if self.validate => {
+                // Rebuild only rejected rows: from_values consumes the fields.
                 let raw = Value::Object(values()?.into_iter().collect());
-                match schema.validate(&raw).await.map_err(crate::Error::Item)? {
-                    item::schema::Output::Invalid(_) => continue,
+                match self
+                    .schema
+                    .validate(&raw)
+                    .await
+                    .map_err(crate::Error::Item)?
+                {
+                    item::schema::Output::Invalid(_) => return Ok(None),
                     item::schema::Output::Valid => return Err(crate::Error::Item(error)),
                 }
             }
             Err(error) => return Err(crate::Error::Item(error)),
         };
         let state = candidate.state_mut();
-        state.middlewares_mut().extend_from_slice(&node.middlewares);
-        state.set_download_fields(downloads.iter().copied());
-        state.set_schema(Some(schema.key));
-        state.prepared = Some(schema.clone());
-        items.push(candidate);
+        state
+            .middlewares_mut()
+            .extend_from_slice(&self.node.middlewares);
+        state.set_download_fields(self.downloads.iter().copied());
+        state.set_schema(Some(self.schema.key));
+        state.prepared = Some(self.schema.clone());
+        Ok(Some(candidate))
     }
-    let invalid = count - items.len();
-    Ok((items, invalid))
-}
-
-pub(super) fn item_paths(edge: &graph::edge::Spec) -> Result<value::ItemPaths<'_>, crate::Error> {
-    let mut paths = value::ItemPaths::new();
-    for source in edge.vals.values() {
-        if let Some(path) = source.from.as_deref()
-            && path.starts_with("$item")
-            && !paths.contains_key(path)
-        {
-            paths.insert(path, crate::selector::json::item_path(path)?);
-        }
-    }
-    Ok(paths)
 }
 
 /// 根据 item edge 构造候选 Item，最终校验和提交仍走统一 Item 链。
@@ -265,33 +204,20 @@ pub(super) fn item_with(
     Ok(fields)
 }
 
-pub(super) fn extract_urls(value: &Value) -> Result<Vec<(usize, &str)>, crate::Error> {
-    let rows = match value {
-        Value::Array(rows) => rows.as_slice(),
-        scalar => std::slice::from_ref(scalar),
-    };
-    // Skip rows without renumbering: vals and idx both refer to the original row.
-    let mut urls = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        match row {
-            row if value::blank(row) => {}
-            Value::String(link) => {
-                // Relative links and malformed HTTP URLs still go through Response::follow.
-                if link.contains(':')
-                    && let Ok(url) = url::Url::parse(link)
-                    && !matches!(url.scheme(), "http" | "https")
-                {
-                    continue;
-                }
-                urls.push((index, link.as_str()));
-            }
-            _ => {
-                return Err(crate::Error::message(format!(
-                    "request edge url at row {} must be a string or null",
-                    index + 1
-                )));
-            }
-        }
+pub(super) fn url(value: &Value) -> Result<Option<&str>, crate::Error> {
+    if value::blank(value) {
+        return Ok(None);
     }
-    Ok(urls)
+    let Some(link) = value.as_str() else {
+        return Err(crate::Error::message(
+            "request.url must resolve to one string or null; use each for multiple requests",
+        ));
+    };
+    if link.contains(':')
+        && let Ok(url) = url::Url::parse(link)
+        && !matches!(url.scheme(), "http" | "https")
+    {
+        return Ok(None);
+    }
+    Ok(Some(link))
 }

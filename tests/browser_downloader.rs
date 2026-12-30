@@ -459,8 +459,8 @@ graph:
   nodes:
     index:
       fields:
-        code: {extractors: [{kind: css, expr: "article::text"}]}
-        round: {extractors: [{kind: css, expr: "span::text"}]}
+        code: {selectors: [{kind: css, expr: "article::text"}]}
+        round: {selectors: [{kind: css, expr: "span::text"}]}
       binds:
         ids: {kind: pipeline, from: "$fields.code", transforms: [{kind: trim}]}
   edges: []

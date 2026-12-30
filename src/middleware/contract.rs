@@ -78,6 +78,16 @@ pub trait Middleware: Send + Sync {
         Ok(())
     }
 
+    /// Called once when a Rules field selector exhausts its own retries.
+    async fn error_selector(
+        &self,
+        _response: &net::Response,
+        _error: &str,
+        _spec: &Spec,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     async fn error_parse(
         &self,
         _response: &net::Response,

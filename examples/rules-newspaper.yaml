@@ -13,7 +13,7 @@ graph:
     index:
       fields:
           page_links:
-            extractors:
+            selectors:
               - kind: css
                 expr: ul[class~="conRList"] a::attr(href)
       binds:
@@ -27,7 +27,7 @@ graph:
     page:
       fields:
           article_links:
-            extractors:
+            selectors:
               - kind: css
                 expr: ul[class~="conMItemList"] a::attr(href)
       binds:
@@ -42,14 +42,14 @@ graph:
       fields:
           title:
             default: ""
-            extractors:
+            selectors:
               - kind: css
                 expr: h2[class~="detConTit"]::text
               - kind: css
                 expr: a[class~="group1"]::attr(title)
           content:
             default: ""
-            extractors:
+            selectors:
               - kind: css
                 expr: .detail-text::text
       binds:
@@ -67,19 +67,19 @@ graph:
   edges:
     - from: index
       kind: request
+      each: $binds.page_urls
       request:
         node: page
-        url:
-          from: $binds.page_urls
+        url: {from: $item}
         method: GET
         timeout: 30000
 
     - from: page
       kind: request
+      each: $binds.article_urls
       request:
         node: detail
-        url:
-          from: $binds.article_urls
+        url: {from: $item}
         method: GET
         timeout: 30000
         vals:

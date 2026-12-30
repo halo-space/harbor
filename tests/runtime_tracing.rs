@@ -156,14 +156,25 @@ async fn traces_complete_request_lifecycles_without_leaking_content() {
             .map(|root| root.trace_id)
             .collect::<HashSet<_>>()
             .len(),
+        1
+    );
+    let init = records.iter().find(|r| r.name == "crawler.init").unwrap();
+    assert_eq!(init.parent_id.0, 0);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.name == "downloader.fetch")
+            .count(),
         2
     );
+    assert!(roots.iter().all(|request| {
+        descendants(&records, init)
+            .iter()
+            .any(|s| s.span_id == request.span_id)
+    }));
 
     for root in &roots {
-        let trace = records
-            .iter()
-            .filter(|record| record.trace_id == root.trace_id)
-            .collect::<Vec<_>>();
+        let trace = descendants(&records, root);
         let names = trace
             .iter()
             .map(|record| record.name.as_ref())
@@ -201,6 +212,7 @@ async fn traces_complete_request_lifecycles_without_leaking_content() {
         let fetch = span(&trace, "downloader.fetch");
         assert_eq!(property(fetch, "http.request.method"), Some("GET"));
         assert_eq!(property(fetch, "http.response.status_code"), Some("200"));
+        assert_eq!(property(fetch, "response.body"), Some("ok"));
         assert_eq!(property(fetch, "retry.attempt"), Some("1"));
         assert_eq!(
             property(span(&trace, "item_store.submit"), "retry.attempt"),
@@ -211,11 +223,9 @@ async fn traces_complete_request_lifecycles_without_leaking_content() {
     let retried_store = roots
         .iter()
         .map(|root| {
-            records
-                .iter()
-                .filter(|record| {
-                    record.trace_id == root.trace_id && record.name == "item_store.submit"
-                })
+            descendants(&records, root)
+                .into_iter()
+                .filter(|record| record.name == "item_store.submit")
                 .collect::<Vec<_>>()
         })
         .find(|spans| spans.len() == 2)
@@ -237,10 +247,34 @@ async fn traces_complete_request_lifecycles_without_leaking_content() {
     assert!(records.iter().all(|record| {
         !record.name.contains(SECRET)
             && record
+                .events
+                .iter()
+                .flat_map(|e| &e.properties)
+                .all(|(_, v)| !v.contains(SECRET))
+            && record
                 .properties
                 .iter()
                 .all(|(key, value)| !key.contains(SECRET) && !value.contains(SECRET))
     }));
+}
+
+fn descendants<'a>(records: &'a [SpanRecord], root: &SpanRecord) -> Vec<&'a SpanRecord> {
+    let mut ids = HashSet::from([root.span_id]);
+    loop {
+        let len = ids.len();
+        for s in records.iter().filter(|s| s.trace_id == root.trace_id) {
+            if ids.contains(&s.parent_id) {
+                ids.insert(s.span_id);
+            }
+        }
+        if ids.len() == len {
+            break;
+        }
+    }
+    records
+        .iter()
+        .filter(|s| ids.contains(&s.span_id))
+        .collect()
 }
 
 fn span<'a>(records: &'a [&SpanRecord], name: &str) -> &'a SpanRecord {

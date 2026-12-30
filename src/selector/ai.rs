@@ -27,8 +27,16 @@ pub(crate) async fn select(
     let body = response
         .text()
         .map_err(|error| selector::Error::Ai(error.to_string()))?;
+    select_text(openai, expr, &body).await
+}
+
+pub(crate) async fn select_text(
+    openai: &ai::OpenAI,
+    expr: &str,
+    body: &str,
+) -> Result<Value, selector::Error> {
     let content = openai
-        .complete(prompt(expr, &body)?)
+        .complete(prompt(expr, body)?)
         .await
         .map_err(|error| selector::Error::Ai(error.to_string()))?;
     let value: Value = serde_json::from_str(&content).map_err(|error| {

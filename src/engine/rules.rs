@@ -157,12 +157,12 @@ fn validate_ai(config: &config::Config, has_ai: bool) -> Option<String> {
     let uses_ai = config.graph.nodes.values().any(|node| {
         node.fields.values().any(|field| {
             field
-                .extractors
+                .selectors
                 .iter()
-                .any(|extractor| matches!(extractor, crate::graph::rules::Extractor::Ai { .. }))
+                .any(|selector| matches!(selector, crate::graph::rules::Selector::Ai { .. }))
         })
     });
-    uses_ai.then_some("Rules config uses an AI extractor but Engine has no AI provider".to_string())
+    uses_ai.then_some("Rules config uses an AI selector but Engine has no AI provider".to_string())
 }
 
 fn validate_item_functions<P>(spider: &P, config: &config::Config) -> Option<String>
@@ -213,6 +213,11 @@ impl<S> super::init::Init<S> for Init
 where
     S: scheduler::Scheduler + scheduler::Init + 'static,
 {
+    #[cfg(feature = "runtime-tracing")]
+    fn identity(&self) -> Option<(&str, &str)> {
+        Some((&self.config.spider.name, &self.trace_id))
+    }
+
     fn validate(&self) -> Result<(), crate::Error> {
         if let Some(error) = &self.validation_error {
             return Err(crate::Error::message(error.clone()));
@@ -387,7 +392,7 @@ graph:
     index:
       fields:
         title:
-          extractors:
+          selectors:
             - {kind: ai, expr: "extract title"}
   edges: []
 "#,

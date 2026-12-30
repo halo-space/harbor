@@ -68,7 +68,8 @@ where
     S: Scheduler + harbor::scheduler::Init + 'static,
 {
     open_run(&scheduler).await;
-    let original = request("replay", "https://example.com/replay");
+    let mut original = request("replay", "https://example.com/replay");
+    original.parent_span_id = Some(u64::MAX);
     let first = payload::Payload::new().requests(vec![original.clone()]);
     let second = payload::Payload::new().requests(vec![original.clone()]);
     let scheduler = Arc::new(scheduler);
@@ -82,12 +83,22 @@ where
     second.unwrap();
 
     let added = request("replay-added", "https://example.com/replay/added");
+    // A different parse attempt has a different span, not a new business Request.
+    original.parent_span_id = Some(42);
     scheduler
         .push(payload::Payload::new().requests(vec![original.clone(), added.clone()]))
         .await
         .unwrap();
     let claimed = scheduler.next_requests(2).await.unwrap();
     assert_eq!(claimed.len(), 2);
+    assert_eq!(
+        claimed
+            .iter()
+            .find(|r| r.id == "replay")
+            .unwrap()
+            .parent_span_id,
+        Some(u64::MAX)
+    );
     let ids = claimed
         .iter()
         .map(|request| request.id.as_str())

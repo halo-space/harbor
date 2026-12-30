@@ -219,6 +219,7 @@ mod tests {
             "before_spider",
             "after_spider",
             "error_download",
+            "error_selector",
             "error_parse",
             "error_item",
         ] {

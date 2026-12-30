@@ -12,7 +12,7 @@ pub struct Field {
     #[serde(default)]
     pub default: Option<Value>,
     #[serde(default)]
-    pub extractors: Vec<Extractor>,
+    pub selectors: Vec<Selector>,
 }
 
 pub type Fields = IndexMap<String, Field>;
@@ -26,63 +26,104 @@ pub struct FieldsConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Extractor {
+pub enum Selector {
     Css {
         expr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
         #[serde(default)]
         args: crate::selector::css::Config,
     },
     #[serde(rename = "xpath")]
     XPath {
         expr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     Regex {
         expr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
         #[serde(default)]
         args: (),
     },
     Json {
         expr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     Ai {
         expr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
 }
 
-impl Extractor {
+impl Selector {
     pub fn css(expr: impl Into<String>, args: crate::selector::css::Config) -> Self {
         Self::Css {
+            from: None,
             expr: expr.into(),
             args,
         }
     }
 
     pub fn xpath(expr: impl Into<String>) -> Self {
-        Self::XPath { expr: expr.into() }
+        Self::XPath {
+            from: None,
+            expr: expr.into(),
+        }
     }
 
     pub fn regex(expr: impl Into<String>) -> Self {
         Self::Regex {
+            from: None,
             expr: expr.into(),
             args: (),
         }
     }
 
     pub fn json(expr: impl Into<String>) -> Self {
-        Self::Json { expr: expr.into() }
+        Self::Json {
+            from: None,
+            expr: expr.into(),
+        }
     }
 
     pub fn ai(expr: impl Into<String>) -> Self {
-        Self::Ai { expr: expr.into() }
+        Self::Ai {
+            from: None,
+            expr: expr.into(),
+        }
+    }
+
+    pub fn with_from(mut self, path: impl Into<String>) -> Self {
+        let (Self::Css { from, .. }
+        | Self::XPath { from, .. }
+        | Self::Regex { from, .. }
+        | Self::Json { from, .. }
+        | Self::Ai { from, .. }) = &mut self;
+        *from = Some(path.into());
+        self
+    }
+
+    pub fn from(&self) -> Option<&str> {
+        match self {
+            Self::Css { from, .. }
+            | Self::XPath { from, .. }
+            | Self::Regex { from, .. }
+            | Self::Json { from, .. }
+            | Self::Ai { from, .. } => from.as_deref(),
+        }
     }
 
     pub fn expr(&self) -> &str {
         match self {
             Self::Css { expr, .. }
-            | Self::XPath { expr }
+            | Self::XPath { expr, .. }
             | Self::Regex { expr, .. }
-            | Self::Json { expr }
-            | Self::Ai { expr } => expr,
+            | Self::Json { expr, .. }
+            | Self::Ai { expr, .. } => expr,
         }
     }
 }
@@ -189,7 +230,7 @@ pub enum Bind {
 }
 
 impl Bind {
-    pub(super) fn dependencies(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn references(&self) -> impl Iterator<Item = &str> {
         let (source, steps, vars) = match self {
             Self::Pipeline { from, transforms } => {
                 (Some(from.as_str()), transforms.as_slice(), None)
@@ -211,6 +252,11 @@ impl Bind {
                     .flat_map(|vars| vars.values())
                     .filter_map(|var| var.from.as_deref()),
             )
+            .filter(|path| path.starts_with('$'))
+    }
+
+    pub(super) fn dependencies(&self) -> impl Iterator<Item = &str> {
+        self.references()
             .filter_map(|path| path.strip_prefix("$binds."))
     }
 }

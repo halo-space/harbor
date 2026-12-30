@@ -8,6 +8,7 @@ pub(crate) const REQUEST_HOOKS: &[&str] = &[
     "after_download",
     "before_parse",
     "error_download",
+    "error_selector",
     "error_parse",
 ];
 

@@ -158,13 +158,14 @@ pub(super) fn retry_after(value: &str) -> Option<Duration> {
 }
 
 pub(super) fn check(spec: &Spec) -> Result<(), crate::middleware::Error> {
-    if spec
-        .hook
-        .as_deref()
-        .is_some_and(|hook| !matches!(hook, "error_download" | "error_parse" | "error_item"))
-    {
+    if spec.hook.as_deref().is_some_and(|hook| {
+        !matches!(
+            hook,
+            "error_download" | "error_selector" | "error_parse" | "error_item"
+        )
+    }) {
         return Err(invalid_config(
-            "hook must be error_download, error_parse, or error_item",
+            "hook must be error_download, error_selector, error_parse, or error_item",
         ));
     }
     if spec.skip {
@@ -273,9 +274,50 @@ mod tests {
                 .download_delay(0, &status(514))
                 .is_some()
         );
-        for hook in ["error_parse", "error_item"] {
-            assert_eq!(registry.retry_policy(&[], hook).unwrap().delay(0), None);
+        for hook in ["error_selector", "error_parse", "error_item"] {
+            assert_eq!(
+                crate::middleware::Registry::retry_policy(&[], hook)
+                    .unwrap()
+                    .delay(0),
+                None
+            );
         }
+    }
+
+    #[test]
+    fn selector_retry_honors_request_scope_and_overrides() {
+        use crate::middleware::{Registry, check_item, check_request};
+        let spec = Spec::new("retry").hook("error_selector");
+        assert!(check_request(&spec).is_ok());
+        assert!(check_item(&spec).is_err());
+        for bad in [
+            serde_json::json!({"statuses": [503]}),
+            serde_json::json!({"count": -1}),
+            serde_json::json!({"backoff": [-1]}),
+        ] {
+            assert!(check_request(&spec.clone().args(bad)).is_err());
+        }
+        let shared = Spec::new("retry").args(serde_json::json!({"count": 2, "backoff": [5]}));
+        let local = spec
+            .clone()
+            .args(serde_json::json!({"count": 1, "backoff": [3]}));
+        let mut specs = vec![shared, local];
+        let policy = Registry::retry_policy(&specs, "error_selector").unwrap();
+        assert_eq!(policy.delay(0), Some(Duration::from_millis(3)));
+        assert_eq!(policy.delay(1), None);
+        specs.push(spec.skip());
+        assert_eq!(
+            Registry::retry_policy(&specs, "error_selector")
+                .unwrap()
+                .delay(0),
+            None
+        );
+        assert_eq!(
+            Registry::retry_policy(&specs, "error_parse")
+                .unwrap()
+                .delay(1),
+            Some(Duration::from_millis(5))
+        );
     }
 
     #[test]

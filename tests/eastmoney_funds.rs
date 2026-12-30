@@ -30,9 +30,9 @@ graph:
   nodes:
     index:
       fields:
-        css: {extractors: [{kind: css, expr: "table.info tr > td:first-of-type::text"}]}
-        xpath: {extractors: [{kind: xpath, expr: "//table[contains(@class,'info')]//tr/td[1]"}]}
-        manager: {extractors: [{kind: xpath, expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"}]}
+        css: {selectors: [{kind: css, expr: "table.info tr > td:first-of-type::text"}]}
+        xpath: {selectors: [{kind: xpath, expr: "//table[contains(@class,'info')]//tr/td[1]"}]}
+        manager: {selectors: [{kind: xpath, expr: "//th[normalize-space(.)='基金经理人']/following-sibling::td[1]/a/@href"}]}
 "#,
     )
     .unwrap();
@@ -127,9 +127,37 @@ async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
         "ranking response did not contain fund codes"
     );
 
-    let overview_url = format!("https://fundf10.eastmoney.com/jbgk_{}.html", codes[0]);
+    verify_daily_runs(&rules, ranking_response.text().unwrap().as_ref()).await;
+    let preview = engine::Engine::new()
+        .with_rules(rules)
+        .preview_response(ranking_response)
+        .await
+        .unwrap();
+    assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+    let rows = preview.fields["funds"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(preview.items.len(), rows.len());
+    assert_eq!(preview.requests.len(), 1 + rows.len() * 3);
+    assert_eq!(preview.requests[0].vals["page"], 2);
+    assert!(!preview.requests[0].vals.contains_key("idx"));
+    for (index, (row, item)) in rows.iter().zip(&preview.items).enumerate() {
+        let code_match = &preview.matches["fund_code"][index];
+        assert_eq!(code_match.each.as_deref(), Some("$fields.funds"));
+        assert_eq!(code_match.row, Some(index + 1));
+        let mut cols = row.as_str().unwrap().split(',');
+        let code = cols.next().unwrap();
+        assert_eq!(item["fund_code"], code);
+        assert_eq!(item["fund_name"], cols.next().unwrap());
+        for (branch, prefix) in ["jbgk", "ccmx", "hytz"].iter().enumerate() {
+            let request = &preview.requests[1 + branch * rows.len() + index];
+            assert_eq!(request.vals["idx"], index + 1);
+            assert_eq!(request.vals["fund_code"], code);
+            assert!(request.url.ends_with(&format!("/{prefix}_{code}.html")));
+        }
+    }
+    let overview_url = &preview.requests[1].url;
     let overview_response = http
-        .fetch(Request::new(overview_url).unwrap())
+        .fetch(Request::new(overview_url.clone()).unwrap())
         .boxed()
         .next()
         .await
@@ -142,35 +170,142 @@ async fn eastmoney_fund_rules_fetch_ranking_and_overview() {
 }
 
 #[cfg(feature = "browser")]
+async fn verify_daily_runs(rules: &Config, body: &str) {
+    use halo::harbor::{
+        middleware::{Spec, dedup},
+        net::{Response, StatusCode},
+    };
+    let key = dedup::Config::from_spec(
+        &Spec::new("dedup")
+            .hook("before_scheduler")
+            .args(serde_json::json!({"key": ["$vals.business_date", "$request.url"], "ttl": -1})),
+    )
+    .unwrap();
+    let engine = engine::Engine::new().with_rules(rules.clone());
+    let mut first = HashMap::new();
+    for (trace, date) in [
+        ("first", "2026-11-06"),
+        ("rerun", "2026-11-06"),
+        ("next", "2026-11-07"),
+    ] {
+        let params = HashMap::from([("business_date".to_owned(), Value::from(date))]);
+        let request = rules
+            .initial_requests("daily", trace, params)
+            .unwrap()
+            .remove(0);
+        let result = engine
+            .preview_response(Response::new(request, StatusCode(200), body.to_owned()))
+            .await
+            .unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(!result.items.is_empty());
+        let details = &result.requests[1..];
+        assert_eq!(details.len(), result.items.len() * 3);
+        for detail in details {
+            assert_eq!(detail.vals["business_date"], date);
+            assert!(detail.middlewares.iter().all(|m| m.name != "dedup"));
+            let fingerprint = key.fingerprint(detail).unwrap().unwrap();
+            if trace == "first" {
+                first.insert(detail.url.clone(), fingerprint);
+            } else {
+                assert_eq!(first[&detail.url] == fingerprint, trace == "rerun");
+            }
+        }
+        assert_eq!(first.len(), details.len());
+    }
+}
+
+#[cfg(feature = "browser")]
+#[tokio::test]
+async fn daily_details_can_be_collected_again_on_the_next_business_day() {
+    let rules =
+        Config::from_yaml(include_str!("../examples/rules-eastmoney-funds-daily.yaml")).unwrap();
+    verify_daily_runs(
+        &rules,
+        r#"var rankData = {datas:["002910,基金A,","021179,基金B,"]};"#,
+    )
+    .await;
+}
+
+#[cfg(feature = "browser")]
+#[tokio::test]
+async fn history_emits_one_item_per_date_and_paginates_only_the_list() {
+    use halo::harbor::net::{Response, StatusCode};
+    let rules = Config::from_yaml(include_str!(
+        "../examples/rules-eastmoney-funds-history.yaml"
+    ))
+    .unwrap();
+    let request = rules
+        .initial_requests("eastmoney", "history", Default::default())
+        .unwrap()
+        .remove(0);
+    let engine = engine::Engine::new().with_rules(rules);
+    let list = engine
+        .preview_response(Response::new(
+            request,
+            StatusCode(200),
+            r#"var rankData = {datas:["002910,基金A,","021179,基金B,"]};"#,
+        ))
+        .await
+        .unwrap();
+    assert!(list.errors.is_empty(), "{:?}", list.errors);
+    assert_eq!(list.requests.len(), 3);
+    assert_eq!(list.requests[0].vals["page"], 2);
+    assert!(list.requests[1].url.ends_with("jjjz_002910.html"));
+    assert!(list.requests[2].url.ends_with("jjjz_021179.html"));
+    let detail = engine
+        .preview_response(Response::new(
+            list.requests[1].clone(),
+            StatusCode(200),
+            r#"<div id="jztable"><table class="lsjz"><tbody>
+          <tr><td> 2026-05-04 </td><td>1.25
+          </td><td> 1.3 </td><td>  2% </td></tr>
+          <tr><td>2026-05-03</td><td></td><td>1.2</td></tr>
+          <tr><td>2026-05-02</td><td>1.15</td></tr>
+        </tbody></table></div>"#,
+        ))
+        .await
+        .unwrap();
+    assert!(detail.errors.is_empty(), "{:?}", detail.errors);
+    assert_eq!(detail.items.len(), 3);
+    assert_eq!(detail.items[0]["nav_date"], "2026-05-04");
+    assert_eq!(detail.items[0]["unit_nav"], "1.25");
+    assert_eq!(detail.items[0]["cumulative_nav"], "1.3");
+    assert_eq!(detail.items[0]["daily_growth"], "2%");
+    assert_eq!(detail.items[1]["unit_nav"], "");
+    assert_eq!(detail.items[1]["cumulative_nav"], "1.2");
+    assert_eq!(detail.items[2]["unit_nav"], "1.15");
+    assert!(detail.items.iter().all(|row| row["fund_code"] == "002910"));
+}
+
+#[cfg(feature = "browser")]
 #[tokio::test]
 #[ignore = "requires the public EastMoney service and a local Chrome/Chromium"]
 async fn eastmoney_fund_rules_run_full_graph() {
     let rules_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/rules-eastmoney-funds-daily.yaml");
     let rules = tokio::fs::read_to_string(rules_path).await.unwrap();
-    let rules = rules
-        .replace("pn=50", "pn=1")
-        .replace(
-            "expr: \"([0-9]{6}),\"",
-            "expr: \"^.*?([0-9]{6}),\"",
-        )
-        .replace(
-            "        wait_selector: \"table.info\"\n",
-            "        timeout: 15000\n        wait_selector: \"table.info\"\n",
-        )
-        .replace(
-            "        wait_selector: \"#cctable table\"\n",
-            "        timeout: 15000\n        wait_selector: \"#cctable table\"\n",
-        )
-        .replace(
-            "        wait_selector: \"#hypztable table\"\n",
-            "        timeout: 15000\n        wait_selector: \"#hypztable table\"\n",
-        )
-        .replace(
-            "      when:\n        from: \"$fields.fund_codes\"\n        op: present\n",
-            "      when:\n        all:\n          - from: \"$fields.fund_codes\"\n            op: present\n          - from: \"$vals.page\"\n            op: lte\n            value: 1\n",
-        );
-    let config = Config::from_yaml(&rules).unwrap();
+    let mut config = Config::from_yaml(&rules.replace("pn=50", "pn=1")).unwrap();
+    // Bound the live crawl to two ranking pages even if the example changes.
+    let mut pagers = 0;
+    for edge in &mut config.graph.edges {
+        let Some(request) = &mut edge.request else {
+            continue;
+        };
+        if request.node == "ranking" {
+            pagers += 1;
+            edge.when = Some(
+                serde_json::from_value(serde_json::json!({
+                    "all": [edge.when.take().unwrap(), {"from":"$vals.page","op":"lte","value":1}]
+                }))
+                .unwrap(),
+            );
+        } else {
+            request.transport.timeout = Some(15000);
+        }
+    }
+    assert_eq!(pagers, 1);
+    config.validate().unwrap();
     let output_dir =
         std::env::temp_dir().join(format!("harbor-eastmoney-full-{}", std::process::id()));
     let webdriver_url = std::env::var("WEBDRIVER_URL")

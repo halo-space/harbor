@@ -21,8 +21,18 @@ pub(super) fn spawn<S, D, E, O>(
     let executor = engine.executor.clone();
     let id = task::Id::new();
     let done_id = id.clone();
+    let start = async move { executor.start().await };
+    #[cfg(feature = "runtime-tracing")]
+    let start = engine.config.tracing.scope(
+        engine
+            .config
+            .startup
+            .take()
+            .unwrap_or_else(fastrace::Span::noop),
+        start,
+    );
     let handle = tokio::spawn(async move {
-        let result = task::protect(async move { executor.start().await }).await;
+        let result = task::protect(start).await;
         let _ = actor_ref
             .tell(Done {
                 id: done_id,

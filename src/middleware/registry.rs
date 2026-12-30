@@ -280,6 +280,15 @@ impl Registry {
         Ok(())
     }
 
+    pub async fn error_selector(&self, response: &Response, error: &str) -> Result<(), Error> {
+        for bind in self.resolve(&response.middlewares, "error_selector", false)? {
+            bind.middleware
+                .error_selector(response, error, &bind.spec)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn error_parse(&self, response: &Response, error: &str) -> Result<(), Error> {
         for bind in self.resolve(&response.middlewares, "error_parse", false)? {
             bind.middleware
@@ -310,32 +319,20 @@ impl Registry {
         {
             return crate::middleware::retry::Policy::from_spec(&Spec::new("retry"), hook);
         }
-        self.retry_policy(&request.middlewares, hook)
+        Self::retry_policy(&request.middlewares, hook)
     }
 
     pub(crate) fn retry_policy(
-        &self,
         specs: &[Spec],
         hook: &str,
     ) -> Result<crate::middleware::retry::Policy, Error> {
-        let mut effective = HashMap::<Option<String>, (usize, Spec)>::new();
-        for (sequence, spec) in specs.iter().enumerate() {
-            if spec.name != "retry" || spec.hook.as_deref().is_some_and(|value| value != hook) {
-                continue;
-            }
-            crate::middleware::check(spec)?;
-            if spec.skip {
-                effective.remove(&spec.key);
-            } else {
-                effective.insert(spec.key.clone(), (sequence, spec.clone()));
-            }
-        }
-        let mut effective = effective.into_values().collect::<Vec<_>>();
-        effective.sort_by_key(|(sequence, spec)| (spec.order.unwrap_or(100), *sequence));
+        let retries = specs.iter().filter(|spec| spec.name == "retry");
+        let mut active = effective(retries, hook)?.collect::<Vec<_>>();
+        active.sort_by_key(|(sequence, spec)| (spec.order.unwrap_or(100), *sequence));
 
         let mut policy = crate::middleware::retry::Policy::default();
-        for (_, spec) in effective {
-            policy.extend(crate::middleware::retry::Policy::from_spec(&spec, hook)?);
+        for (_, spec) in active {
+            policy.extend(crate::middleware::retry::Policy::from_spec(spec, hook)?);
         }
         Ok(policy)
     }
@@ -362,9 +359,9 @@ impl Registry {
     fn resolve(
         &self,
         specs: &[Spec],
-        hook: &str,
+        hook: &'static str,
         include_defaults: bool,
-    ) -> Result<Vec<Bind>, Error> {
+    ) -> Result<impl Iterator<Item = Bind> + use<>, Error> {
         let middlewares = self.read();
         let defaults = if include_defaults {
             self.defaults.as_slice()
@@ -392,7 +389,10 @@ impl Registry {
         }
         resolved.sort_by_key(|bind| (bind.order, bind.sequence));
 
-        Ok(resolved)
+        let chain = resolved.into_iter();
+        #[cfg(feature = "runtime-tracing")]
+        let chain = chain.inspect(move |bind| crate::trace::data::middleware(hook, &bind.spec));
+        Ok(chain)
     }
 
     fn read(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<dyn Middleware>>> {
@@ -962,7 +962,6 @@ mod tests {
             .resolve(item.state().middlewares(), "before_item", true)
             .unwrap();
         let orders: Vec<_> = chain
-            .iter()
             .filter(|bind| bind.spec.name == "download")
             .map(|bind| bind.order)
             .collect();

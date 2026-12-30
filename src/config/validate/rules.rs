@@ -2,9 +2,39 @@ use std::collections::HashSet;
 
 use crate::{config::Error, graph};
 
-pub(super) fn check(config: &graph::Config) -> Result<(), Error> {
+pub(super) fn check(
+    config: &graph::Config,
+    item: Option<&crate::item::Config>,
+) -> Result<(), Error> {
     for (name, node) in &config.nodes {
         check_node(name, node)?;
+        let scope = node.scope(name).map_err(Error::Message)?;
+        let mut has_each = false;
+        for edge in config.edges.iter().filter(|edge| &edge.from == name) {
+            if let Some(each) = &edge.each {
+                if scope.is_row(each) {
+                    return Err(Error::Message(format!(
+                        "node {name} each must use a page value: {each}"
+                    )));
+                }
+                has_each = true;
+            } else if let Some(path) = edge
+                .condition_inputs()
+                .into_iter()
+                .chain(edge.url_input())
+                .chain(edge.output_inputs(node, item)?.iter().map(String::as_str))
+                .find(|p| scope.is_row(p))
+            {
+                return Err(Error::Message(format!(
+                    "node {name} reference {path} requires each"
+                )));
+            }
+        }
+        if !has_each && scope.has_rows() {
+            return Err(Error::Message(format!(
+                "node {name} uses $item but has no each edge"
+            )));
+        }
     }
 
     for edge in &config.edges {
@@ -13,12 +43,6 @@ pub(super) fn check(config: &graph::Config) -> Result<(), Error> {
             .get(&edge.from)
             .ok_or_else(|| Error::Message(format!("edge source does not exist: {}", edge.from)))?;
         if let Some(each) = &edge.each {
-            if edge.kind != graph::edge::Kind::Item {
-                return Err(Error::Message(format!(
-                    "request edge from {} must not define each",
-                    edge.from
-                )));
-            }
             check_reference(
                 &edge.from,
                 each,
@@ -27,13 +51,13 @@ pub(super) fn check(config: &graph::Config) -> Result<(), Error> {
             )?;
         }
         if let Some(request) = &edge.request {
-            check_value(&edge.from, &request.url, source, false)?;
+            check_value(&edge.from, &request.url, source)?;
             for value_ref in request.vals.values() {
-                check_value(&edge.from, value_ref, source, false)?;
+                check_value(&edge.from, value_ref, source)?;
             }
         }
         for value_ref in edge.vals.values() {
-            check_value(&edge.from, value_ref, source, edge.each.is_some())?;
+            check_value(&edge.from, value_ref, source)?;
         }
         if let Some(when) = &edge.when {
             check_condition(
@@ -70,7 +94,7 @@ fn check_condition(
                     let value = predicate.value.as_ref().ok_or_else(|| {
                         Error::Message(format!("edge from {node} condition requires value"))
                     })?;
-                    check_value(node, value, source, false)?;
+                    check_value(node, value, source)?;
                 }
             }
         }
@@ -100,14 +124,22 @@ fn check_condition(
 
 fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
     for (field_name, field) in &node.fields {
-        for extractor in &field.extractors {
-            if extractor.expr().trim().is_empty() {
+        for selector in &field.selectors {
+            if let Some(path) = selector.from() {
+                if !path.starts_with("$fields.") && !path.starts_with("$item") {
+                    return Err(Error::Message(format!(
+                        "node {name} field {field_name}: selector.from must reference $fields or $item: {path}"
+                    )));
+                }
+                check_reference(name, path, &node.fields, &HashSet::new())?;
+            }
+            if selector.expr().trim().is_empty() {
                 return Err(Error::Message(format!(
-                    "node {name} field {field_name} extractor expr is empty"
+                    "node {name} field {field_name} selector expr is empty"
                 )));
             }
-            match extractor {
-                graph::rules::Extractor::Css { expr, .. } => {
+            match selector {
+                graph::rules::Selector::Css { expr, .. } => {
                     let (selector, _) = graph::rules::parse_css_output(expr).map_err(|error| {
                         Error::Message(format!(
                             "node {name} field {field_name} invalid css output: {error}"
@@ -119,27 +151,27 @@ fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
                         ))
                     })?;
                 }
-                graph::rules::Extractor::XPath { expr } => {
+                graph::rules::Selector::XPath { expr, .. } => {
                     crate::selector::xpath::compile(expr).map_err(|error| {
                         Error::Message(format!("node {name} field {field_name} {error}"))
                     })?;
                 }
-                graph::rules::Extractor::Regex { expr, .. } => {
+                graph::rules::Selector::Regex { expr, .. } => {
                     regex::Regex::new(expr).map_err(|error| {
                         Error::Message(format!(
                             "node {name} field {field_name} invalid regex: {error}"
                         ))
                     })?;
                 }
-                graph::rules::Extractor::Json { expr } => {
+                graph::rules::Selector::Json { expr, .. } => {
                     crate::selector::json::compile(expr).map_err(|error| {
                         Error::Message(format!("node {name} field {field_name} {error}"))
                     })?;
                 }
-                graph::rules::Extractor::Ai { .. } => {
+                graph::rules::Selector::Ai { .. } => {
                     if !cfg!(feature = "ai") {
                         return Err(Error::Message(format!(
-                            "node {name} field {field_name}: AI extractor requires the `ai` feature"
+                            "node {name} field {field_name}: AI selector requires the `ai` feature"
                         )));
                     }
                 }
@@ -148,7 +180,6 @@ fn check_node(name: &str, node: &graph::node::Config) -> Result<(), Error> {
     }
 
     // Rust callers can also construct or edit a graph without deserializing it.
-    node.bind_order(name).map_err(Error::Message)?;
     let available_bind = node.binds.keys().map(String::as_str).collect();
     for (bind_name, bind) in &node.binds {
         match bind {
@@ -280,6 +311,15 @@ fn check_reference<'a>(
     fields: &graph::rules::Fields,
     binds: &HashSet<&'a str>,
 ) -> Result<(), Error> {
+    if path.starts_with("$item") {
+        return crate::selector::json::item_path(path)
+            .map(|_| ())
+            .map_err(|error| {
+                Error::Message(format!(
+                    "node {node} contains invalid item value reference: {path}: {error}"
+                ))
+            });
+    }
     let Some((root, name)) = path.strip_prefix('$').and_then(|path| path.split_once('.')) else {
         return Err(Error::Message(format!(
             "node {node} contains invalid value reference: {path}"
@@ -306,17 +346,8 @@ fn check_value(
     node: &str,
     value: &graph::rules::ValueRef,
     source: &graph::node::Config,
-    allow_item: bool,
 ) -> Result<(), Error> {
     match (&value.from, &value.value) {
-        (Some(from), None) if allow_item && from.starts_with("$item") => {
-            crate::selector::json::item_path(from).map_err(|error| {
-                Error::Message(format!(
-                    "node {node} contains invalid item value reference: {from}: {error}"
-                ))
-            })?;
-            Ok(())
-        }
         (Some(from), None) => check_reference(
             node,
             from,

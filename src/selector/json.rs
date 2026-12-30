@@ -23,7 +23,7 @@ pub(crate) fn compile(expr: &str) -> Result<JsonPath, selector::Error> {
 pub(crate) fn item_path(reference: &str) -> Result<JsonPath, selector::Error> {
     let suffix = reference
         .strip_prefix("$item")
-        .filter(|path| path.starts_with(['.', '[']))
+        .filter(|path| path.is_empty() || path.starts_with(['.', '[']))
         .ok_or_else(|| selector::Error::Json(format!("invalid Item path: {reference}")))?;
     let path = compile(&format!("${suffix}"))?;
     let (list, descendant) = selections(suffix);

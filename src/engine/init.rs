@@ -8,6 +8,11 @@ pub trait Init<S>: Send + Sync
 where
     S: scheduler::Scheduler + 'static,
 {
+    #[cfg(feature = "runtime-tracing")]
+    fn identity(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     fn validate(&self) -> Result<(), crate::Error> {
         Ok(())
     }

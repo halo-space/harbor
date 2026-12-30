@@ -83,7 +83,10 @@ syn = { version = "2", features = ["full", "visit-mut"] }
 default = []
 ai = ["dep:async-openai", "dep:secrecy", "dep:tower"]
 browser = ["dep:thirtyfour"]
-runtime-tracing = ["dep:fastrace", "fastrace/enable"]
+runtime-tracing = [
+    "dep:fastrace", "fastrace/enable", "dep:fastrace-opentelemetry",
+    "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp",
+]
 
 [dependencies]
 async-openai = { workspace = true, optional = true }
@@ -94,6 +97,12 @@ cookie_store = { workspace = true }
 encoding_rs = { workspace = true }
 erased-serde = { workspace = true }
 fastrace = { workspace = true, optional = true }
+fastrace-opentelemetry = { version = "0.19", optional = true }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = [
+    "trace", "grpc-tonic", "tls-aws-lc", "tls-webpki-roots", "http-proto", "reqwest-client",
+], optional = true }
 fastrand = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }

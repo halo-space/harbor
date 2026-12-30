@@ -20,6 +20,8 @@ pub(super) struct Config {
     concurrency: usize,
     idle_interval: std::time::Duration,
     tracing: crate::trace::Tracing,
+    #[cfg(feature = "runtime-tracing")]
+    pub(super) startup: Option<fastrace::Span>,
     exit_when_idle: bool,
 }
 
@@ -34,6 +36,8 @@ impl Config {
             concurrency,
             idle_interval,
             tracing,
+            #[cfg(feature = "runtime-tracing")]
+            startup: None,
             exit_when_idle,
         }
     }
@@ -46,7 +50,7 @@ pub(super) struct Engine<S, D, E, O> {
     store: Arc<O>,
     registry: Arc<middleware::Registry>,
     events: Events,
-    config: Config,
+    pub(super) config: Config,
 
     // Concurrent Request work. Its length is the source of truth for free execution slots.
     requests: task::Tasks,

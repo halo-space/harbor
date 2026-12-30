@@ -49,7 +49,15 @@ where
     crate::trace::operation(
         "scheduler.push",
         None,
-        scheduler.push(payload),
+        async {
+            #[cfg(feature = "runtime-tracing")]
+            let payload = {
+                let mut payload = payload;
+                crate::trace::data::enqueue(&mut payload.requests, &payload.id);
+                payload
+            };
+            scheduler.push(payload).await
+        },
         crate::trace::scheduler_error_class,
     )
     .await

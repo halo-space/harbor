@@ -32,6 +32,9 @@ pub struct Tx {
 pub(crate) struct Trace {
     pub(crate) task_id: String,
     pub(crate) trace_id: String,
+    parent_span_id: Option<u64>,
+    #[cfg(feature = "runtime-tracing")]
+    runtime: Option<crate::trace::RuntimeContext>,
     pub(crate) vals: HashMap<String, serde_json::Value>,
 }
 
@@ -109,6 +112,8 @@ impl Tx {
         let context = self.context();
         if let Some(context) = &context {
             for request in &mut requests {
+                // An uninstrumented worker passes the upstream context through.
+                request.parent_span_id = context.trace.parent_span_id;
                 if request.task_id.is_empty() {
                     request.task_id = context.task_id().to_string();
                 }
@@ -203,24 +208,19 @@ impl Trace {
         Self {
             task_id: task_id.into(),
             trace_id: trace_id.into(),
+            parent_span_id: None,
+            #[cfg(feature = "runtime-tracing")]
+            runtime: None,
             vals,
         }
     }
 
     fn from_context(context: &Context) -> Self {
-        Self {
-            task_id: context.trace.task_id.clone(),
-            trace_id: context.trace.trace_id.clone(),
-            vals: context.trace.vals.clone(),
-        }
+        context.trace.clone()
     }
 
     fn context(&self) -> Context {
-        Context::trace_with_vals(
-            self.task_id.clone(),
-            self.trace_id.clone(),
-            self.vals.clone(),
-        )
+        Context::from_trace(self.clone())
     }
 }
 
